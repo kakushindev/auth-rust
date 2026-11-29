@@ -17,7 +17,7 @@ use crate::{
     py::{QueryDict, UuidLookup, uuid_lookup},
     sql::Bind,
     views::events_notifications::{ALLOW_DETAIL, MODEL, SELECT, filter_queryset, serialize},
-    write::CharField,
+    write::{CharField, Data},
 };
 
 pub(crate) struct Notifications;
@@ -39,6 +39,7 @@ impl Resource for Notifications {
     const SPEC: Spec = Spec {
         model: MODEL,
         pk: Pk::Uuid4,
+        parent: None,
         fields: &[
             Field {
                 name: "hyperlink",
@@ -65,6 +66,8 @@ impl Resource for Notifications {
                 unique: None,
             },
         ],
+        defaults: &[],
+        unique_together: &[],
         audit: None,
         decline_keys: &["event"],
     };
@@ -111,6 +114,7 @@ impl Resource for Notifications {
     async fn render(
         ctx: &Context<'_>,
         row: &Row,
+        _data: Option<&Data>,
         status: u16,
         allow: &'static str,
     ) -> Result<Answer, Decline> {
@@ -138,6 +142,15 @@ impl Resource for Notifications {
     /// Nothing references a notification.
     async fn collect(_ctx: &Context<'_>, _row: &Row) -> Result<Collected, Decline> {
         Ok(Collected::default())
+    }
+    /// No `validate_<field>` method.
+    async fn validate_field(
+        _ctx: &Context<'_>,
+        _user: &User,
+        _field: &'static str,
+        _value: &serde_json::Value,
+    ) -> Result<Option<String>, Decline> {
+        Ok(None)
     }
 }
 

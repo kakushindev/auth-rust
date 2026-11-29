@@ -21,10 +21,10 @@ use crate::{
     views::common::{django_object_filter, django_search, ordering, search_terms},
 };
 
-const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
-const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
+pub(crate) const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
+pub(crate) const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
 
-const MODEL: Model<'static> = Model {
+pub(crate) const MODEL: Model<'static> = Model {
     app_label: "authentik_core",
     model_name: "applicationentitlement",
     ctype_app_label: "authentik_core",
@@ -40,8 +40,8 @@ macro_rules! col {
     };
 }
 
-const FROM: &str = "\"authentik_core_applicationentitlement\"";
-const SELECT: &str = concat!(
+pub(crate) const FROM: &str = "\"authentik_core_applicationentitlement\"";
+pub(crate) const SELECT: &str = concat!(
     "\"authentik_policies_policybindingmodel\".\"pbm_uuid\", ",
     "\"authentik_policies_policybindingmodel\".\"policy_engine_mode\", ",
     col!("policybindingmodel_ptr_id"),
@@ -52,7 +52,7 @@ const SELECT: &str = concat!(
     ", ",
     col!("app_id"),
 );
-const JOIN_PARENT: &str = "INNER JOIN \"authentik_policies_policybindingmodel\" ON \
+pub(crate) const JOIN_PARENT: &str = "INNER JOIN \"authentik_policies_policybindingmodel\" ON \
                            (\"authentik_core_applicationentitlement\".\"policybindingmodel_ptr_id\" = \
                            \"authentik_policies_policybindingmodel\".\"pbm_uuid\")";
 /// `app__…` search lookups (a non-null foreign key: `INNER`).
@@ -99,18 +99,18 @@ const ORDERING: &[(&str, &str)] = &[
 
 /// `ApplicationEntitlementSerializer`.
 #[derive(Serialize)]
-struct EntitlementData {
+pub(crate) struct EntitlementData {
     pbm_uuid: String,
     name: String,
     app: String,
-    attributes: Box<RawValue>,
+    pub(crate) attributes: Box<RawValue>,
 }
 
 fn db(_: sqlx::Error) -> Decline {
     Decline("database error")
 }
 
-fn entitlement(row: &sqlx::postgres::PgRow) -> Result<EntitlementData, Decline> {
+pub(crate) fn entitlement(row: &sqlx::postgres::PgRow) -> Result<EntitlementData, Decline> {
     let pk: Uuid = row.try_get(2).map_err(db)?;
     let attributes: String = row.try_get(3).map_err(db)?;
     let app: Uuid = row.try_get(5).map_err(db)?;
@@ -123,7 +123,7 @@ fn entitlement(row: &sqlx::postgres::PgRow) -> Result<EntitlementData, Decline> 
     })
 }
 
-async fn filter_queryset(
+pub(crate) async fn filter_queryset(
     ctx: &Context<'_>,
     query: &QueryDict,
     user: &User,

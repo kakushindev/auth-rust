@@ -218,13 +218,17 @@ pub fn handles(method: &str, path: &str) -> bool {
         (_, Some(Route::NotificationsMarkAllSeen)) => method == "POST",
         // Writes ported so far (M8).
         ("GET", Some(_))
-        | ("POST", Some(Route::RolesList | Route::InitialPermissionsList))
+        | (
+            "POST",
+            Some(Route::RolesList | Route::InitialPermissionsList | Route::EntitlementsList),
+        )
         | (
             "PUT" | "PATCH" | "DELETE",
             Some(
                 Route::RolesRetrieve(_)
                 | Route::NotificationsRetrieve(_)
-                | Route::InitialPermissionsRetrieve(_),
+                | Route::InitialPermissionsRetrieve(_)
+                | Route::EntitlementsRetrieve(_),
             ),
         ) => true,
         _ => false,
@@ -292,6 +296,25 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             "events_notifications_update",
             crud::update::<views::events_notifications_write::Notifications>(ctx, req, &query, pk)
                 .await,
+        ),
+        Route::EntitlementsList if req.method == "POST" => (
+            "core_application_entitlements_create",
+            crud::create::<views::core_application_entitlements_write::Entitlements>(ctx, req)
+                .await,
+        ),
+        Route::EntitlementsRetrieve(pk) if req.method == "DELETE" => (
+            "core_application_entitlements_destroy",
+            crud::destroy::<views::core_application_entitlements_write::Entitlements>(
+                ctx, req, &query, pk,
+            )
+            .await,
+        ),
+        Route::EntitlementsRetrieve(pk) if req.method != "GET" => (
+            "core_application_entitlements_update",
+            crud::update::<views::core_application_entitlements_write::Entitlements>(
+                ctx, req, &query, pk,
+            )
+            .await,
         ),
         Route::InitialPermissionsList if req.method == "POST" => (
             "rbac_initial_permissions_create",

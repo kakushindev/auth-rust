@@ -21,7 +21,7 @@ use crate::{
     views::rbac_initial_permissions::{
         ALLOW_DETAIL, ALLOW_LIST, COLUMNS, MODEL, filter_queryset, serialize,
     },
-    write::CharField,
+    write::{CharField, Data},
 };
 
 pub(crate) struct InitialPermissions;
@@ -36,6 +36,7 @@ impl Resource for InitialPermissions {
     const SPEC: Spec = Spec {
         model: MODEL,
         pk: Pk::Serial,
+        parent: None,
         fields: &[
             Field {
                 name: "name",
@@ -73,6 +74,8 @@ impl Resource for InitialPermissions {
                 unique: None,
             },
         ],
+        defaults: &[],
+        unique_together: &[],
         audit: Some(Name::Column("name")),
         decline_keys: &[],
     };
@@ -111,6 +114,7 @@ impl Resource for InitialPermissions {
     async fn render(
         ctx: &Context<'_>,
         row: &Row,
+        _data: Option<&Data>,
         status: u16,
         allow: &'static str,
     ) -> Result<Answer, Decline> {
@@ -154,5 +158,14 @@ impl Resource for InitialPermissions {
             events: Vec::new(),
             deletes: vec![(THROUGH, through)],
         })
+    }
+    /// No `validate_<field>` method.
+    async fn validate_field(
+        _ctx: &Context<'_>,
+        _user: &User,
+        _field: &'static str,
+        _value: &serde_json::Value,
+    ) -> Result<Option<String>, Decline> {
+        Ok(None)
     }
 }

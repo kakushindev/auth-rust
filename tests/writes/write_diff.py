@@ -222,6 +222,10 @@ def resolve(base, path):
             "role": "/api/v3/rbac/roles/?name=",
             "notification": "/api/v3/events/notifications/?body=",
             "initial": "/api/v3/rbac/initial_permissions/?name=",
+            "app": "/api/v3/core/applications/?slug=",
+            "entitlement": "/api/v3/core/application_entitlements/?name=",
+            "user": "/api/v3/core/users/?username=",
+            "group": "/api/v3/core/groups/?name=",
         }[kind]
         _, _, body = request(base, "GET", lookup + urllib.parse.quote(name), ADMIN, None, None)
         results = body["results"]
@@ -253,6 +257,7 @@ def groups():
         "roles": role_cases(),
         "notifications": notification_cases(),
         "initial_permissions": initial_permission_cases(),
+        "entitlements": entitlement_cases(),
     }
 
 
@@ -410,6 +415,58 @@ def initial_permission_cases():
         ("ip delete no permission", "DELETE", base + "{initial:m8-ip-f}/", "m7-m6-none", None, None),
         ("ip delete empty", "DELETE", base + "{initial:m8-ip-c}/", ADMIN, None, None),
         ("ip role delete", "DELETE", roles + "{role:m8-ip-role}/", ADMIN, None, None),
+    ]
+
+
+def entitlement_cases():
+    """Application entitlements (a `PolicyBindingModel` child). m6-none gets
+    a role with model-wide add/change/delete/view on entitlements but no
+    view on applications, for `validate_app`'s refusal."""
+    base = "/api/v3/core/application_entitlements/"
+    app0, app1, app2 = "{app:m4-app-0}", "{app:m4-app-1}", "{app:m4-app-2}"
+    a, b = base + "{entitlement:m8-ent-a2}/", base + "{entitlement:m8-ent-b}/"
+    limited = "m7-m6-none"
+    perms = [f"authentik_core.{p}_applicationentitlement" for p in ("add", "change", "delete", "view")]
+    return [
+        ("ent role", "POST", "/api/v3/rbac/roles/", ADMIN, {"name": "m8-ent-role"}, JSON),
+        ("ent role assign", "POST", "/api/v3/rbac/permissions/assigned_by_roles/{role:m8-ent-role}/assign/", ADMIN, {"permissions": perms}, JSON),
+        ("ent user role", "PATCH", "/api/v3/core/users/{user:m6-none}/", ADMIN, {"roles": ["{role:m8-ent-role}"]}, JSON),
+        ("ent create", "POST", base, ADMIN, {"name": "m8-ent-a", "app": app0, "attributes": {"b": 1, "a": [1, "x"], "nested": {"z": True, "y": None}}}, JSON),
+        ("ent create default attributes", "POST", base, ADMIN, {"name": "m8-ent-b", "app": app1}, JSON),
+        ("ent create duplicate", "POST", base, ADMIN, {"name": "m8-ent-a", "app": app0}, JSON),
+        ("ent create same name other app", "POST", base, ADMIN, {"name": "m8-ent-a", "app": app1, "attributes": []}, JSON),
+        ("ent create trimmed duplicate", "POST", base, ADMIN, {"name": " m8-ent-a ", "app": app0}, JSON),
+        ("ent create missing", "POST", base, ADMIN, {}, JSON),
+        ("ent create blank name", "POST", base, ADMIN, {"name": " ", "app": app0}, JSON),
+        ("ent create null app", "POST", base, ADMIN, {"name": "m8-ent-c", "app": None}, JSON),
+        ("ent create invalid app", "POST", base, ADMIN, {"name": "m8-ent-c", "app": "nope"}, JSON),
+        ("ent create unknown app", "POST", base, ADMIN, {"name": "m8-ent-c", "app": "00000000-0000-4000-8000-000000000000"}, JSON),
+        ("ent create null attributes", "POST", base, ADMIN, {"name": "m8-ent-c", "app": app0, "attributes": None}, JSON),
+        ("ent create string attributes", "POST", base, ADMIN, {"name": "m8-ent-c", "app": app2, "attributes": "x"}, JSON),
+        ("ent create escaped attributes", "POST", base, ADMIN, {"name": "m8-ent-d", "app": app2, "attributes": {"s": "\u00e9\n\t\"\\ \U0001f600 \u0001 \u2028", "": 0, "big": 2**62}}, JSON),
+        ("ent create float attributes", "POST", base, ADMIN, {"name": "m8-ent-e", "app": app2, "attributes": {"f": 1.5}}, JSON),
+        ("ent create duplicate keys", "POST", base, ADMIN, b'{"name": "m8-ent-f", "app": "%s", "attributes": {"k": 1, "k": 2}}', JSON),
+        ("ent create no app access", "POST", base, limited, {"name": "m8-ent-g", "app": app0}, JSON),
+        ("ent create no app access and blank", "POST", base, limited, {"name": "", "app": app0}, JSON),
+        ("ent create no permission", "POST", base, "m7-m6-direct", {"name": "m8-ent-g", "app": app0}, JSON),
+        ("ent create anonymous", "POST", base, None, {"name": "m8-ent-g", "app": app0}, JSON),
+        ("ent patch rename", "PATCH", base + "{entitlement:m8-ent-d}/", ADMIN, {"name": "m8-ent-a2"}, JSON),
+        ("ent patch attributes order", "PATCH", a, ADMIN, {"attributes": {"z": 1, "a": 2, "m": {"y": 1, "b": 2}}}, JSON),
+        ("ent patch app", "PATCH", a, ADMIN, {"app": app0}, JSON),
+        ("ent patch to duplicate", "PATCH", a, ADMIN, {"name": "m8-ent-a"}, JSON),
+        ("ent patch empty", "PATCH", a, ADMIN, {}, JSON),
+        ("ent put", "PUT", a, ADMIN, {"name": "m8-ent-a2", "app": app2, "attributes": {"k": "v"}}, JSON),
+        ("ent put missing app", "PUT", a, ADMIN, {"name": "m8-ent-a2"}, JSON),
+        ("ent patch limited", "PATCH", b, limited, {"attributes": {"by": "m6-none"}}, JSON),
+        ("ent patch limited app", "PATCH", b, limited, {"app": app0}, JSON),
+        ("ent patch no permission", "PATCH", b, "m7-m6-direct", {"name": "x"}, JSON),
+        ("ent patch missing", "PATCH", base + "00000000-0000-4000-8000-000000000000/", ADMIN, {}, JSON),
+        ("ent binding", "POST", "/api/v3/policies/bindings/", ADMIN, {"target": "{entitlement:m8-ent-b}", "group": "{group:m6-g-super}", "order": 0}, JSON),
+        ("ent delete with binding", "DELETE", b, ADMIN, None, None),
+        ("ent delete limited", "DELETE", a, limited, None, None),
+        ("ent delete again", "DELETE", base + "{entitlement:m8-ent-a2}/", ADMIN, None, None),
+        ("ent delete admin", "DELETE", base + "{entitlement:m8-ent-a}/", ADMIN, None, None),
+        ("ent role delete", "DELETE", "/api/v3/rbac/roles/{role:m8-ent-role}/", ADMIN, None, None),
     ]
 
 def self_test(results):

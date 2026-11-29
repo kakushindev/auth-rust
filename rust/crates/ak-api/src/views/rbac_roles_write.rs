@@ -19,7 +19,7 @@ use crate::{
     py::{QueryDict, UuidLookup, uuid_lookup},
     sql::Bind,
     views::rbac_roles::{ALLOW_DETAIL, ALLOW_LIST, MODEL, filter_queryset},
-    write::{CharField, model_dict},
+    write::{CharField, Data, model_dict},
 };
 
 pub(crate) struct Roles;
@@ -60,6 +60,7 @@ impl Resource for Roles {
     const SPEC: Spec = Spec {
         model: MODEL,
         pk: Pk::Uuid4,
+        parent: None,
         fields: &[Field {
             name: "name",
             column: "name",
@@ -67,6 +68,8 @@ impl Resource for Roles {
             required: true,
             unique: Some("Role with this name already exists."),
         }],
+        defaults: &[],
+        unique_together: &[],
         audit: Some(Name::Column("name")),
         decline_keys: &[],
     };
@@ -106,6 +109,7 @@ impl Resource for Roles {
     async fn render(
         _ctx: &Context<'_>,
         row: &Row,
+        _data: Option<&Data>,
         status: u16,
         allow: &'static str,
     ) -> Result<Answer, Decline> {
@@ -230,5 +234,14 @@ impl Resource for Roles {
                 ("authentik_rbac_initialpermissions", initial_ids),
             ],
         })
+    }
+    /// No `validate_<field>` method.
+    async fn validate_field(
+        _ctx: &Context<'_>,
+        _user: &User,
+        _field: &'static str,
+        _value: &serde_json::Value,
+    ) -> Result<Option<String>, Decline> {
+        Ok(None)
     }
 }

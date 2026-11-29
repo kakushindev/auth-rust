@@ -88,6 +88,8 @@ pub(crate) struct Through {
 pub(crate) enum Kind {
     Char(CharField),
     Bool,
+    /// `JSONField` (`allow_null=False`): any JSON value.
+    Json,
     /// `PrimaryKeyRelatedField` to a model with a UUID primary key.
     ForeignUuid {
         table: &'static str,
@@ -120,11 +122,45 @@ pub(crate) enum Name {
     Column(&'static str),
 }
 
+/// A Python default for a column a create leaves out.
+#[derive(Clone, Copy)]
+pub(crate) enum PyDefault {
+    Text(&'static str),
+    EmptyObject,
+}
+
+impl PyDefault {
+    fn value(self) -> Value {
+        match self {
+            Self::Text(text) => Value::String(text.to_owned()),
+            Self::EmptyObject => Value::Object(Map::new()),
+        }
+    }
+}
+
+/// A multi-table inheritance parent (`_save_parents`): saved before the
+/// child, deleted after it. Its fields are not writable here, and its model
+/// is one `AuditMiddleware` ignores (authentik's parents are all
+/// `excluded_models()`), so it gets no event.
+pub(crate) struct Parent {
+    pub table: &'static str,
+    pub pk_column: &'static str,
+    pub defaults: &'static [(&'static str, PyDefault)],
+}
+
+/// `UniqueTogetherValidator` for these `(serializer field, column)`s.
+pub(crate) struct UniqueTogether {
+    pub fields: &'static [(&'static str, &'static str)],
+}
+
 /// A model and its serializer's writable fields, in declaration order.
 pub(crate) struct Spec {
     pub model: Model<'static>,
     pub pk: Pk,
+    pub parent: Option<Parent>,
     pub fields: &'static [Field],
+    pub defaults: &'static [(&'static str, PyDefault)],
+    pub unique_together: &'static [UniqueTogether],
     /// `None` for `AuditMiddleware`'s ignored models.
     pub audit: Option<Name>,
     /// Serializer fields whose write is not reproduced: their presence
@@ -165,10 +201,13 @@ pub(crate) trait Resource {
         pk: &str,
     ) -> Result<Result<Found, Answer>, Decline>;
 
-    /// The serializer's output for the saved row.
+    /// The serializer's output for the saved row. `data` is the request's
+    /// (after a create or update, a field the request set renders from it,
+    /// as Django's in-memory instance does).
     async fn render(
         ctx: &Context<'_>,
         row: &Row,
+        data: Option<&Data>,
         status: u16,
         allow: &'static str,
     ) -> Result<Answer, Decline>;
@@ -176,6 +215,17 @@ pub(crate) trait Resource {
     /// The rows deleted with `row`.
     async fn collect(_ctx: &Context<'_>, _row: &Row) -> Result<Collected, Decline> {
         Ok(Collected::default())
+    }
+
+    /// `validate_<field>(value)` after the field's own validation: its
+    /// message, or `None`. `value` is the column value as JSON.
+    async fn validate_field(
+        _ctx: &Context<'_>,
+        _user: &User,
+        _field: &'static str,
+        _value: &Value,
+    ) -> Result<Option<String>, Decline> {
+        Ok(None)
     }
 }
 
@@ -221,12 +271,12 @@ fn row(value: Option<Value>) -> Result<Option<Row>, Decline> {
 }
 
 /// The row `pk` identifies: `to_jsonb` of it.
-async fn load(ctx: &Context<'_>, spec: &Spec, pk: &str) -> Result<Option<Row>, Decline> {
-    let Model {
-        db_table: table,
-        pk_column,
-        ..
-    } = spec.model;
+async fn load(
+    ctx: &Context<'_>,
+    table: &str,
+    pk_column: &str,
+    pk: &str,
+) -> Result<Option<Row>, Decline> {
     let value: Option<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT to_jsonb(x) FROM \"{table}\" AS x WHERE x.\"{pk_column}\" = (SELECT \
          \"{pk_column}\" FROM jsonb_populate_record(NULL::\"{table}\", $1))"
@@ -242,16 +292,12 @@ async fn load(ctx: &Context<'_>, spec: &Spec, pk: &str) -> Result<Option<Row>, D
 async fn insert(
     ctx: &Context<'_>,
     conn: &mut PgConnection,
-    spec: &Spec,
+    (table, pk_column): (&'static str, &str),
+    serial: bool,
     values: &Row,
 ) -> Result<Row, Decline> {
-    let Model {
-        db_table: table,
-        pk_column,
-        ..
-    } = spec.model;
     let mut cols = columns(ctx, table).await?;
-    if matches!(spec.pk, Pk::Serial) {
+    if serial {
         cols.retain(|c| c != pk_column);
     }
     let cols = quoted(&cols);
@@ -267,19 +313,18 @@ async fn insert(
 }
 
 /// `save()` on an existing row: an UPDATE of every column but the key.
+/// A table with no other column is not updated (`_save_table` skips it).
 async fn update_row(
     ctx: &Context<'_>,
     conn: &mut PgConnection,
-    spec: &Spec,
+    (table, pk_column): (&'static str, &str),
     values: &Row,
 ) -> Result<Option<Row>, Decline> {
-    let Model {
-        db_table: table,
-        pk_column,
-        ..
-    } = spec.model;
     let mut cols = columns(ctx, table).await?;
     cols.retain(|c| c != pk_column);
+    if cols.is_empty() {
+        return Ok(Some(values.clone()));
+    }
     let cols = quoted(&cols);
     let value: Option<Value> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "UPDATE \"{table}\" AS x SET ({cols}) = (SELECT {cols} FROM \
@@ -311,6 +356,27 @@ pub(crate) async fn delete_ids(
     .await
     .map_err(db)?;
     Ok(())
+}
+
+/// The collector's delete of the instance (or a parent) by primary key.
+async fn delete_row(
+    conn: &mut PgConnection,
+    (table, pk_column): (&str, &str),
+    row: Row,
+) -> Result<(), Decline> {
+    let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM \"{table}\" WHERE \"{table}\".\"{pk_column}\" IN (SELECT \"{pk_column}\" \
+         FROM jsonb_populate_record(NULL::\"{table}\", $1))"
+    )))
+    .bind(Value::Object(row))
+    .execute(conn)
+    .await
+    .map_err(db)?;
+    if deleted.rows_affected() == 1 {
+        Ok(())
+    } else {
+        Err(Decline("row gone"))
+    }
 }
 
 /// `str(value)` of a JSON key as `to_jsonb` renders it.
@@ -495,6 +561,168 @@ async fn many_int(
     Ok(ids)
 }
 
+/// `JSONField.to_internal_value`, then what `jsonb` stores: floats (whose
+/// `json.dumps` text is not reproduced) and NUL characters (`jsonb` refuses
+/// them: Django's 500) decline.
+fn json_value(value: &PyValue) -> Result<Value, Decline> {
+    let text = |s: &ak_auth::python::PyStr| -> Result<String, Decline> {
+        let text = s.to_string_lossless().ok_or(Decline("surrogate"))?;
+        if text.contains('\0') {
+            return Err(Decline("NUL in JSON"));
+        }
+        Ok(text)
+    };
+    Ok(match value {
+        PyValue::None => Value::Null,
+        PyValue::Bool(b) => Value::Bool(*b),
+        PyValue::Int(digits) => {
+            if let Ok(n) = digits.parse::<i64>() {
+                Value::from(n)
+            } else {
+                Value::from(digits.parse::<u64>().map_err(|_| Decline("JSON integer"))?)
+            }
+        }
+        PyValue::Float(_) => return Err(Decline("JSON float")),
+        PyValue::Str(s) => Value::String(text(s)?),
+        PyValue::List(items) => {
+            Value::Array(items.iter().map(json_value).collect::<Result<_, _>>()?)
+        }
+        PyValue::Dict(items) => {
+            let mut map = Map::new();
+            // Later duplicates win, as in the dict orjson builds.
+            for (k, v) in items {
+                map.insert(text(k)?, json_value(v)?);
+            }
+            Value::Object(map)
+        }
+    })
+}
+
+/// JSON text of a request value in its own key order, for
+/// `json::render_jsonb` to render as Django's in-memory value. Duplicate
+/// keys (which `json.loads` merges in place) and floats decline.
+pub(crate) fn py_json_text(value: &PyValue) -> Result<String, Decline> {
+    let string = |s: &ak_auth::python::PyStr| -> Result<String, Decline> {
+        let text = s.to_string_lossless().ok_or(Decline("surrogate"))?;
+        serde_json::to_string(&text).map_err(|_| Decline("JSON text"))
+    };
+    Ok(match value {
+        PyValue::None => "null".to_owned(),
+        PyValue::Bool(b) => b.to_string(),
+        PyValue::Int(digits) => digits.clone(),
+        PyValue::Float(_) => return Err(Decline("JSON float")),
+        PyValue::Str(s) => string(s)?,
+        PyValue::List(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(py_json_text)
+                .collect::<Result<Vec<_>, _>>()?
+                .join(",")
+        ),
+        PyValue::Dict(items) => {
+            let mut seen = std::collections::HashSet::new();
+            let mut parts = Vec::with_capacity(items.len());
+            for (k, v) in items {
+                let key = string(k)?;
+                if !seen.insert(key.clone()) {
+                    return Err(Decline("duplicate JSON key"));
+                }
+                parts.push(format!("{key}:{}", py_json_text(v)?));
+            }
+            format!("{{{}}}", parts.join(","))
+        }
+    })
+}
+
+/// `UniqueTogetherValidator`: another row holds the same values.
+async fn taken_together(
+    ctx: &Context<'_>,
+    spec: &Spec,
+    columns: &[&str],
+    values: &Row,
+    except: Option<&str>,
+) -> Result<bool, Decline> {
+    let Model {
+        db_table: table,
+        pk_column,
+        ..
+    } = spec.model;
+    let cols = columns
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT EXISTS (SELECT 1 FROM \"{table}\" WHERE ({cols}) = (SELECT {cols} FROM \
+         jsonb_populate_record(NULL::\"{table}\", $1)) AND \"{pk_column}\"::text IS DISTINCT \
+         FROM $2)"
+    )))
+    .bind(Value::Object(values.clone()))
+    .bind(except)
+    .fetch_one(ctx.pool)
+    .await
+    .map_err(db)
+}
+
+/// Single-column foreign keys pointing at a table: `(table, column,
+/// referenced column)`.
+type References = Vec<(String, String, String)>;
+
+/// The foreign keys pointing at `table`, read once per process.
+async fn references(ctx: &Context<'_>, table: &'static str) -> Result<References, Decline> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, References>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Mutex::default);
+    if let Some(refs) = cache.lock().map_err(|_| Decline("lock"))?.get(table) {
+        return Ok(refs.clone());
+    }
+    let refs: References = sqlx::query_as(
+        "SELECT c.conrelid::regclass::text, a.attname::text, af.attname::text FROM \
+         pg_constraint c JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = \
+         c.conkey[1] JOIN pg_attribute af ON af.attrelid = c.confrelid AND af.attnum = \
+         c.confkey[1] WHERE c.contype = 'f' AND c.confrelid = $1::regclass AND \
+         cardinality(c.conkey) = 1",
+    )
+    .bind(table)
+    .fetch_all(ctx.pool)
+    .await
+    .map_err(db)?;
+    cache
+        .lock()
+        .map_err(|_| Decline("lock"))?
+        .insert(table, refs.clone());
+    Ok(refs)
+}
+
+/// Whether a row of a table the collector does not handle points at `row`:
+/// Django would cascade to it, protect it or null it, none of which is
+/// reproduced, so the delete declines.
+async fn referenced_elsewhere(
+    ctx: &Context<'_>,
+    (table, pk_column): (&'static str, &str),
+    row: &Row,
+    handled: &[&str],
+) -> Result<bool, Decline> {
+    for (from, column, target) in references(ctx, table).await? {
+        if handled.contains(&from.as_str()) {
+            continue;
+        }
+        let found: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM \"{from}\" WHERE \"{column}\" = (SELECT x.\"{target}\" \
+             FROM \"{table}\" x WHERE x.\"{pk_column}\" = (SELECT \"{pk_column}\" FROM \
+             jsonb_populate_record(NULL::\"{table}\", $1))))"
+        )))
+        .bind(Value::Object(row.clone()))
+        .fetch_one(ctx.pool)
+        .await
+        .map_err(db)?;
+        if found {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The validated data: column values and many-to-many id lists.
 pub(crate) struct Valid {
     pub values: Row,
@@ -525,14 +753,24 @@ async fn taken(
     .map_err(db)
 }
 
-/// `serializer.is_valid()`: `Ok(Err(errors))` for its 400.
-async fn validate(
+/// `serializer.is_valid()`: the fields, each followed by its
+/// `validate_<field>`, then (with no field errors) the
+/// `UniqueTogetherValidator`s. `Ok(Err(errors))` for its 400.
+async fn validate<R: Resource>(
     ctx: &Context<'_>,
-    spec: &Spec,
+    user: &User,
     data: &Data,
     partial: bool,
-    except: Option<&str>,
+    current: Option<&Row>,
 ) -> Result<Result<Valid, Vec<(&'static str, String)>>, Decline> {
+    let spec = &R::SPEC;
+    let except = match current {
+        Some(row) => Some(pk_text(
+            row.get(spec.model.pk_column).ok_or(Decline("pk"))?,
+        )?),
+        None => None,
+    };
+    let except = except.as_deref();
     let mut errors: Vec<(&'static str, String)> = Vec::new();
     let mut valid = Valid {
         values: Row::new(),
@@ -591,6 +829,14 @@ async fn validate(
                     _ => return Err(Decline("several validator messages")),
                 }
             }
+            Kind::Json => match data.get(field.name) {
+                None if required => fail(Ok("This field is required.".into()))?,
+                None => {}
+                Some(PyValue::None) => fail(Ok("This field may not be null.".into()))?,
+                Some(value) => {
+                    valid.values.insert(field.column.into(), json_value(value)?);
+                }
+            },
             Kind::Bool => match boolean_field(data, field.name, required) {
                 Ok(Input::Value(b)) => {
                     valid.values.insert(field.column.into(), Value::Bool(b));
@@ -624,12 +870,42 @@ async fn validate(
                 },
             },
         }
+        if let Some(value) = valid.values.get(field.column)
+            && !errors.iter().any(|(name, _)| *name == field.name)
+            && let Some(message) = R::validate_field(ctx, user, field.name, value).await?
+        {
+            valid.values.remove(field.column);
+            errors.push((field.name, message));
+        }
     }
-    Ok(if errors.is_empty() {
-        Ok(valid)
-    } else {
-        Err(errors)
-    })
+    if !errors.is_empty() {
+        return Ok(Err(errors));
+    }
+    for together in spec.unique_together {
+        let mut values = current.cloned().unwrap_or_default();
+        values.extend(valid.values.clone());
+        let columns: Vec<&str> = together.fields.iter().map(|(_, c)| *c).collect();
+        // A create needs every field (`enforce_required_fields`).
+        if current.is_none() && columns.iter().any(|c| !valid.values.contains_key(*c)) {
+            return Err(Decline("unique together field missing"));
+        }
+        // The values checked: all on a create, the changed ones on an
+        // update; skipped when none is left or one is null.
+        let checked: Vec<Option<&Value>> = columns
+            .iter()
+            .filter(|c| current.is_none_or(|row| values.get(**c) != row.get(**c)))
+            .map(|c| values.get(*c))
+            .collect();
+        let skip = checked.is_empty() || checked.iter().any(|v| v.is_none_or(Value::is_null));
+        if !skip && taken_together(ctx, spec, &columns, &values, except).await? {
+            let names: Vec<&str> = together.fields.iter().map(|(n, _)| *n).collect();
+            return Ok(Err(vec![(
+                "non_field_errors",
+                format!("The fields {} must make a unique set.", names.join(", ")),
+            )]));
+        }
+    }
+    Ok(Ok(valid))
 }
 
 /// `instance.<field>.set(ids)`: the current ids, the collector's delete of
@@ -814,7 +1090,12 @@ async fn get_object<R: Resource>(
         }
         Access::Deny => return Ok(Err(drf::permission_denied(user, R::ALLOW_DETAIL))),
     }
-    load(ctx, &R::SPEC, &found.pk)
+    let Model {
+        db_table: table,
+        pk_column,
+        ..
+    } = R::SPEC.model;
+    load(ctx, table, pk_column, &found.pk)
         .await?
         .map(Ok)
         .ok_or(Decline("row gone"))
@@ -846,21 +1127,49 @@ pub(crate) async fn create<R: Resource>(
         return Ok(drf::permission_denied(&user, R::ALLOW_LIST));
     }
     let data = json_body(req)?;
-    let valid = match validate(ctx, spec, body(spec, &data)?, false, None).await? {
+    let valid = match validate::<R>(ctx, &user, body(spec, &data)?, false, None).await? {
         Ok(valid) => valid,
         Err(errors) => return Ok(field_errors(&errors, R::ALLOW_LIST)),
     };
+    let Model {
+        db_table: table,
+        pk_column,
+        ..
+    } = spec.model;
+    let key = match spec.pk {
+        Pk::Uuid4 => Some(Value::String(uuid::Uuid::new_v4().to_string())),
+        Pk::Serial => None,
+    };
     let mut values = Row::new();
-    if matches!(spec.pk, Pk::Uuid4) {
-        values.insert(
-            spec.model.pk_column.into(),
-            Value::String(uuid::Uuid::new_v4().to_string()),
-        );
+    if let Some(key) = &key {
+        values.insert(pk_column.into(), key.clone());
+    }
+    for (column, default) in spec.defaults {
+        values.insert((*column).into(), default.value());
     }
     values.extend(valid.values);
     let client = session_client(spec, req)?;
     let mut session = Session::begin(ctx, req, &tenant, &user, spec, true, &client).await?;
-    let saved = insert(ctx, &mut session.tx, spec, &values).await?;
+    if let Some(parent) = &spec.parent {
+        let mut parent_values = Row::new();
+        parent_values.insert(
+            parent.pk_column.into(),
+            key.clone().ok_or(Decline("parent key"))?,
+        );
+        for (column, default) in parent.defaults {
+            parent_values.insert((*column).into(), default.value());
+        }
+        insert(
+            ctx,
+            &mut session.tx,
+            (parent.table, parent.pk_column),
+            false,
+            &parent_values,
+        )
+        .await?;
+    }
+    let serial = matches!(spec.pk, Pk::Serial);
+    let saved = insert(ctx, &mut session.tx, (table, pk_column), serial, &values).await?;
     session
         .event(ctx, "model_created", audit_model(spec, &saved)?)
         .await?;
@@ -869,7 +1178,7 @@ pub(crate) async fn create<R: Resource>(
         set_m2m(&mut session.tx, through, pk, ids).await?;
     }
     session.tx.commit().await.map_err(db)?;
-    R::render(ctx, &saved, 201, R::ALLOW_LIST).await
+    R::render(ctx, &saved, Some(&data), 201, R::ALLOW_LIST).await
 }
 
 /// `update()`/`partial_update()`: `PUT`/`PATCH` on the detail route.
@@ -890,21 +1199,45 @@ pub(crate) async fn update<R: Resource>(
         Err(answer) => return Ok(answer),
     };
     let key = current.get(spec.model.pk_column).ok_or(Decline("pk"))?;
-    let key_text = pk_text(key)?;
     let data = json_body(req)?;
     let partial = req.method == "PATCH";
-    let valid = match validate(ctx, spec, body(spec, &data)?, partial, Some(&key_text)).await? {
+    let valid = match validate::<R>(ctx, &user, body(spec, &data)?, partial, Some(&current)).await?
+    {
         Ok(valid) => valid,
         Err(errors) => return Ok(field_errors(&errors, R::ALLOW_DETAIL)),
+    };
+    let parent_row = match &spec.parent {
+        Some(parent) => Some(
+            load(ctx, parent.table, parent.pk_column, &pk_text(key)?)
+                .await?
+                .ok_or(Decline("parent gone"))?,
+        ),
+        None => None,
     };
     let mut values = current.clone();
     values.extend(valid.values);
     let client = session_client(spec, req)?;
     let mut session = Session::begin(ctx, req, &tenant, &user, spec, false, &client).await?;
-    // Deleted meanwhile: `save()` would insert it again.
-    let saved = update_row(ctx, &mut session.tx, spec, &values)
+    // `_save_parents` first. Deleted meanwhile: `save()` would insert it
+    // again.
+    if let (Some(parent), Some(parent_row)) = (&spec.parent, &parent_row) {
+        update_row(
+            ctx,
+            &mut session.tx,
+            (parent.table, parent.pk_column),
+            parent_row,
+        )
         .await?
-        .ok_or(Decline("row gone"))?;
+        .ok_or(Decline("parent gone"))?;
+    }
+    let saved = update_row(
+        ctx,
+        &mut session.tx,
+        (spec.model.db_table, spec.model.pk_column),
+        &values,
+    )
+    .await?
+    .ok_or(Decline("row gone"))?;
     session
         .event(ctx, "model_updated", audit_model(spec, &saved)?)
         .await?;
@@ -912,7 +1245,7 @@ pub(crate) async fn update<R: Resource>(
         set_m2m(&mut session.tx, through, key, ids).await?;
     }
     session.tx.commit().await.map_err(db)?;
-    R::render(ctx, &saved, 200, R::ALLOW_DETAIL).await
+    R::render(ctx, &saved, Some(&data), 200, R::ALLOW_DETAIL).await
 }
 
 /// `destroy()`: `DELETE` on the detail route.
@@ -933,6 +1266,29 @@ pub(crate) async fn destroy<R: Resource>(
         Err(answer) => return Ok(answer),
     };
     let collected = R::collect(ctx, &current).await?;
+    let Model {
+        db_table: table,
+        pk_column,
+        ..
+    } = spec.model;
+    let mut handled: Vec<&str> = collected.deletes.iter().map(|(t, _)| *t).collect();
+    handled.push(table);
+    if referenced_elsewhere(ctx, (table, pk_column), &current, &handled).await? {
+        return Err(Decline("referenced by rows not collected"));
+    }
+    let parent_row = match &spec.parent {
+        Some(parent) => {
+            let key = pk_text(current.get(pk_column).ok_or(Decline("pk"))?)?;
+            let row = load(ctx, parent.table, parent.pk_column, &key)
+                .await?
+                .ok_or(Decline("parent gone"))?;
+            if referenced_elsewhere(ctx, (parent.table, parent.pk_column), &row, &handled).await? {
+                return Err(Decline("parent referenced by rows not collected"));
+            }
+            Some(row)
+        }
+        None => None,
+    };
     let client = session_client(spec, req)?;
     let mut session = Session::begin(ctx, req, &tenant, &user, spec, false, &client).await?;
     if spec.audit.is_none() && !collected.events.is_empty() {
@@ -947,21 +1303,9 @@ pub(crate) async fn destroy<R: Resource>(
     for (table, ids) in &collected.deletes {
         delete_ids(&mut session.tx, table, ids).await?;
     }
-    let Model {
-        db_table: table,
-        pk_column,
-        ..
-    } = spec.model;
-    let deleted = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "DELETE FROM \"{table}\" WHERE \"{table}\".\"{pk_column}\" IN (SELECT \"{pk_column}\" \
-         FROM jsonb_populate_record(NULL::\"{table}\", $1))"
-    )))
-    .bind(Value::Object(current))
-    .execute(&mut *session.tx)
-    .await
-    .map_err(db)?;
-    if deleted.rows_affected() != 1 {
-        return Err(Decline("row gone"));
+    delete_row(&mut session.tx, (table, pk_column), current).await?;
+    if let (Some(parent), Some(row)) = (&spec.parent, parent_row) {
+        delete_row(&mut session.tx, (parent.table, parent.pk_column), row).await?;
     }
     session.tx.commit().await.map_err(db)?;
     Ok(no_content(R::ALLOW_DETAIL))
