@@ -11,7 +11,7 @@ use ak_rbac::{Access, Model, Object, PkCast};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
-use sqlx::{Row as _, postgres::PgRow};
+use sqlx::{PgConnection, Row as _, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::{
@@ -348,12 +348,16 @@ fn id_list(ids: &[i32]) -> String {
         .join(", ")
 }
 
-async fn bind_ids(sql: String, ids: &[i32], pool: &sqlx::PgPool) -> Result<Vec<PgRow>, Decline> {
+async fn bind_ids(
+    sql: String,
+    ids: &[i32],
+    conn: &mut PgConnection,
+) -> Result<Vec<PgRow>, Decline> {
     let mut q = sqlx::query(sqlx::AssertSqlSafe(sql));
     for id in ids {
         q = q.bind(*id);
     }
-    q.fetch_all(pool).await.map_err(db)
+    q.fetch_all(conn).await.map_err(db)
 }
 
 fn partial_group(row: &PgRow, offset: usize) -> Result<PartialGroup, Decline> {
@@ -389,7 +393,7 @@ const ROLE_JOIN: &str = "FROM \"authentik_rbac_role\" INNER JOIN \"authentik_cor
 /// Each user's groups, through the prefetch (`IN` over the page) or
 /// per-user queries, in the order `PostgreSQL` returns them.
 async fn groups_of(
-    pool: &sqlx::PgPool,
+    conn: &mut PgConnection,
     ids: &[i32],
     prefetch: bool,
 ) -> Result<Vec<Vec<PartialGroup>>, Decline> {
@@ -402,7 +406,7 @@ async fn groups_of(
                 id_list(ids)
             ),
             ids,
-            pool,
+            conn,
         )
         .await?;
         for row in &rows {
@@ -416,7 +420,7 @@ async fn groups_of(
             let rows = bind_ids(
                 format!("SELECT {GROUP_COLUMNS} {GROUP_JOIN} WHERE \"authentik_core_user_groups\".\"user_id\" = $1"),
                 &[*id],
-                pool,
+                &mut *conn,
             )
             .await?;
             out[i] = rows
@@ -429,7 +433,7 @@ async fn groups_of(
 }
 
 async fn roles_of(
-    pool: &sqlx::PgPool,
+    conn: &mut PgConnection,
     ids: &[i32],
     prefetch: bool,
 ) -> Result<Vec<Vec<Role>>, Decline> {
@@ -442,7 +446,7 @@ async fn roles_of(
                 id_list(ids)
             ),
             ids,
-            pool,
+            conn,
         )
         .await?;
         for row in &rows {
@@ -456,7 +460,7 @@ async fn roles_of(
             let rows = bind_ids(
                 format!("SELECT {ROLE_COLUMNS} {ROLE_JOIN} WHERE \"authentik_core_user_roles\".\"user_id\" = $1"),
                 &[*id],
-                pool,
+                &mut *conn,
             )
             .await?;
             out[i] = rows.iter().map(|r| role(r, 0)).collect::<Result<_, _>>()?;
@@ -466,7 +470,7 @@ async fn roles_of(
 }
 
 /// `User.is_superuser`: a superuser group among `all_groups()`.
-async fn is_superuser(pool: &sqlx::PgPool, id: i32) -> Result<bool, Decline> {
+async fn is_superuser(conn: &mut PgConnection, id: i32) -> Result<bool, Decline> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM authentik_core_group WHERE is_superuser AND group_uuid IN \
          (SELECT group_id FROM authentik_core_user_groups WHERE user_id = $1 UNION SELECT \
@@ -474,7 +478,7 @@ async fn is_superuser(pool: &sqlx::PgPool, id: i32) -> Result<bool, Decline> {
          FROM authentik_core_user_groups WHERE user_id = $1)))",
     )
     .bind(id)
-    .fetch_one(pool)
+    .fetch_one(conn)
     .await
     .map_err(db)
 }
@@ -490,6 +494,19 @@ pub(crate) async fn serialize_users(
     rows: &[PgRow],
     prefetched: bool,
 ) -> Result<Vec<UserData>, Decline> {
+    let mut conn = ctx.pool.acquire().await.map_err(db)?;
+    serialize_users_on(&mut conn, ctx.now, &tenant.avatars, query, rows, prefetched).await
+}
+
+/// Serialize on the caller's connection so cache effects can share its transaction.
+pub(crate) async fn serialize_users_on(
+    conn: &mut PgConnection,
+    now: chrono::DateTime<chrono::Utc>,
+    avatars: &str,
+    query: &QueryDict,
+    rows: &[PgRow],
+    prefetched: bool,
+) -> Result<Vec<UserData>, Decline> {
     let ids: Vec<i32> = rows
         .iter()
         .map(|r| r.try_get(0))
@@ -500,14 +517,14 @@ pub(crate) async fn serialize_users(
     let groups = if ids.is_empty() {
         Vec::new()
     } else {
-        groups_of(ctx.pool, &ids, prefetched && with_groups).await?
+        groups_of(conn, &ids, prefetched && with_groups).await?
     };
     let roles = if ids.is_empty() {
         Vec::new()
     } else {
-        roles_of(ctx.pool, &ids, prefetched && with_roles).await?
+        roles_of(conn, &ids, prefetched && with_roles).await?
     };
-    let install_id = ak_auth::session::install_id(ctx.pool)
+    let install_id = ak_auth::session::install_id(&mut *conn)
         .await
         .map_err(|_| Decline("database error"))?;
     let mut writes = Vec::new();
@@ -521,9 +538,9 @@ pub(crate) async fn serialize_users(
         let attributes_value: serde_json::Value =
             serde_json::from_str(&attributes_text).map_err(|_| Decline("jsonb"))?;
         let avatar = avatar::resolve(
-            ctx.pool,
-            ctx.now,
-            &tenant.avatars,
+            &mut *conn,
+            now,
+            avatars,
             &AvatarUser {
                 username: &username,
                 name: &name,
@@ -545,7 +562,7 @@ pub(crate) async fn serialize_users(
             is_active: row.try_get(7).map_err(db)?,
             last_login: last_login.map(drf::datetime),
             date_joined: drf::datetime(date_joined),
-            is_superuser: is_superuser(ctx.pool, id).await?,
+            is_superuser: is_superuser(conn, id).await?,
             groups: groups.iter().map(|g| g.pk.clone()).collect(),
             groups_obj: with_groups.then_some(groups),
             roles: roles.iter().map(|r| r.pk.clone()).collect(),
@@ -561,7 +578,7 @@ pub(crate) async fn serialize_users(
             last_updated: drf::datetime(last_updated),
         });
     }
-    cache::apply(ctx.pool, &writes).await?;
+    cache::apply(conn, &writes).await?;
     Ok(out)
 }
 

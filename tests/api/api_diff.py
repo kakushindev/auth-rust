@@ -24,7 +24,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/differential/http"))
 import harness  # noqa: E402
 
-REF, REF2, CAND = "http://127.0.0.1:29000", "http://127.0.0.1:29200", "http://127.0.0.1:29100"
+REF = f"http://127.0.0.1:{os.getenv('API_REF_HTTP', '29000')}"
+REF2 = f"http://127.0.0.1:{os.getenv('API_REF2_HTTP', '29200')}"
+CAND = f"http://127.0.0.1:{os.getenv('API_CAND_HTTP', '29100')}"
 TRACE = "x-authentik-rs"
 
 SUBJECTS = [

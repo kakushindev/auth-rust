@@ -10,7 +10,7 @@
 //!
 //! A delete takes the m2m rows with it (auto-created, no signal).
 
-use sqlx::Row as _;
+use sqlx::{PgConnection, Row as _};
 
 use crate::{
     Answer, Decline,
@@ -113,7 +113,7 @@ impl Resource for InitialPermissions {
     }
 
     async fn render(
-        ctx: &Context<'_>,
+        conn: &mut PgConnection,
         _query: &QueryDict,
         row: &Row,
         _data: Option<&Data>,
@@ -129,10 +129,10 @@ impl Resource for InitialPermissions {
             "SELECT {COLUMNS} FROM authentik_rbac_initialpermissions t WHERE t.\"id\" = $1"
         )))
         .bind(id)
-        .fetch_all(ctx.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(db)?;
-        let mut one = serialize(ctx, &rows).await?;
+        let mut one = serialize(conn, &rows).await?;
         Ok(drf::json(
             status,
             &one.pop().ok_or(Decline("row gone"))?,
@@ -184,9 +184,32 @@ impl Resource for InitialPermissions {
     /// No `post_save` receivers before `AuditMiddleware`'s.
     async fn post_save(
         _ctx: &Context<'_>,
-        _conn: &mut sqlx::PgConnection,
+        _conn: &mut PgConnection,
         _row: &Row,
     ) -> Result<(), Decline> {
         Ok(())
+    }
+
+    /// No `validate_<field>` on many-to-many fields.
+    async fn validate_many(
+        _ctx: &Context<'_>,
+        _user: &User,
+        _field: &'static str,
+        _ids: &crate::crud::Ids,
+        _current: Option<&Row>,
+    ) -> Result<Option<String>, Decline> {
+        Ok(None)
+    }
+
+    /// Many-to-many fields are set by the engine.
+    async fn set_relations(
+        _ctx: &Context<'_>,
+        _session: &mut crate::crud::Session<'_>,
+        _row: &Row,
+        _m2m: &[(&'static Through, crate::crud::Ids)],
+        _created: bool,
+        _partial: bool,
+    ) -> Result<bool, Decline> {
+        Ok(false)
     }
 }

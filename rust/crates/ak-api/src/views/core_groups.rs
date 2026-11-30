@@ -10,7 +10,7 @@ use ak_rbac::{Access, Model, Object, PkCast};
 use serde::Serialize;
 use serde_json::value::RawValue;
 use sha2::{Digest as _, Sha256};
-use sqlx::{Row as _, postgres::PgRow};
+use sqlx::{PgConnection, Row as _, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::{
@@ -188,7 +188,7 @@ fn placeholders(n: usize) -> String {
 }
 
 async fn fetch_by_uuids(
-    pool: &sqlx::PgPool,
+    conn: &mut PgConnection,
     sql: String,
     ids: &[Uuid],
 ) -> Result<Vec<PgRow>, Decline> {
@@ -196,29 +196,39 @@ async fn fetch_by_uuids(
     for id in ids {
         q = q.bind(*id);
     }
-    q.fetch_all(pool).await.map_err(db)
+    q.fetch_all(conn).await.map_err(db)
 }
 
 const GROUP_COLUMNS: &str = "\"authentik_core_group\".\"attributes\"::text, \
                              \"authentik_core_group\".\"group_uuid\", \"authentik_core_group\".\"name\", \
                              \"authentik_core_group\".\"is_superuser\"";
 
-fn related_group(row: &PgRow, offset: usize) -> Result<RelatedGroup, Decline> {
-    let attributes: String = row.try_get(offset).map_err(db)?;
+fn related_group(
+    row: &PgRow,
+    offset: usize,
+    expand: bool,
+) -> Result<(String, Option<RelatedGroup>), Decline> {
     let uuid: Uuid = row.try_get(offset + 1).map_err(db)?;
-    Ok(RelatedGroup {
-        pk: uuid.to_string(),
-        name: row.try_get(offset + 2).map_err(db)?,
-        is_superuser: row.try_get(offset + 3).map_err(db)?,
-        attributes: raw_json(&attributes)?,
-        group_uuid: uuid.to_string(),
-    })
+    let pk = uuid.to_string();
+    let expanded = if expand {
+        let attributes: String = row.try_get(offset).map_err(db)?;
+        Some(RelatedGroup {
+            pk: pk.clone(),
+            name: row.try_get(offset + 2).map_err(db)?,
+            is_superuser: row.try_get(offset + 3).map_err(db)?,
+            attributes: raw_json(&attributes)?,
+            group_uuid: pk.clone(),
+        })
+    } else {
+        None
+    };
+    Ok((pk, expanded))
 }
 
 /// Rows of a prefetch (`IN` over the page, owner in column 0) or of
 /// per-group queries (`$1`), grouped by page position.
 async fn per_group<T>(
-    pool: &sqlx::PgPool,
+    conn: &mut PgConnection,
     ids: &[Uuid],
     prefetch: Option<String>,
     single: String,
@@ -229,7 +239,7 @@ async fn per_group<T>(
         return Ok(out);
     }
     if let Some(sql) = prefetch {
-        for row in &fetch_by_uuids(pool, sql, ids).await? {
+        for row in &fetch_by_uuids(conn, sql, ids).await? {
             let owner: Uuid = row.try_get(0).map_err(db)?;
             if let Some(i) = ids.iter().position(|id| *id == owner) {
                 out[i].push(parse(row, 1)?);
@@ -237,7 +247,7 @@ async fn per_group<T>(
         }
     } else {
         for (i, id) in ids.iter().enumerate() {
-            out[i] = fetch_by_uuids(pool, single.clone(), &[*id])
+            out[i] = fetch_by_uuids(conn, single.clone(), &[*id])
                 .await?
                 .iter()
                 .map(|r| parse(r, 0))
@@ -250,7 +260,7 @@ async fn per_group<T>(
 /// `GroupSerializer(rows, many=True).data`; `prefetched` when the rows come
 /// from `GroupViewSet.get_queryset`, not from a relation.
 pub(crate) async fn serialize_groups(
-    ctx: &Context<'_>,
+    conn: &mut PgConnection,
     query: &QueryDict,
     rows: &[PgRow],
     prefetched: bool,
@@ -267,7 +277,7 @@ pub(crate) async fn serialize_groups(
     let with_inherited = include(query, "include_inherited_roles", false);
 
     let mut roles = per_group(
-        ctx.pool,
+        conn,
         &ids,
         prefetched.then(|| format!(
             "SELECT (\"authentik_core_group_roles\".\"group_id\") AS \"_prefetch_related_val_group_id\", \
@@ -299,11 +309,11 @@ pub(crate) async fn serialize_groups(
     } else {
         "\"authentik_core_user\".\"id\""
     };
-    let install_id = ak_auth::session::install_id(ctx.pool)
+    let install_id = ak_auth::session::install_id(&mut *conn)
         .await
         .map_err(|_| Decline("database error"))?;
     let mut users = per_group(
-        ctx.pool,
+        conn,
         &ids,
         prefetched.then(|| format!(
             "SELECT (\"authentik_core_user_groups\".\"group_id\") AS \"_prefetch_related_val_group_id\", \
@@ -341,7 +351,7 @@ pub(crate) async fn serialize_groups(
     )
     .await?;
     let mut children = per_group(
-        ctx.pool,
+        conn,
         &ids,
         with_children.then(|| {
             format!(
@@ -357,11 +367,11 @@ pub(crate) async fn serialize_groups(
              (\"authentik_core_group\".\"group_uuid\" = \"authentik_core_groupparentage\".\"child_id\") WHERE \
              \"authentik_core_groupparentage\".\"parent_id\" = $1"
         ),
-        related_group,
+        |row, offset| related_group(row, offset, with_children),
     )
     .await?;
     let mut parents = per_group(
-        ctx.pool,
+        conn,
         &ids,
         with_parents.then(|| {
             format!(
@@ -377,7 +387,7 @@ pub(crate) async fn serialize_groups(
              (\"authentik_core_group\".\"group_uuid\" = \"authentik_core_groupparentage\".\"parent_id\") WHERE \
              \"authentik_core_groupparentage\".\"child_id\" = $1"
         ),
-        related_group,
+        |row, offset| related_group(row, offset, with_parents),
     )
     .await?;
 
@@ -402,7 +412,7 @@ pub(crate) async fn serialize_groups(
                  U1.\"group_id\" = $1)))",
             )
             .bind(id)
-            .fetch_all(ctx.pool)
+            .fetch_all(&mut *conn)
             .await
             .map_err(db)?;
             Some(
@@ -421,29 +431,24 @@ pub(crate) async fn serialize_groups(
         };
         let (user_ids, users_obj): (Vec<i32>, Vec<Option<PartialUser>>) =
             users[i].drain(..).unzip();
+        let (parent_ids, parents_obj): (Vec<_>, Vec<_>) = parents[i].drain(..).unzip();
+        let (child_ids, children_obj): (Vec<_>, Vec<_>) = children[i].drain(..).unzip();
         out.push(GroupData {
             pk: id.to_string(),
             num_pk: num_pk(id),
             name: row.try_get(2).map_err(db)?,
             is_superuser: row.try_get(3).map_err(db)?,
-            parents: parents[i].iter().map(|g| g.pk.clone()).collect(),
-            parents_obj: None,
+            parents: parent_ids,
+            parents_obj: with_parents.then(|| parents_obj.into_iter().flatten().collect()),
             users: user_ids,
             users_obj: with_users.then(|| users_obj.into_iter().flatten().collect()),
             attributes: raw_json(&attributes)?,
             roles: roles[i].iter().map(|r| r.pk.clone()).collect(),
             roles_obj: std::mem::take(&mut roles[i]),
             inherited_roles_obj: inherited,
-            children: children[i].iter().map(|g| g.pk.clone()).collect(),
-            children_obj: None,
+            children: child_ids,
+            children_obj: with_children.then(|| children_obj.into_iter().flatten().collect()),
         });
-        let entry = out.last_mut().ok_or(Decline("serializer"))?;
-        if with_parents {
-            entry.parents_obj = Some(std::mem::take(&mut parents[i]));
-        }
-        if with_children {
-            entry.children_obj = Some(std::mem::take(&mut children[i]));
-        }
     }
     Ok(out)
 }
@@ -505,7 +510,8 @@ pub async fn list(
         return Ok(drf::detail(404, "Invalid page.", ALLOW_LIST));
     };
     let rows = qs.fetch(ctx.pool, &order, Some(page.slice())).await?;
-    let results = serialize_groups(ctx, query, &rows, true).await?;
+    let mut conn = ctx.pool.acquire().await.map_err(db)?;
+    let results = serialize_groups(&mut conn, query, &rows, true).await?;
     let autocomplete =
         RawValue::from_string(AUTOCOMPLETE.to_owned()).map_err(|_| Decline("autocomplete"))?;
     Ok(drf::json(
@@ -567,7 +573,8 @@ pub async fn retrieve(
     .map_err(|_| Decline("object permission raised"))?;
     match access {
         Access::Allow => {
-            let mut groups = serialize_groups(ctx, query, &rows, true).await?;
+            let mut conn = ctx.pool.acquire().await.map_err(db)?;
+            let mut groups = serialize_groups(&mut conn, query, &rows, true).await?;
             let one = groups.pop().ok_or(Decline("database error"))?;
             Ok(drf::json(200, &one, ALLOW_DETAIL))
         }

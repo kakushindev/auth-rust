@@ -232,6 +232,42 @@ pub(crate) fn boolean_field(
     }
 }
 
+/// DRF's nullable ISO datetime field. Less common Django date syntax is
+/// left to Django rather than being reported as invalid by a stricter parser.
+pub(crate) fn nullable_datetime(value: &PyValue) -> Result<Value, FieldError> {
+    use chrono::{DateTime, Datelike as _, Timelike as _, Utc};
+
+    const INVALID: &str = "Datetime has wrong format. Use one of these formats instead: \
+                           YYYY-MM-DDThh:mm[:ss[.uuuuuu]][+HH:MM|-HH:MM|Z].";
+    static RFC3339: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"\A[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}",
+            r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\z"
+        ))
+        .expect("datetime pattern")
+    });
+    let text = match value {
+        PyValue::None => return Ok(Value::Null),
+        PyValue::Str(s) => s.to_string_lossless().ok_or(Err(Decline("surrogate")))?,
+        _ => return error(INVALID),
+    };
+    if !text.chars().any(char::is_numeric) {
+        return error(INVALID);
+    }
+    if !RFC3339.is_match(&text) {
+        return Err(Err(Decline("datetime syntax")));
+    }
+    let parsed = DateTime::parse_from_rfc3339(&text).map_err(|_| Ok(INVALID.to_owned()))?;
+    let utc = parsed.with_timezone(&Utc);
+    if !(1_i32..=9_999_i32).contains(&parsed.year()) || parsed.nanosecond() >= 1_000_000_000 {
+        return error(INVALID);
+    }
+    if !(1_i32..=9_999_i32).contains(&utc.year()) {
+        return error("Datetime value out of range.");
+    }
+    Ok(Value::String(crate::drf::datetime(utc)))
+}
+
 /// DRF's 400 for field errors, in field order.
 pub(crate) fn field_errors(errors: &[(&str, String)], allow: &'static str) -> Answer {
     crate::drf::field_errors(errors, allow)

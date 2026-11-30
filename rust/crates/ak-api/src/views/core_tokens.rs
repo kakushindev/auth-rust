@@ -7,7 +7,7 @@
 
 use ak_rbac::{Access, Model, Object, PkCast};
 use serde::Serialize;
-use sqlx::Row as _;
+use sqlx::{PgConnection, Row as _, postgres::PgRow};
 use uuid::Uuid;
 
 use crate::{
@@ -23,10 +23,10 @@ use crate::{
     },
 };
 
-const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
-const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
+pub(crate) const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
+pub(crate) const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
 
-const MODEL: Model<'static> = Model {
+pub(crate) const MODEL: Model<'static> = Model {
     app_label: "authentik_core",
     model_name: "token",
     ctype_app_label: "authentik_core",
@@ -42,8 +42,8 @@ macro_rules! col {
     };
 }
 
-const FROM: &str = "\"authentik_core_token\"";
-const SELECT: &str = concat!(
+pub(crate) const FROM: &str = "\"authentik_core_token\"";
+pub(crate) const SELECT: &str = concat!(
     col!("managed"),
     ", ",
     col!("expires"),
@@ -53,8 +53,6 @@ const SELECT: &str = concat!(
     col!("token_uuid"),
     ", ",
     col!("identifier"),
-    ", ",
-    col!("key"),
     ", ",
     col!("intent"),
     ", ",
@@ -138,7 +136,7 @@ const DEFAULT_ORDERING: &[&str] = &[
 
 /// `TokenSerializer`.
 #[derive(Serialize)]
-struct TokenData {
+pub(crate) struct TokenData {
     pk: String,
     managed: Option<String>,
     identifier: String,
@@ -154,38 +152,40 @@ fn db(_: sqlx::Error) -> Decline {
     Decline("database error")
 }
 
-async fn serialize_tokens(
-    ctx: &Context<'_>,
-    tenant: &drf::Tenant,
+pub(crate) async fn serialize_tokens(
+    conn: &mut PgConnection,
+    now: chrono::DateTime<chrono::Utc>,
+    avatars: &str,
     query: &QueryDict,
-    rows: &[sqlx::postgres::PgRow],
+    rows: &[PgRow],
 ) -> Result<Vec<TokenData>, Decline> {
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let user_id: i32 = row.try_get(7).map_err(db)?;
+        let user_id: i32 = row.try_get("user_id").map_err(db)?;
         // `token.user`: `User.objects.get(pk=…)`.
         let user_rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "SELECT {} FROM \"authentik_core_user\" WHERE \"authentik_core_user\".\"id\" = $1 LIMIT 21",
             core_users::SELECT
         )))
         .bind(user_id)
-        .fetch_all(ctx.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(db)?;
-        let mut users = core_users::serialize_users(ctx, tenant, query, &user_rows, false).await?;
+        let mut users =
+            core_users::serialize_users_on(conn, now, avatars, query, &user_rows, false).await?;
         let user_obj = users.pop().ok_or(Decline("token without user"))?;
-        let uuid: Uuid = row.try_get(3).map_err(db)?;
-        let expires: Option<chrono::DateTime<chrono::Utc>> = row.try_get(1).map_err(db)?;
+        let uuid: Uuid = row.try_get("token_uuid").map_err(db)?;
+        let expires: Option<chrono::DateTime<chrono::Utc>> = row.try_get("expires").map_err(db)?;
         out.push(TokenData {
             pk: uuid.to_string(),
-            managed: row.try_get(0).map_err(db)?,
-            identifier: row.try_get(4).map_err(db)?,
-            intent: row.try_get(6).map_err(db)?,
+            managed: row.try_get("managed").map_err(db)?,
+            identifier: row.try_get("identifier").map_err(db)?,
+            intent: row.try_get("intent").map_err(db)?,
             user: user_id,
             user_obj,
-            description: row.try_get(8).map_err(db)?,
+            description: row.try_get("description").map_err(db)?,
             expires: expires.map(drf::datetime),
-            expiring: row.try_get(2).map_err(db)?,
+            expiring: row.try_get("expiring").map_err(db)?,
         });
     }
     Ok(out)
@@ -256,8 +256,37 @@ pub async fn list(
         return Ok(drf::detail(404, "Invalid page.", ALLOW_LIST));
     };
     let rows = qs.fetch(ctx.pool, &order, Some(page.slice())).await?;
-    let results = serialize_tokens(ctx, &tenant, query, &rows).await?;
+    let mut conn = ctx.pool.acquire().await.map_err(db)?;
+    let results = serialize_tokens(&mut conn, ctx.now, &tenant.avatars, query, &rows).await?;
     Ok(drf::json(200, &page.response(results), ALLOW_LIST))
+}
+
+/// The filtered row shared by read and write detail routes.
+pub(crate) async fn find(
+    ctx: &Context<'_>,
+    query: &QueryDict,
+    user: &User,
+    identifier: &str,
+) -> Result<Result<PgRow, Answer>, Decline> {
+    if identifier.contains('\0') {
+        return Err(Decline("NUL in lookup"));
+    }
+    let mut qs = match filter_queryset(ctx, query, user, ALLOW_DETAIL).await? {
+        Ok(qs) => qs,
+        Err(answer) => return Ok(Err(answer)),
+    };
+    let p = qs.bind(Bind::Text(identifier.to_owned()));
+    qs.filter(format!("{} = {p}", col!("identifier")));
+    let mut rows = qs.fetch(ctx.pool, &[], None).await?;
+    match rows.len() {
+        0 => Ok(Err(drf::detail(
+            404,
+            "No Token matches the given query.",
+            ALLOW_DETAIL,
+        ))),
+        1 => Ok(Ok(rows.remove(0))),
+        _ => Err(Decline("multiple objects")),
+    }
 }
 
 /// `GET /api/v3/core/tokens/{identifier}/`.
@@ -275,26 +304,12 @@ pub async fn retrieve(
         Ok(user) => user,
         Err(answer) => return Ok(answer),
     };
-    let mut qs = match filter_queryset(ctx, query, &user, ALLOW_DETAIL).await? {
-        Ok(qs) => qs,
+    let row = match find(ctx, query, &user, identifier).await? {
+        Ok(row) => row,
         Err(answer) => return Ok(answer),
     };
-    let p = qs.bind(Bind::Text(identifier.to_owned()));
-    qs.filter(format!("{} = {p}", col!("identifier")));
-    let rows = qs.fetch(ctx.pool, &[], None).await?;
-    let row = match rows.as_slice() {
-        [] => {
-            return Ok(drf::detail(
-                404,
-                "No Token matches the given query.",
-                ALLOW_DETAIL,
-            ));
-        }
-        [row] => row,
-        _ => return Err(Decline("multiple objects")),
-    };
-    let uuid: Uuid = row.try_get(3).map_err(db)?;
-    let owner: i32 = row.try_get(7).map_err(db)?;
+    let uuid: Uuid = row.try_get("token_uuid").map_err(db)?;
+    let owner: i32 = row.try_get("user_id").map_err(db)?;
     let pk_text = uuid.to_string();
     let access = ak_rbac::has_object_permission(
         ctx.pool,
@@ -310,7 +325,9 @@ pub async fn retrieve(
     .map_err(|_| Decline("object permission raised"))?;
     match access {
         Access::Allow => {
-            let mut tokens = serialize_tokens(ctx, &tenant, query, &rows).await?;
+            let mut conn = ctx.pool.acquire().await.map_err(db)?;
+            let mut tokens =
+                serialize_tokens(&mut conn, ctx.now, &tenant.avatars, query, &[row]).await?;
             let one = tokens.pop().ok_or(Decline("database error"))?;
             Ok(drf::json(200, &one, ALLOW_DETAIL))
         }

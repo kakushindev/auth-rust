@@ -61,10 +61,10 @@ Inputs where Django's own answer depends on the process are left out of the case
 `tests/writes/write_diff.py` runs after the read suite on the same three stacks (`API_SUITES="reads writes"` by default, `API_SUITES=writes` alone). `capture.sql` installs a trigger on every public table that appends each row change (table, operation, old and new row as JSON) to `m8cap.changes`. Cases run one at a time on each stack, and the harness collects that case's changes right after its response. `uncapture.sql` removes the triggers before the schema guard runs.
 
 Normalization, and nothing more:
-- A UUID or 32-hex value absent from that stack's `pg_dump` before the suite becomes `<idN>`, numbered per stack in order of appearance.
+- A UUID or 32-hex value absent from that stack's `pg_dump` before the suite becomes `<idN.M>`, numbered by its first case and then by order of appearance within that case. Later references retain that alias. Extra UUIDs in one case cannot renumber new values in later cases.
 - A timestamp from the case's start onward becomes `<now>`.
-- A `bytea` task message becomes `<bytea>` (tests/events checks it byte for byte).
-- Rows no case request wrote are dropped: the embedded outpost's state heartbeat in the cache table, and on the references the `system_exception` events that the Go server's IPC brand polling causes (user agent `goauthentik.io/ipc/`), with the dispatch task whose pickled message carries that event's UUID and the task's log. The polling itself is an open item in COMPATIBILITY_REPORT. Its fresh UUIDs would otherwise shift every later case's placeholders.
+- A task's pickled `message` is compared as its `pickletools.genops` opcodes (read, never run): 128-bit integers become `uuid:<text>` (so fresh UUIDs get their placeholders), epoch milliseconds become `<ms>`, `FRAME` lengths are dropped. Every other opcode and argument, including the dispatched actors' arguments and string interning (memo references), is compared.
+- Rows no case request wrote are dropped: the embedded outpost's state heartbeat, WebSocket channel membership insertions/deletions from connect and disconnect, and the reference IPC brand-polling errors (`goauthentik.io/ipc/`) with their dispatch task and log. Messages sent by a REST request to connected channels are still compared. IPC polling is an open item in COMPATIBILITY_REPORT.
 
 Integer keys are not normalized: an m2m row's serial id is compared literally, so the order Django inserts rows in (`ak_api::pyset`) is checked as well. Fixture rows that have random keys are found per stack by lookups in the case (`{role:…}`, `{notification:…}`, `{initial:…}`, resolved in paths and JSON bodies).
 

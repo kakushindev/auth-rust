@@ -229,7 +229,8 @@ pub fn handles(method: &str, path: &str) -> bool {
                 | Route::RulesList
                 | Route::TransportsList
                 | Route::BrandsList
-                | Route::GroupsList,
+                | Route::GroupsList
+                | Route::TokensList,
             ),
         )
         | (
@@ -244,7 +245,8 @@ pub fn handles(method: &str, path: &str) -> bool {
                 | Route::BrandsRetrieve(_)
                 | Route::GroupsRetrieve(_),
             ),
-        ) => true,
+        )
+        | ("PATCH" | "DELETE", Some(Route::TokensRetrieve(_))) => true,
         _ => false,
     }
 }
@@ -335,17 +337,34 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             ))
             .await,
         ),
-        Route::GroupsRetrieve(pk) if req.method == "PATCH" => (
+        Route::GroupsRetrieve(pk) if matches!(req.method, "PATCH" | "PUT") => (
             "core_groups_update",
             Box::pin(crud::update::<views::core_groups_write::Groups>(
                 ctx, req, &query, pk,
             ))
             .await,
         ),
-        // A `PUT` applies the relations' `default: list`, not reproduced.
-        Route::GroupsRetrieve(_) if req.method == "PUT" => {
-            ("core_groups_update", Err(Decline("group PUT")))
-        }
+        Route::TokensList if req.method == "POST" => (
+            "core_tokens_create",
+            Box::pin(crud::create::<views::core_tokens_write::Tokens>(
+                ctx, req, &query,
+            ))
+            .await,
+        ),
+        Route::TokensRetrieve(pk) if req.method == "PATCH" => (
+            "core_tokens_update",
+            Box::pin(crud::update::<views::core_tokens_write::Tokens>(
+                ctx, req, &query, pk,
+            ))
+            .await,
+        ),
+        Route::TokensRetrieve(pk) if req.method == "DELETE" => (
+            "core_tokens_destroy",
+            Box::pin(crud::destroy::<views::core_tokens_write::Tokens>(
+                ctx, req, &query, pk,
+            ))
+            .await,
+        ),
         Route::BrandsList if req.method == "POST" => (
             "core_brands_create",
             Box::pin(crud::create::<views::core_brands_write::Brands>(
@@ -610,7 +629,30 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
 
 #[cfg(test)]
 mod tests {
+    /// The server runs `serve` in an axum handler, so its future must be `Send`
+    /// for every lifetime. Generic sqlx executors (`Acquire<'c>`) inside it break
+    /// that with an opaque `Handler` error in the server; this names the cause.
+    #[expect(dead_code, reason = "a compile-time check")]
+    fn serve_is_send(
+        ctx: &'static Context<'static>,
+        req: &'static ApiRequest<'static>,
+    ) -> impl Send {
+        serve(ctx, req)
+    }
+
     use super::*;
+
+    #[test]
+    fn token_write_routes_match_promoted_methods() {
+        let list = "/api/v3/core/tokens/";
+        let detail = "/api/v3/core/tokens/test-token/";
+        assert!(handles("POST", list));
+        assert!(handles("PATCH", detail));
+        assert!(handles("DELETE", detail));
+        assert!(!handles("PUT", detail));
+        assert!(!handles("GET", "/api/v3/core/tokens/test-token/view_key/"));
+        assert!(!handles("POST", "/api/v3/core/tokens/test-token/set_key/"));
+    }
 
     #[test]
     fn routes_match_drf_router() {
@@ -643,7 +685,7 @@ mod tests {
         assert!(handles("DELETE", "/api/v3/rbac/roles/abc/"));
         assert!(!handles("POST", "/api/v3/rbac/roles/abc/"));
         assert!(!handles("PUT", "/api/v3/rbac/roles/"));
-        assert!(!handles("POST", "/api/v3/core/brands/"));
+        assert!(handles("POST", "/api/v3/core/brands/"));
         assert!(!handles("HEAD", "/api/v3/rbac/roles/"));
         assert!(handles(
             "POST",

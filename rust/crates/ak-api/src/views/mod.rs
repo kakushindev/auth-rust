@@ -8,6 +8,7 @@ pub mod core_brands_write;
 pub mod core_groups;
 pub mod core_groups_write;
 pub mod core_tokens;
+pub(crate) mod core_tokens_write;
 pub mod core_users;
 pub mod crypto_certificatekeypairs;
 pub mod events_events;

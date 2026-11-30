@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 use md5::{Digest as _, Md5};
 use serde_json::Value;
 use sha2::Sha256;
-use sqlx::PgPool;
+use sqlx::PgConnection;
 
 use crate::{
     Decline,
@@ -190,7 +190,7 @@ fn hostname(url: &str) -> Result<String, Decline> {
 
 /// `avatar_mode_url` from the cache.
 async fn mode_url(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     now: DateTime<Utc>,
     user: &AvatarUser<'_>,
     mode: &str,
@@ -213,17 +213,17 @@ async fn mode_url(
     let host = hostname(&formatted)?;
     let available_key = format!("goauthentik.io/lib/avatars/{host}/available");
     // `cache.get(key, True)`: a missing key counts as available.
-    if let Some(available) = cache::get(pool, now, &available_key, writes).await?
+    if let Some(available) = cache::get(&mut *conn, now, &available_key, writes).await?
         && !available.truthy()
     {
         return Ok(None);
     }
     let image_key = format!("goauthentik.io/lib/avatars/{host}/{mail_hash}");
-    if !cache::has_key(pool, now, &image_key).await? {
+    if !cache::has_key(&mut *conn, now, &image_key).await? {
         return Err(Decline("avatar not cached"));
     }
     writes.push(Write::Touch(image_key.clone()));
-    match cache::get_touched(pool, &image_key).await? {
+    match cache::get_touched(conn, &image_key).await? {
         None | Some(PyValue::None) => Ok(None),
         Some(PyValue::Str(url)) => Ok(Some(url).filter(|u| !u.is_empty())),
         Some(PyValue::Bool(_)) => Err(Decline("avatar cache value")),
@@ -237,7 +237,7 @@ async fn mode_url(
 /// A [`Decline`] whenever Django would leave the cache (an outbound check)
 /// or the reproduced cases.
 pub async fn resolve(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     now: DateTime<Utc>,
     modes: &str,
     user: &AvatarUser<'_>,
@@ -250,10 +250,10 @@ pub async fn resolve(
             "gravatar" => {
                 let hash = hex::encode(Sha256::digest(user.email.to_lowercase().as_bytes()));
                 let url = format!("{GRAVATAR_URL}/avatar/{hash}?size=158&rating=g&default=404");
-                mode_url(pool, now, user, &url, writes).await?
+                mode_url(&mut *conn, now, user, &url, writes).await?
             }
             m if m.starts_with("attributes.") => mode_attribute(user, &m[11..])?,
-            m if m.contains("://") => mode_url(pool, now, user, m, writes).await?,
+            m if m.contains("://") => mode_url(&mut *conn, now, user, m, writes).await?,
             _ => None,
         };
         if let Some(avatar) = avatar {

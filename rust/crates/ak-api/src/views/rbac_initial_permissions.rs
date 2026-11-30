@@ -6,7 +6,7 @@
 
 use ak_rbac::{Access, Model, Object, PkCast};
 use serde::Serialize;
-use sqlx::Row as _;
+use sqlx::{Executor, Postgres, Row as _};
 use uuid::Uuid;
 
 use crate::{
@@ -84,8 +84,8 @@ pub(crate) async fn filter_queryset(
 
 /// The rows plus their `permissions.all()` in `Permission`'s default
 /// ordering (`content_type__app_label`, `content_type__model`, `codename`).
-pub(crate) async fn serialize(
-    ctx: &Context<'_>,
+pub(crate) async fn serialize<'e, E: Executor<'e, Database = Postgres>>(
+    executor: E,
     rows: &[sqlx::postgres::PgRow],
 ) -> Result<Vec<InitialPermissions>, Decline> {
     let db = |_| Decline("database error");
@@ -112,7 +112,7 @@ pub(crate) async fn serialize(
          ANY($1) ORDER BY c.app_label ASC, c.model ASC, p.codename ASC",
     )
     .bind(&ids)
-    .fetch_all(ctx.pool)
+    .fetch_all(executor)
     .await
     .map_err(db)?;
     for row in &perms {
@@ -155,7 +155,7 @@ pub async fn list(
     let rows = qs
         .fetch(ctx.pool, COLUMNS, &order, Some(page.slice()))
         .await?;
-    let results = serialize(ctx, &rows).await?;
+    let results = serialize(ctx.pool, &rows).await?;
     Ok(drf::json(200, &page.response(results), ALLOW_LIST))
 }
 
@@ -204,7 +204,7 @@ pub async fn retrieve(
     .map_err(|_| Decline("object permission raised"))?;
     match access {
         Access::Allow => {
-            let mut results = serialize(ctx, &rows).await?;
+            let mut results = serialize(ctx.pool, &rows).await?;
             let one = results.pop().ok_or(Decline("database error"))?;
             Ok(drf::json(200, &one, ALLOW_DETAIL))
         }

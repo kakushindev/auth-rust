@@ -8,7 +8,7 @@
 
 use ak_rbac::{Access, Model, Object, PkCast};
 use serde::Serialize;
-use sqlx::Row as _;
+use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
 use crate::{
@@ -113,7 +113,7 @@ fn db(_: sqlx::Error) -> Decline {
 }
 
 pub(crate) async fn serialize(
-    ctx: &Context<'_>,
+    conn: &mut PgConnection,
     query: &QueryDict,
     rows: &[sqlx::postgres::PgRow],
 ) -> Result<Vec<RuleData>, Decline> {
@@ -129,7 +129,7 @@ pub(crate) async fn serialize(
              \"authentik_events_notificationrule_transports\".\"notificationrule_id\" = $1",
         )
         .bind(pk)
-        .fetch_all(ctx.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(db)?;
         let group: Option<Uuid> = row.try_get(5).map_err(db)?;
@@ -142,10 +142,10 @@ pub(crate) async fn serialize(
                     core_groups::SELECT
                 )))
                 .bind(id)
-                .fetch_all(ctx.pool)
+                .fetch_all(&mut *conn)
                 .await
                 .map_err(db)?;
-                core_groups::serialize_groups(ctx, query, &rows, false)
+                core_groups::serialize_groups(conn, query, &rows, false)
                     .await?
                     .pop()
             }
@@ -232,7 +232,8 @@ pub async fn list(
         return Ok(drf::detail(404, "Invalid page.", ALLOW_LIST));
     };
     let rows = qs.fetch(ctx.pool, &order, Some(page.slice())).await?;
-    let results = serialize(ctx, query, &rows).await?;
+    let mut conn = ctx.pool.acquire().await.map_err(db)?;
+    let results = serialize(&mut conn, query, &rows).await?;
     Ok(drf::json(200, &page.response(results), ALLOW_LIST))
 }
 
@@ -285,7 +286,8 @@ pub async fn retrieve(
     .map_err(|_| Decline("object permission raised"))?;
     match access {
         Access::Allow => {
-            let mut one = serialize(ctx, query, &rows).await?;
+            let mut conn = ctx.pool.acquire().await.map_err(db)?;
+            let mut one = serialize(&mut conn, query, &rows).await?;
             Ok(drf::json(
                 200,
                 &one.pop().ok_or(Decline("database error"))?,

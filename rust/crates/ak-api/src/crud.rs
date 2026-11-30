@@ -13,7 +13,7 @@
 //!    assign anything;
 //! 4. one transaction: `save()` (an INSERT, or an UPDATE of every column
 //!    with the values `get_object()` read), `AuditMiddleware`'s event,
-//!    then each many-to-many `set()`;
+//!    then each many-to-many `set()` and the response serializer;
 //! 5. for a delete, the collector's related rows ([`Resource::collect`]):
 //!    their events, then the instance's, then the deletes.
 //!
@@ -40,6 +40,7 @@
 
 use std::{
     collections::HashMap,
+    pin::Pin,
     sync::{Mutex, OnceLock},
 };
 
@@ -104,6 +105,12 @@ pub(crate) enum Kind {
         column: &'static str,
         null: bool,
     },
+    /// Non-null `PrimaryKeyRelatedField` to an integer primary key.
+    ForeignInt {
+        table: &'static str,
+        column: &'static str,
+    },
+    NullableDateTime,
     /// `ManyRelatedField` of `PrimaryKeyRelatedField`s to an integer
     /// primary key.
     ManyInt {
@@ -209,11 +216,25 @@ pub(crate) struct Collected {
     pub deletes: Vec<(&'static str, Vec<i32>)>,
 }
 
+pub(crate) type PrepareSave =
+    for<'a> fn(
+        &'a Context<'a>,
+        &'a Tenant,
+        &'a User,
+        &'a mut Row,
+        bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), Decline>> + Send + 'a>>;
+
 /// A viewset served by this module.
 pub(crate) trait Resource {
     const SPEC: Spec;
     const ALLOW_LIST: &'static str;
     const ALLOW_DETAIL: &'static str;
+    const SUPERUSER_ONLY: bool = false;
+    /// Columns owned by other write paths, kept in the database on update.
+    const UPDATE_EXCLUDED_COLUMNS: &'static [&'static str] = &[];
+    /// Request-dependent defaults on validated columns, before merging a saved row.
+    const PREPARE_SAVE: Option<PrepareSave> = None;
 
     /// `get_object()` up to the object permission: the list's filters and
     /// the lookup, or their 404.
@@ -224,12 +245,13 @@ pub(crate) trait Resource {
         pk: &str,
     ) -> Result<Result<Found, Answer>, Decline>;
 
-    /// The serializer's output for the saved row. `data` is the request's
-    /// (after a create or update, a field the request set renders from it,
-    /// as Django's in-memory instance does). `query` is the request's, for
-    /// nested serializers that read it (`GroupSerializer`'s `include_*`).
+    /// The serializer's output for the saved row, on the write's connection.
+    /// `data` is the request's (after a create or update, a field the request
+    /// set renders from it, as Django's in-memory instance does). `query` is
+    /// the request's, for serializers that read it (`GroupSerializer`'s
+    /// `include_*`).
     async fn render(
-        ctx: &Context<'_>,
+        conn: &mut PgConnection,
         query: &QueryDict,
         row: &Row,
         data: Option<&Data>,
@@ -245,6 +267,32 @@ pub(crate) trait Resource {
         _row: &Row,
     ) -> Result<(), Decline> {
         Ok(())
+    }
+
+    /// `validate_<field>(value)` of a many-to-many field: its message, or
+    /// `None`.
+    async fn validate_many(
+        _ctx: &Context<'_>,
+        _user: &User,
+        _field: &'static str,
+        _ids: &Ids,
+        _current: Option<&Row>,
+    ) -> Result<Option<String>, Decline> {
+        Ok(None)
+    }
+
+    /// Writes the many-to-many fields itself (signals, custom through
+    /// models), in place of [`set_m2m`] for each: `true` when it did.
+    /// `m2m` holds the request's fields in serializer order.
+    async fn set_relations(
+        _ctx: &Context<'_>,
+        _session: &mut Session<'_>,
+        _row: &Row,
+        _m2m: &[(&'static Through, Ids)],
+        _created: bool,
+        _partial: bool,
+    ) -> Result<bool, Decline> {
+        Ok(false)
     }
 
     /// The rows deleted with `row`.
@@ -277,7 +325,7 @@ pub(crate) trait Resource {
 }
 
 /// A table's columns in `attnum` order, read once per process.
-async fn columns(ctx: &Context<'_>, table: &'static str) -> Result<Vec<String>, Decline> {
+async fn columns(conn: &mut PgConnection, table: &'static str) -> Result<Vec<String>, Decline> {
     static CACHE: OnceLock<Mutex<HashMap<&'static str, Vec<String>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Mutex::default);
     if let Some(columns) = cache.lock().map_err(|_| Decline("lock"))?.get(table) {
@@ -288,7 +336,7 @@ async fn columns(ctx: &Context<'_>, table: &'static str) -> Result<Vec<String>, 
          AND NOT attisdropped ORDER BY attnum",
     )
     .bind(table)
-    .fetch_all(ctx.pool)
+    .fetch_all(conn)
     .await
     .map_err(db)?;
     if columns.is_empty() {
@@ -337,13 +385,12 @@ async fn load(
 
 /// Django's INSERT: every column but an `AutoField`, from `values`.
 async fn insert(
-    ctx: &Context<'_>,
     conn: &mut PgConnection,
     (table, pk_column): (&'static str, &str),
     serial: bool,
     values: &Row,
 ) -> Result<Row, Decline> {
-    let mut cols = columns(ctx, table).await?;
+    let mut cols = columns(conn, table).await?;
     if serial {
         cols.retain(|c| c != pk_column);
     }
@@ -362,13 +409,13 @@ async fn insert(
 /// `save()` on an existing row: an UPDATE of every column but the key.
 /// A table with no other column is not updated (`_save_table` skips it).
 async fn update_row(
-    ctx: &Context<'_>,
     conn: &mut PgConnection,
     (table, pk_column): (&'static str, &str),
     values: &Row,
+    excluded: &[&str],
 ) -> Result<Option<Row>, Decline> {
-    let mut cols = columns(ctx, table).await?;
-    cols.retain(|c| c != pk_column);
+    let mut cols = columns(conn, table).await?;
+    cols.retain(|c| c != pk_column && !excluded.contains(&c.as_str()));
     if cols.is_empty() {
         return Ok(Some(values.clone()));
     }
@@ -436,7 +483,7 @@ fn pk_text(value: &Value) -> Result<String, Decline> {
 }
 
 /// `model_to_dict(instance)`.
-fn audit_model(spec: &Spec, row: &Row) -> Result<Option<Value>, Decline> {
+pub(crate) fn audit_model(spec: &Spec, row: &Row) -> Result<Option<Value>, Decline> {
     let Some(name) = &spec.audit else {
         return Ok(None);
     };
@@ -834,7 +881,7 @@ pub(crate) enum Ids {
 
 impl Ids {
     /// The related key's SQL type.
-    fn sql_type(&self) -> &'static str {
+    pub(crate) fn sql_type(&self) -> &'static str {
         match self {
             Self::Int(_) => "int",
             Self::Uuid(_) => "uuid",
@@ -851,7 +898,11 @@ impl Ids {
 
     /// `target_ids.difference(present)` in `CPython`'s set order, over
     /// `new` (the ids to add, possibly repeated) as texts.
-    fn missing(&self, new: &[String], present: &[String]) -> Result<Vec<String>, Decline> {
+    pub(crate) fn missing(
+        &self,
+        new: &[String],
+        present: &[String],
+    ) -> Result<Vec<String>, Decline> {
         match self {
             Self::Int(_) => {
                 let parse = |t: &String| t.parse::<i64>().map_err(|_| Decline("m2m id"));
@@ -1059,6 +1110,27 @@ async fn validate<R: Resource>(
                     Err(error) => fail(error)?,
                 },
             },
+            Kind::ForeignInt { table, column } => match data.get(field.name) {
+                None if required => fail(Ok("This field is required.".into()))?,
+                None => {}
+                Some(PyValue::None) => fail(Ok("This field may not be null.".into()))?,
+                Some(value) => match pk_int(ctx, table, column, value).await {
+                    Ok(id) => {
+                        valid.values.insert(field.column.into(), Value::from(id));
+                    }
+                    Err(error) => fail(error)?,
+                },
+            },
+            Kind::NullableDateTime => match data.get(field.name) {
+                None if required => fail(Ok("This field is required.".into()))?,
+                None => {}
+                Some(value) => match crate::write::nullable_datetime(value) {
+                    Ok(value) => {
+                        valid.values.insert(field.column.into(), value);
+                    }
+                    Err(error) => fail(error)?,
+                },
+            },
             Kind::ManyInt {
                 table,
                 column,
@@ -1067,7 +1139,13 @@ async fn validate<R: Resource>(
                 None if required => fail(Ok("This field is required.".into()))?,
                 None => {}
                 Some(value) => match many_int(ctx, table, column, value).await {
-                    Ok(ids) => valid.m2m.push((through, Ids::Int(ids))),
+                    Ok(ids) => {
+                        let ids = Ids::Int(ids);
+                        match R::validate_many(ctx, user, field.name, &ids, current).await? {
+                            Some(message) => errors.push((field.name, message)),
+                            None => valid.m2m.push((through, ids)),
+                        }
+                    }
                     Err(error) => fail(error)?,
                 },
             },
@@ -1079,7 +1157,13 @@ async fn validate<R: Resource>(
                 None if required => fail(Ok("This field is required.".into()))?,
                 None => {}
                 Some(value) => match many_uuid(ctx, table, column, value).await {
-                    Ok(ids) => valid.m2m.push((through, Ids::Uuid(ids))),
+                    Ok(ids) => {
+                        let ids = Ids::Uuid(ids);
+                        match R::validate_many(ctx, user, field.name, &ids, current).await? {
+                            Some(message) => errors.push((field.name, message)),
+                            None => valid.m2m.push((through, ids)),
+                        }
+                    }
                     Err(error) => fail(error)?,
                 },
             },
@@ -1209,7 +1293,7 @@ async fn set_m2m(
 }
 
 /// A write's transaction with the audit context.
-struct Session<'a> {
+pub(crate) struct Session<'a> {
     tx: Transaction<'static, Postgres>,
     audit: Option<Audit<'a>>,
 }
@@ -1249,7 +1333,42 @@ impl<'a> Session<'a> {
         })
     }
 
-    async fn event(
+    /// The write's connection.
+    pub(crate) fn conn(&mut self) -> &mut PgConnection {
+        &mut self.tx
+    }
+
+    async fn render_and_commit<R: Resource>(
+        mut self,
+        query: &QueryDict,
+        row: &Row,
+        data: &Data,
+        status: u16,
+        allow: &'static str,
+    ) -> Result<Answer, Decline> {
+        // A serializer can decline after reading the new relations. Roll
+        // back before Django receives the original write.
+        let answer = match R::render(self.conn(), query, row, Some(data), status, allow).await {
+            Ok(answer) => answer,
+            Err(decline) => {
+                let _ = self.tx.rollback().await;
+                return Err(decline);
+            }
+        };
+        Ok(self.commit(answer, allow).await)
+    }
+
+    async fn commit(self, answer: Answer, allow: &'static str) -> Answer {
+        // A connection failure during COMMIT can leave the outcome unknown.
+        // Reply locally so the original write is never replayed in Django.
+        if self.tx.commit().await.is_err() {
+            return drf::detail(500, "Internal server error.", allow);
+        }
+        answer
+    }
+
+    /// An `AuditMiddleware` event (`model` is `model_to_dict`).
+    pub(crate) async fn event(
         &mut self,
         ctx: &Context<'_>,
         action: &str,
@@ -1261,6 +1380,15 @@ impl<'a> Session<'a> {
             _ => Err(Decline("audit mismatch")),
         }
     }
+}
+
+fn admit_user<R: Resource>(user: &User) -> Result<(), Decline> {
+    if R::SUPERUSER_ONLY
+        && (!user.is_authenticated() || !user.subject().is_active || !user.subject().is_superuser)
+    {
+        return Err(Decline("superuser write required"));
+    }
+    Ok(())
 }
 
 /// The audit context's client; only an audited write needs it.
@@ -1333,6 +1461,7 @@ pub(crate) async fn create<R: Resource>(
         Ok(user) => user,
         Err(answer) => return Ok(answer),
     };
+    admit_user::<R>(&user)?;
     let allowed =
         ak_rbac::has_permission(ctx.pool, user.subject(), "POST", &spec.model, false, false)
             .await
@@ -1341,10 +1470,13 @@ pub(crate) async fn create<R: Resource>(
         return Ok(drf::permission_denied(&user, R::ALLOW_LIST));
     }
     let data = json_body(req)?;
-    let valid = match validate::<R>(ctx, &user, body(spec, &data)?, false, None).await? {
+    let mut valid = match validate::<R>(ctx, &user, body(spec, &data)?, false, None).await? {
         Ok(valid) => valid,
         Err(errors) => return Ok(field_errors(&errors, R::ALLOW_LIST)),
     };
+    if let Some(prepare) = R::PREPARE_SAVE {
+        prepare(ctx, &tenant, &user, &mut valid.values, true).await?;
+    }
     let Model {
         db_table: table,
         pk_column,
@@ -1374,7 +1506,6 @@ pub(crate) async fn create<R: Resource>(
             parent_values.insert((*column).into(), default.value());
         }
         insert(
-            ctx,
             &mut session.tx,
             (parent.table, parent.pk_column),
             false,
@@ -1383,17 +1514,20 @@ pub(crate) async fn create<R: Resource>(
         .await?;
     }
     let serial = matches!(spec.pk, Pk::Serial);
-    let saved = insert(ctx, &mut session.tx, (table, pk_column), serial, &values).await?;
+    let saved = insert(&mut session.tx, (table, pk_column), serial, &values).await?;
     R::post_save(ctx, &mut session.tx, &saved).await?;
     session
         .event(ctx, "model_created", audit_model(spec, &saved)?)
         .await?;
     let pk = saved.get(spec.model.pk_column).ok_or(Decline("pk"))?;
-    for (through, ids) in &valid.m2m {
-        set_m2m(&mut session.tx, through, pk, ids).await?;
+    if !R::set_relations(ctx, &mut session, &saved, &valid.m2m, true, false).await? {
+        for (through, ids) in &valid.m2m {
+            set_m2m(&mut session.tx, through, pk, ids).await?;
+        }
     }
-    session.tx.commit().await.map_err(db)?;
-    R::render(ctx, query, &saved, Some(&data), 201, R::ALLOW_LIST).await
+    session
+        .render_and_commit::<R>(query, &saved, &data, 201, R::ALLOW_LIST)
+        .await
 }
 
 /// `update()`/`partial_update()`: `PUT`/`PATCH` on the detail route.
@@ -1409,6 +1543,7 @@ pub(crate) async fn update<R: Resource>(
         Ok(user) => user,
         Err(answer) => return Ok(answer),
     };
+    admit_user::<R>(&user)?;
     let current = match get_object::<R>(ctx, req, query, &user, pk).await? {
         Ok(row) => row,
         Err(answer) => return Ok(answer),
@@ -1416,11 +1551,14 @@ pub(crate) async fn update<R: Resource>(
     let key = current.get(spec.model.pk_column).ok_or(Decline("pk"))?;
     let data = json_body(req)?;
     let partial = req.method == "PATCH";
-    let valid = match validate::<R>(ctx, &user, body(spec, &data)?, partial, Some(&current)).await?
-    {
-        Ok(valid) => valid,
-        Err(errors) => return Ok(field_errors(&errors, R::ALLOW_DETAIL)),
-    };
+    let mut valid =
+        match validate::<R>(ctx, &user, body(spec, &data)?, partial, Some(&current)).await? {
+            Ok(valid) => valid,
+            Err(errors) => return Ok(field_errors(&errors, R::ALLOW_DETAIL)),
+        };
+    if let Some(prepare) = R::PREPARE_SAVE {
+        prepare(ctx, &tenant, &user, &mut valid.values, false).await?;
+    }
     let parent_row = match &spec.parent {
         Some(parent) => Some(
             load(ctx, parent.table, parent.pk_column, &pk_text(key)?)
@@ -1437,19 +1575,19 @@ pub(crate) async fn update<R: Resource>(
     // again.
     if let (Some(parent), Some(parent_row)) = (&spec.parent, &parent_row) {
         update_row(
-            ctx,
             &mut session.tx,
             (parent.table, parent.pk_column),
             parent_row,
+            &[],
         )
         .await?
         .ok_or(Decline("parent gone"))?;
     }
     let saved = update_row(
-        ctx,
         &mut session.tx,
         (spec.model.db_table, spec.model.pk_column),
         &values,
+        R::UPDATE_EXCLUDED_COLUMNS,
     )
     .await?
     .ok_or(Decline("row gone"))?;
@@ -1457,11 +1595,14 @@ pub(crate) async fn update<R: Resource>(
     session
         .event(ctx, "model_updated", audit_model(spec, &saved)?)
         .await?;
-    for (through, ids) in &valid.m2m {
-        set_m2m(&mut session.tx, through, key, ids).await?;
+    if !R::set_relations(ctx, &mut session, &saved, &valid.m2m, false, partial).await? {
+        for (through, ids) in &valid.m2m {
+            set_m2m(&mut session.tx, through, key, ids).await?;
+        }
     }
-    session.tx.commit().await.map_err(db)?;
-    R::render(ctx, query, &saved, Some(&data), 200, R::ALLOW_DETAIL).await
+    session
+        .render_and_commit::<R>(query, &saved, &data, 200, R::ALLOW_DETAIL)
+        .await
 }
 
 /// `destroy()`: `DELETE` on the detail route.
@@ -1477,6 +1618,7 @@ pub(crate) async fn destroy<R: Resource>(
         Ok(user) => user,
         Err(answer) => return Ok(answer),
     };
+    admit_user::<R>(&user)?;
     let current = match get_object::<R>(ctx, req, query, &user, pk).await? {
         Ok(row) => row,
         Err(answer) => return Ok(answer),
@@ -1523,6 +1665,7 @@ pub(crate) async fn destroy<R: Resource>(
     if let (Some(parent), Some(row)) = (&spec.parent, parent_row) {
         delete_row(&mut session.tx, (parent.table, parent.pk_column), row).await?;
     }
-    session.tx.commit().await.map_err(db)?;
-    Ok(no_content(R::ALLOW_DETAIL))
+    Ok(session
+        .commit(no_content(R::ALLOW_DETAIL), R::ALLOW_DETAIL)
+        .await)
 }

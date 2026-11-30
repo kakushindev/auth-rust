@@ -617,9 +617,9 @@ pub async fn resolve(
 /// # Errors
 ///
 /// A database error.
-pub async fn install_id(pool: &PgPool) -> Result<String, Error> {
+pub async fn install_id<'e, E: sqlx::PgExecutor<'e>>(executor: E) -> Result<String, Error> {
     let id: String = sqlx::query_scalar("SELECT id FROM authentik_install_id ORDER BY id LIMIT 1")
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await?;
     Ok(id)
 }

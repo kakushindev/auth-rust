@@ -2,6 +2,18 @@
 
 Durable resume point for the authentik → Rust rewrite. Update at the end of every batch.
 
+## Batch 35 — 2026-11-30
+
+- **Group relation writes** (`views/core_groups_write.rs`): `parents`, `users` (with `PUT`'s `default: list`) and `roles` are `set()` as Django's `ManyRelatedManager` does: model order on a create (`roles`, `parents`, `users`), serializer order on an update; `pre_remove`/`pre_add` send `AuditMiddleware`'s `model_updated`, removed `GroupParentageNode`s get the collector's `model_deleted` events, and `users`' `post_remove`/`post_add` send the sync providers' `*_sync_m2m_dispatch` with `pk_set` in CPython's set order. `validate_users`/`validate_parents`/`validate_roles` are ported; `children` is read-only (a reverse relation through a custom model). `PUT` is served.
+- **Token writes** (`views/core_tokens_write.rs`, started by a parallel Codex session and verified here): unmanaged API-token create/PATCH/delete for active superusers; other token writes stay with Django.
+- Renders run on the write's transaction before commit (cache and avatar helpers take the connection), fixing a replay where the response saw committed state Django had not.
+- **Fixed after the merge of the two sessions' trees**: the server no longer compiled (`forward_request` not a `Handler`): generic `Acquire<'c>` executors in `avatar::resolve`/`cache::apply` made `ak_api::serve`'s future not `Send` for every lifetime. They take `&mut PgConnection`; a test-build check (`serve_is_send`) now names that cause directly. Also `install_id`'s `impl Trait` parameter (clippy).
+- Harness: task messages are compared opcode by opcode (`pickle_ops`), so dispatched actors' arguments are checked, not just presence; placeholders are numbered per case; WebSocket channel membership churn is dropped; compose namespace, ports and report paths are configurable (`API_PROJECT`, `API_PORT_OFFSET`, `API_REPORT_DIR`, …; defaults unchanged); expected status and Rust coverage are asserted per case.
+- Evidence (combined tree): `quick.sh` over all 11 write groups 396 equal + 4 nondeterministic (all Django-served) of 400, 373 Rust-served; reads for the 8 touched endpoints 8 044/8 044 equal, session and logout state ok, schema guard clean; clippy `-D warnings` clean on `ak-auth`, `ak-api` and the server; `cargo test -p ak-api` 31 passed.
+
+### Exact next action
+Close M8: the remaining ported viewsets' writes (users, certificate key pairs, notification webhook mappings — the latter needs expression validation, M9b), group deletes with parentage, then the full `tests/api/run.sh` (reads + writes) as the M8 gate.
+
 ## Batch 34 — 2026-11-30
 
 - **Group writes, part 1** (`views/core_groups_write.rs`): create, PATCH and delete of `name` (unique, "Group with this name already exists."), `is_superuser` (`validate_is_superuser`: `enable_`/`disable_group_superuser`, model-wide or on the group) and `attributes`. A body naming `parents`/`users`/`roles`/`children`, and any `PUT` (their `default: list` clears relations), decline; on a create those defaults set nothing. `AgentAuth` declines.

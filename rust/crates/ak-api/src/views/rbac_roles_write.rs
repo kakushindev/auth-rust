@@ -9,7 +9,7 @@
 
 use serde::Serialize;
 use serde_json::json;
-use sqlx::Row as _;
+use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
 use crate::{
@@ -107,7 +107,7 @@ impl Resource for Roles {
     }
 
     async fn render(
-        _ctx: &Context<'_>,
+        _conn: &mut PgConnection,
         _query: &QueryDict,
         row: &Row,
         _data: Option<&Data>,
@@ -259,9 +259,32 @@ impl Resource for Roles {
     /// No `post_save` receivers before `AuditMiddleware`'s.
     async fn post_save(
         _ctx: &Context<'_>,
-        _conn: &mut sqlx::PgConnection,
+        _conn: &mut PgConnection,
         _row: &Row,
     ) -> Result<(), Decline> {
         Ok(())
+    }
+
+    /// No `validate_<field>` on many-to-many fields.
+    async fn validate_many(
+        _ctx: &Context<'_>,
+        _user: &User,
+        _field: &'static str,
+        _ids: &crate::crud::Ids,
+        _current: Option<&Row>,
+    ) -> Result<Option<String>, Decline> {
+        Ok(None)
+    }
+
+    /// Many-to-many fields are set by the engine.
+    async fn set_relations(
+        _ctx: &Context<'_>,
+        _session: &mut crate::crud::Session<'_>,
+        _row: &Row,
+        _m2m: &[(&'static crate::crud::Through, crate::crud::Ids)],
+        _created: bool,
+        _partial: bool,
+    ) -> Result<bool, Decline> {
+        Ok(false)
     }
 }

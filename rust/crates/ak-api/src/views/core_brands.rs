@@ -8,7 +8,7 @@
 use ak_rbac::{Access, Model, Object, PkCast};
 use serde::Serialize;
 use serde_json::value::RawValue;
-use sqlx::Row as _;
+use sqlx::{Executor, Postgres, Row as _};
 use uuid::Uuid;
 
 use crate::{
@@ -275,8 +275,8 @@ pub(crate) async fn filter_queryset(
     Ok(Ok(qs))
 }
 
-pub(crate) async fn serialize(
-    ctx: &Context<'_>,
+pub(crate) async fn serialize<'e, E: Executor<'e, Database = Postgres>>(
+    executor: E,
     row: &sqlx::postgres::PgRow,
 ) -> Result<Brand, Decline> {
     let db = |_| Decline("database error");
@@ -296,7 +296,7 @@ pub(crate) async fn serialize(
          \"authentik_brands_brand_client_certificates\".\"brand_id\" = $1",
     )
     .bind(brand_uuid)
-    .fetch_all(ctx.pool)
+    .fetch_all(executor)
     .await
     .map_err(db)?;
     let attributes: String = row.try_get(16).map_err(db)?;
@@ -356,7 +356,7 @@ pub async fn list(
     let rows = qs.fetch(ctx.pool, &order, Some(page.slice())).await?;
     let mut results = Vec::with_capacity(rows.len());
     for row in &rows {
-        results.push(serialize(ctx, row).await?);
+        results.push(serialize(ctx.pool, row).await?);
     }
     Ok(drf::json(200, &page.response(results), ALLOW_LIST))
 }
@@ -409,7 +409,11 @@ pub async fn retrieve(
     .await
     .map_err(|_| Decline("object permission raised"))?;
     match access {
-        Access::Allow => Ok(drf::json(200, &serialize(ctx, row).await?, ALLOW_DETAIL)),
+        Access::Allow => Ok(drf::json(
+            200,
+            &serialize(ctx.pool, row).await?,
+            ALLOW_DETAIL,
+        )),
         Access::NotFound => Ok(drf::detail(404, "Not found.", ALLOW_DETAIL)),
         Access::Deny => Ok(drf::permission_denied(&user, ALLOW_DETAIL)),
     }

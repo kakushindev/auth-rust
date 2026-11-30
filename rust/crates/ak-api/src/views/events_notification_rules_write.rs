@@ -14,7 +14,7 @@
 //! with their logs), are not reproduced: such a delete stays with Django.
 
 use serde_json::Value;
-use sqlx::Row as _;
+use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
 use crate::{
@@ -151,7 +151,7 @@ impl Resource for Rules {
     /// value (no JSON field keeps a request's key order), `transports` and
     /// `destination_group_obj` are queried as the read view does.
     async fn render(
-        ctx: &Context<'_>,
+        conn: &mut PgConnection,
         query: &QueryDict,
         row: &Row,
         _data: Option<&Data>,
@@ -164,10 +164,10 @@ impl Resource for Rules {
              \"authentik_events_notificationrule\".\"policybindingmodel_ptr_id\" = $1"
         )))
         .bind(uuid)
-        .fetch_all(ctx.pool)
+        .fetch_all(&mut *conn)
         .await
         .map_err(db)?;
-        let mut out = serialize(ctx, query, &rows).await?;
+        let mut out = serialize(conn, query, &rows).await?;
         let one = out.pop().ok_or(Decline("row gone"))?;
         Ok(drf::json(status, &one, allow))
     }
@@ -226,9 +226,32 @@ impl Resource for Rules {
     /// No `post_save` receivers before `AuditMiddleware`'s.
     async fn post_save(
         _ctx: &Context<'_>,
-        _conn: &mut sqlx::PgConnection,
+        _conn: &mut PgConnection,
         _row: &Row,
     ) -> Result<(), Decline> {
         Ok(())
+    }
+
+    /// No `validate_<field>` on many-to-many fields.
+    async fn validate_many(
+        _ctx: &Context<'_>,
+        _user: &User,
+        _field: &'static str,
+        _ids: &crate::crud::Ids,
+        _current: Option<&Row>,
+    ) -> Result<Option<String>, Decline> {
+        Ok(None)
+    }
+
+    /// Many-to-many fields are set by the engine.
+    async fn set_relations(
+        _ctx: &Context<'_>,
+        _session: &mut crate::crud::Session<'_>,
+        _row: &Row,
+        _m2m: &[(&'static Through, crate::crud::Ids)],
+        _created: bool,
+        _partial: bool,
+    ) -> Result<bool, Decline> {
+        Ok(false)
     }
 }

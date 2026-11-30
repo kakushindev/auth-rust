@@ -11,7 +11,7 @@
 
 use base64::Engine as _;
 use chrono::{DateTime, Duration, SubsecRound as _, Utc};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgExecutor};
 
 use crate::Decline;
 
@@ -109,8 +109,8 @@ pub enum Write {
 /// # Errors
 ///
 /// A database error, or a value that is not a supported pickle.
-pub async fn get(
-    pool: &PgPool,
+pub async fn get<'e, E: PgExecutor<'e>>(
+    executor: E,
     now: DateTime<Utc>,
     key: &str,
     writes: &mut Vec<Write>,
@@ -121,7 +121,7 @@ pub async fn get(
          \"cache_key\" IN ($1)",
     )
     .bind(&full)
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(|_| Decline("database error"))?;
     let Some((value, expires)) = row else {
@@ -143,12 +143,15 @@ pub async fn get(
 /// # Errors
 ///
 /// A database error, or a value that is not a supported pickle.
-pub async fn get_touched(pool: &PgPool, key: &str) -> Result<Option<PyValue>, Decline> {
+pub async fn get_touched<'e, E: PgExecutor<'e>>(
+    executor: E,
+    key: &str,
+) -> Result<Option<PyValue>, Decline> {
     let value: Option<String> = sqlx::query_scalar(
         "SELECT \"value\" FROM \"django_postgres_cache_cacheentry\" WHERE \"cache_key\" IN ($1)",
     )
     .bind(make_key(key))
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(|_| Decline("database error"))?;
     value
@@ -166,14 +169,18 @@ pub async fn get_touched(pool: &PgPool, key: &str) -> Result<Option<PyValue>, De
 /// # Errors
 ///
 /// A database error.
-pub async fn has_key(pool: &PgPool, now: DateTime<Utc>, key: &str) -> Result<bool, Decline> {
+pub async fn has_key<'e, E: PgExecutor<'e>>(
+    executor: E,
+    now: DateTime<Utc>,
+    key: &str,
+) -> Result<bool, Decline> {
     let found: Option<String> = sqlx::query_scalar(
         "SELECT \"cache_key\" FROM \"django_postgres_cache_cacheentry\" WHERE \"cache_key\" = $1 \
          and \"expires\" > $2",
     )
     .bind(make_key(key))
     .bind(now.trunc_subsecs(0))
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(|_| Decline("database error"))?;
     Ok(found.is_some())
@@ -184,7 +191,10 @@ pub async fn has_key(pool: &PgPool, now: DateTime<Utc>, key: &str) -> Result<boo
 /// # Errors
 ///
 /// A database error, as a decline (the response has not been sent yet).
-pub async fn apply(pool: &PgPool, writes: &[Write]) -> Result<(), Decline> {
+pub async fn apply(conn: &mut PgConnection, writes: &[Write]) -> Result<(), Decline> {
+    if writes.is_empty() {
+        return Ok(());
+    }
     for write in writes {
         let result =
             match write {
@@ -192,7 +202,7 @@ pub async fn apply(pool: &PgPool, writes: &[Write]) -> Result<(), Decline> {
                     "DELETE FROM \"django_postgres_cache_cacheentry\" WHERE \"cache_key\" IN ($1)",
                 )
                 .bind(key)
-                .execute(pool)
+                .execute(&mut *conn)
                 .await,
                 Write::Touch(key) => {
                     sqlx::query(
@@ -201,7 +211,7 @@ pub async fn apply(pool: &PgPool, writes: &[Write]) -> Result<(), Decline> {
                     )
                     .bind(Utc::now() + Duration::seconds(DEFAULT_TIMEOUT_SECONDS))
                     .bind(key)
-                    .execute(pool)
+                    .execute(&mut *conn)
                     .await
                 }
             };

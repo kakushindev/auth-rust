@@ -32,6 +32,7 @@ version = "2026.2.7"
 dependencies = [
  "ak-auth",
  "ak-events",
+ "ak-passwords",
  "ak-pickle",
  "ak-rbac",
  "base64 0.23.0",

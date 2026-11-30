@@ -9,7 +9,7 @@
 
 use ak_rbac::{Access, Model, Object, PkCast};
 use serde::Serialize;
-use sqlx::Row as _;
+use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
 use crate::{
@@ -136,7 +136,7 @@ fn db(_: sqlx::Error) -> Decline {
 }
 
 pub(crate) async fn serialize(
-    ctx: &Context<'_>,
+    conn: &mut PgConnection,
     rows: &[sqlx::postgres::PgRow],
 ) -> Result<Vec<NotificationData>, Decline> {
     let mut out = Vec::with_capacity(rows.len());
@@ -151,7 +151,7 @@ pub(crate) async fn serialize(
                     events_events::SELECT
                 )))
                 .bind(id)
-                .fetch_all(ctx.pool)
+                .fetch_all(&mut *conn)
                 .await
                 .map_err(db)?;
                 Some(events_events::event(
@@ -235,7 +235,8 @@ pub async fn list(
         return Ok(drf::detail(404, "Invalid page.", ALLOW_LIST));
     };
     let rows = qs.fetch(ctx.pool, &order, Some(page.slice())).await?;
-    let results = serialize(ctx, &rows).await?;
+    let mut conn = ctx.pool.acquire().await.map_err(db)?;
+    let results = serialize(&mut conn, &rows).await?;
     Ok(drf::json(200, &page.response(results), ALLOW_LIST))
 }
 
@@ -289,7 +290,8 @@ pub async fn retrieve(
     .map_err(|_| Decline("object permission raised"))?;
     match access {
         Access::Allow => {
-            let mut one = serialize(ctx, &rows).await?;
+            let mut conn = ctx.pool.acquire().await.map_err(db)?;
+            let mut one = serialize(&mut conn, &rows).await?;
             Ok(drf::json(
                 200,
                 &one.pop().ok_or(Decline("database error"))?,

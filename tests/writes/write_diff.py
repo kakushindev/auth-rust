@@ -14,6 +14,8 @@ Normalization is narrow:
   literal mismatch, and to another created row a number mismatch.
 - Timestamps at or after the case's start become `<now>`. Older ones (the
   fixture's) stay literal.
+- Token cases separately check the generated key and request-relative expiry
+  against the fixture's tenant settings. Token keys stay out of reports.
 - `bytea` task messages become `<bytea>`: they embed a random message id and
   timestamp, and tests/events/check_enqueue.py checks them byte for byte.
 
@@ -23,8 +25,12 @@ Standard library only; the databases are read through `docker exec psql`.
 import argparse
 import concurrent.futures
 import datetime
+import hashlib
+import hmac
 import json
+import os
 import pathlib
+import pickletools
 import re
 import subprocess
 import sys
@@ -34,10 +40,11 @@ import urllib.request
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+PROJECT = os.getenv("API_PROJECT", "ak-api")
 STACKS = {
-    "ref": ("http://127.0.0.1:29000", "ak-api-ref-db-1"),
-    "ref2": ("http://127.0.0.1:29200", "ak-api-ref2-db-1"),
-    "cand": ("http://127.0.0.1:29100", "ak-api-cand-db-1"),
+    "ref": (f"http://127.0.0.1:{os.getenv('API_REF_HTTP', '29000')}", f"{PROJECT}-ref-db-1"),
+    "ref2": (f"http://127.0.0.1:{os.getenv('API_REF2_HTTP', '29200')}", f"{PROJECT}-ref2-db-1"),
+    "cand": (f"http://127.0.0.1:{os.getenv('API_CAND_HTTP', '29100')}", f"{PROJECT}-cand-db-1"),
 }
 HOST = "authentik.test"
 TRACE = "x-authentik-rs"
@@ -100,6 +107,7 @@ def preexisting(container):
 # that poll fails, Django records a `system_exception` event with its
 # dispatch task and log, on the references only.
 BACKGROUND = [("django_postgres_cache_cacheentry", "goauthentik.io/outposts/state/")]
+WEBSOCKET_MEMBERSHIPS = "django_channels_postgres_groupchannel"
 IPC_AGENT = "goauthentik.io/ipc/"
 
 
@@ -114,6 +122,10 @@ def background_rows(changes):
     for i, c in enumerate(changes):
         row = c["new"] or c["old"] or {}
         if any(c["tbl"] == t and prefix in str(row.get("cache_key", "")) for t, prefix in BACKGROUND):
+            out.add(i)
+        # WebSocket connect/disconnect updates membership independently of
+        # REST writes. Keep the messages produced by REST group_send calls.
+        if c["tbl"] == WEBSOCKET_MEMBERSHIPS and c["op"] in {"INSERT", "DELETE"}:
             out.add(i)
     events = {}
     for i, c in enumerate(changes):
@@ -139,6 +151,28 @@ def background_rows(changes):
     return out
 
 
+def pickle_ops(hexstr):
+    """A dramatiq message's pickle as its opcodes (`pickletools.genops`
+    reads it without running it). 128-bit integers become `uuid:<text>`
+    so fresh ids get placeholders, epoch milliseconds become `<ms>`, and
+    `FRAME` lengths are dropped; everything else is compared as written."""
+    out = []
+    try:
+        for op, arg, _ in pickletools.genops(bytes.fromhex(hexstr[2:])):
+            if op.name == "FRAME":
+                continue
+            if isinstance(arg, int) and 64 < arg.bit_length() <= 128:
+                arg = f"uuid:{uuid.UUID(int=arg)}"
+            elif isinstance(arg, int) and 1_500_000_000_000 < arg < 3_000_000_000_000:
+                arg = "<ms>"
+            elif isinstance(arg, bytes):
+                arg = arg.hex()
+            out.append([op.name, arg])
+    except Exception as err:  # noqa: BLE001
+        return f"<unreadable pickle: {err}>"
+    return out
+
+
 def take_changes(container):
     rows = psql(container, (
         "WITH d AS (DELETE FROM m8cap.changes RETURNING *) "
@@ -146,7 +180,13 @@ def take_changes(container):
     ))
     changes = json.loads(rows.strip() or "[]")
     skip = background_rows(changes)
-    return [c for i, c in enumerate(changes) if i not in skip]
+    kept = [c for i, c in enumerate(changes) if i not in skip]
+    for c in kept:
+        for side in ("old", "new"):
+            row = c[side]
+            if c["tbl"] == "authentik_tasks_task" and row and str(row.get("message", "")).startswith("\\x"):
+                row["message"] = pickle_ops(row["message"])
+    return kept
 
 
 def request(base, method, path, token, body, content_type):
@@ -177,13 +217,19 @@ class Normalizer:
     def __init__(self, known):
         self.known = known
         self.names = {}
+        self.begin_case(0)
+
+    def begin_case(self, index):
+        self.case = index
+        self.next_id = 0
 
     def placeholder(self, value):
         key = value.lower().replace("-", "")
         if key in self.known:
             return value
         if key not in self.names:
-            self.names[key] = f"<id{len(self.names)}>"
+            self.names[key] = f"<id{self.case}.{self.next_id}>"
+            self.next_id += 1
         return self.names[key]
 
     def text(self, s, since):
@@ -216,9 +262,177 @@ class Normalizer:
             return out
         if isinstance(value, list):
             return [self.walk(v, since) for v in value]
+        if isinstance(value, TokenLiteral):
+            return str(value)
         if isinstance(value, str):
             return self.text(value, since)
         return value
+
+
+TOKEN_PATH = "/api/v3/core/tokens/"
+TOKEN_TABLE = "authentik_core_token"
+TOKEN_WRITES = {
+    "POST": (201, "INSERT", "model_created"),
+    "PATCH": (200, "UPDATE", "model_updated"),
+    "DELETE": (204, "DELETE", "model_deleted"),
+}
+
+
+class TokenLiteral(str):
+    """Keep token fields out of the generic UUID and future-timestamp rules."""
+
+
+def token_defaults(container):
+    """All three API stacks start from the same public-tenant snapshot."""
+    length, duration = json.loads(psql(container, (
+        "SELECT json_build_array(default_token_length, default_token_duration) "
+        "FROM authentik_tenants_tenant WHERE schema_name = 'public';"
+    )))
+    # Pinned upstream's timedelta_from_string uses float timedelta kwargs.
+    units = {"microseconds", "milliseconds", "seconds", "minutes", "hours", "days", "weeks"}
+    parts = (part.split("=") for part in duration.split(";"))
+    kwargs = {unit.lower(): float(value) for unit, value in parts if unit.lower() in units}
+    if not kwargs:
+        sys.exit("token differential: public tenant has no default token duration")
+    return length, datetime.timedelta(**kwargs)
+
+
+def token_fixture_hashes(container):
+    # Exclude reused fixture credentials without reading their plaintext.
+    rows = psql(container, "SELECT encode(sha256(convert_to(key, 'UTF8')), 'hex') FROM authentik_core_token;")
+    return set(rows.splitlines())
+
+
+def token_clock(container):
+    return datetime.datetime.fromisoformat(psql(container, "SELECT clock_timestamp()::text;"))
+
+
+class TokenNormalizer:
+    """TokenSerializer and Token defaults at upstream 0936c5b0ce31.
+
+    Only a successful API-token insert can introduce a random-key alias.
+    Updates and deletes must preserve the same row's key. An API-token write
+    recomputes expiry as now + tenant duration, even with expiring=false.
+    """
+
+    def __init__(self, normalizer, length, duration, fixture_hashes, report_secret):
+        self.normalizer = normalizer
+        self.key_pattern = re.compile(rf"[A-Za-z0-9]{{{length}}}")
+        self.duration = duration
+        self.fixture_hashes = fixture_hashes
+        self.report_secret = report_secret
+        self.keys = {}
+        self.expiries = {}
+
+    def protected_key(self, value):
+        # A per-run MAC preserves comparisons for unexpected keys without
+        # publishing their values or a reusable fingerprint.
+        encoded = json.dumps(value, sort_keys=True).encode()
+        return f"<redacted token key {hmac.digest(self.report_secret, encoded, 'sha256').hex()}>"
+
+    def written_expiry(self, raw, previous, start, end):
+        try:
+            expiry = datetime.datetime.fromisoformat(raw)
+            written = expiry - self.duration
+        except (ValueError, OverflowError):
+            return None
+        if start <= written <= end and (previous is None or expiry > previous[1]):
+            return expiry.astimezone(datetime.timezone.utc)
+        return None
+
+    def outcome(self, method, identifier, response, changes, start, end, since):
+        status, _, payload = response
+        ok, operation, action = TOKEN_WRITES[method]
+        target = None
+        target_expiry = None
+        secrets = {key: self.protected_key(key) for key in self.keys.values()}
+        if isinstance(payload, dict) and "key" in payload:
+            key = payload["key"]
+            payload["key"] = self.protected_key(key)
+            if isinstance(key, str) and key:
+                secrets[key] = payload["key"]
+
+        for change in changes:
+            if change["tbl"] != TOKEN_TABLE:
+                continue
+            old, new = change["old"], change["new"]
+            row = new or old
+            expected = (status == ok and change["op"] == operation
+                        and row["identifier"] == identifier and row["intent"] == "api")
+            pk = row["token_uuid"]
+            for entry in (old, new):
+                if entry is None:
+                    continue
+                key = entry["key"]
+                if (expected and operation == "INSERT" and old is None and pk not in self.keys
+                        and self.key_pattern.fullmatch(key) and key not in self.keys.values()
+                        and hashlib.sha256(key.encode()).hexdigest() not in self.fixture_hashes):
+                    self.keys[pk] = key
+                label = secrets.get(key) or self.protected_key(key)
+                if key:
+                    secrets[key] = label
+                if self.keys.get(entry["token_uuid"]) == key:
+                    # The token_uuid retains its usual cross-stack UUID alias.
+                    label = f"<generated token key for {self.normalizer.placeholder(entry['token_uuid'])}>"
+                entry["key"] = label
+
+            previous = self.expiries.get(pk)
+            unchanged = previous is not None and old is not None and old["expires"] == previous[0]
+            if old and isinstance(old["expires"], str):
+                old["expires"] = "<token expiry>" if unchanged else TokenLiteral(old["expires"])
+            expiry = None
+            if new and isinstance(new["expires"], str):
+                raw_expiry = new["expires"]
+                if expected:
+                    expiry = self.written_expiry(raw_expiry, previous, start, end)
+                if expiry is not None:
+                    self.expiries[pk] = (raw_expiry, expiry)
+                new["expires"] = "<token expiry>" if expiry is not None else TokenLiteral(raw_expiry)
+            if expected:
+                target = row
+                target_expiry = previous[1] if operation == "DELETE" and unchanged else expiry
+
+        if isinstance(payload, dict) and isinstance(payload.get("expires"), str):
+            expiry = payload["expires"]
+            if (target_expiry is not None and payload.get("pk") == target["token_uuid"]
+                    and expiry == target_expiry.isoformat().replace("+00:00", "Z")):
+                payload["expires"] = "<token expiry>"
+            else:
+                payload["expires"] = TokenLiteral(expiry)
+
+        for change in changes:
+            if change["tbl"] != "authentik_events_event":
+                continue
+            event = change["new"] or {}
+            model = (event.get("context") or {}).get("model")
+            if not isinstance(model, dict) or (model.get("app"), model.get("model_name")) != ("authentik_core", "token"):
+                continue
+            name = model.get("name")
+            if not isinstance(name, str):
+                continue
+            if (target_expiry is not None and target["expiring"] is True and event.get("action") == action
+                    and model.get("pk") == target["token_uuid"].replace("-", "")
+                    and name == f"{identifier} (expires={target_expiry})"):
+                model["name"] = f"{identifier} (expires=<token expiry>)"
+            else:
+                model["name"] = TokenLiteral(name)
+
+        # Also redact unexpected copies of captured keys in response text,
+        # headers or audit context. Keep unrelated fields on the usual walk.
+        def redact(value):
+            if isinstance(value, dict):
+                return {redact(k): redact(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [redact(item) for item in value]
+            if isinstance(value, str):
+                if value in secrets:
+                    return secrets[value]
+                for key, label in secrets.items():
+                    if len(key) >= 16:
+                        value = type(value)(value.replace(key, label))
+            return value
+
+        return self.normalizer.walk(redact(response), since), self.normalizer.walk(redact(changes), since)
 
 
 def resolve(base, path):
@@ -292,6 +506,8 @@ def groups():
         "transports": transport_cases(),
         "brands": brand_cases(),
         "groups": group_cases(),
+        "group_relations": group_relation_cases(),
+        "tokens": token_cases(),
     }
 
 
@@ -677,8 +893,7 @@ def brand_cases():
 def group_cases():
     """Groups, first part: the group's own fields. m6-none gets a role with
     model-wide add/change/delete/view on groups but neither superuser
-    permission, for `validate_is_superuser`'s refusals. Requests naming a
-    relation, and `PUT`s, stay with Django (declined here)."""
+    permission, for `validate_is_superuser`'s refusals."""
     base = "/api/v3/core/groups/"
     limited = "m7-m6-none"
     perms = [f"authentik_core.{p}_group" for p in ("add", "change", "delete", "view")]
@@ -733,6 +948,150 @@ def group_cases():
     ]
 
 
+GROUP_RENDER_FALLBACK = "rel create with oversized hidden parent attributes"
+GROUP_LARGE_PARENT = "00000000-0000-4000-8000-000000000083"
+GROUP_RUST_CASES = {
+    "rel create users": 201, "rel create roles": 201, "rel create parents": 201,
+    "rel create children": 201, "rel create everything": 201,
+    "rel patch users replace": 200, "rel patch users clear": 200,
+    "rel patch limited add user": 400, "rel patch limited inherited parent": 400,
+    "rel patch roles": 200, "rel patch parents add": 200, "rel patch parents drop": 200,
+    "rel put defaults": 200, "rel put missing name": 400, "rel put full": 200,
+    "rel delete with users and roles": 204, "rel create with hidden parent and user": 201,
+}
+
+
+def seed_group_render_fallback(db):
+    # The public serializer excludes parents_obj here. A renderer that eagerly
+    # encodes the hidden parent sees an integer outside orjson's range.
+    psql(db, f"""INSERT INTO authentik_core_group (group_uuid, name, attributes, is_superuser)
+        VALUES ('{GROUP_LARGE_PARENT}', 'm8-rel-large-parent', '{{"large":18446744073709551616}}', false);""")
+
+
+def group_relation_cases():
+    """Group relation writes, read-only children, and PUT's users default."""
+    base = "/api/v3/core/groups/"
+    limited = "m7-m6-none"
+    perms = [f"authentik_core.{p}_group" for p in ("add", "change", "delete", "view")]
+    u1, u2, u3 = "{user:m6-none}", "{user:m6-direct}", "{user:m6-dup}"
+    r1, r2 = "{role:m6-parent}", "{role:m6-dup-b}"
+    p, c = "{group:m6-g-parent}", "{group:m6-g-child}"
+    x = base + "{group:m8-rel-x}/"
+    v = base + "{group:m8-rel-v}/"
+    member_perm = "authentik_core.add_user_to_group"
+    assign = "/api/v3/rbac/permissions/assigned_by_roles/{role:m8-rel-role}/assign/"
+    return [
+        ("rel role", "POST", "/api/v3/rbac/roles/", ADMIN, {"name": "m8-rel-role"}, JSON),
+        ("rel role assign", "POST", assign, ADMIN, {"permissions": perms}, JSON),
+        ("rel user role", "PATCH", "/api/v3/core/users/{user:m6-none}/", ADMIN, {"roles": ["{role:m8-rel-role}"]}, JSON),
+        ("rel create users", "POST", base, ADMIN, {"name": "m8-rel-x", "users": [u1, u2, u1]}, JSON),
+        ("rel create roles", "POST", base, ADMIN, {"name": "m8-rel-y", "roles": [r1, r2]}, JSON),
+        ("rel create parents", "POST", base, ADMIN, {"name": "m8-rel-z", "parents": [p]}, JSON),
+        ("rel create children", "POST", base, ADMIN, {"name": "m8-rel-w", "children": ["{group:m8-rel-y}"]}, JSON),
+        ("rel create everything", "POST", base + "?include_parents=true&include_children=true", ADMIN, {"name": "m8-rel-v", "users": [u3], "roles": [r1], "parents": ["{group:m8-rel-z}"], "children": []}, JSON),
+        ("rel create bad users", "POST", base, ADMIN, {"name": "m8-rel-bad", "users": ["x"]}, JSON),
+        ("rel create unknown parent", "POST", base, ADMIN, {"name": "m8-rel-bad", "parents": ["00000000-0000-4000-8000-000000000000"]}, JSON),
+        ("rel create null roles", "POST", base, ADMIN, {"name": "m8-rel-bad", "roles": None}, JSON),
+        ("rel create limited roles", "POST", base, limited, {"name": "m8-rel-bad", "roles": [r1]}, JSON),
+        ("rel create limited superuser parent", "POST", base, limited, {"name": "m8-rel-bad", "parents": ["{group:m6-g-super}"]}, JSON),
+        ("rel create limited users", "POST", base, limited, {"name": "m8-rel-l", "users": [u1]}, JSON),
+        ("rel patch users replace", "PATCH", x, ADMIN, {"users": [u2, u3]}, JSON),
+        ("rel patch users clear", "PATCH", x, ADMIN, {"users": []}, JSON),
+        ("rel patch users same", "PATCH", v, ADMIN, {"users": [u3]}, JSON),
+        ("rel patch users duplicate retained", "PATCH", v, ADMIN, {"users": [u3, u3]}, JSON),
+        ("rel patch limited add user", "PATCH", base + "{group:m8-rel-l}/", limited, {"users": [u1, u2]}, JSON),
+        ("rel patch limited remove user", "PATCH", base + "{group:m8-rel-l}/", limited, {"users": []}, JSON),
+        ("rel patch roles", "PATCH", base + "{group:m8-rel-y}/", ADMIN, {"roles": [r2]}, JSON),
+        ("rel patch limited roles", "PATCH", base + "{group:m8-rel-l}/", limited, {"roles": [r1]}, JSON),
+        ("rel create inherited superuser", "POST", base, ADMIN, {"name": "m8-rel-inherited", "parents": ["{group:m6-g-super}"]}, JSON),
+        ("rel patch limited inherited parent", "PATCH", x, limited, {"parents": ["{group:m8-rel-inherited}"]}, JSON),
+        ("rel role assign member permission", "POST", assign, ADMIN, {"permissions": [member_perm]}, JSON),
+        ("rel patch limited add allowed", "PATCH", base + "{group:m8-rel-l}/", limited, {"users": [u2]}, JSON),
+        ("rel patch limited add inherited superuser", "PATCH", base + "{group:m8-rel-inherited}/", limited, {"users": [u2]}, JSON),
+        ("rel patch parents add", "PATCH", x, ADMIN, {"parents": [p, c]}, JSON),
+        ("rel patch parents drop", "PATCH", x, ADMIN, {"parents": [c]}, JSON),
+        ("rel patch children", "PATCH", base + "{group:m8-rel-w}/", ADMIN, {"children": ["{group:m8-rel-x}", "{group:m8-rel-y}"]}, JSON),
+        ("rel patch self parent", "PATCH", x, ADMIN, {"parents": ["{group:m8-rel-x}"]}, JSON),
+        ("rel put defaults", "PUT", v + "?include_parents=true&include_children=true", ADMIN, {"name": "m8-rel-v"}, JSON),
+        ("rel put missing name", "PUT", v, ADMIN, {"users": [u3]}, JSON),
+        ("rel put full", "PUT", x, ADMIN, {"name": "m8-rel-x", "users": [u1], "roles": [r2], "parents": [], "children": []}, JSON),
+        ("rel delete with users and roles", "DELETE", x, ADMIN, None, None),
+        # Django orders pre_delete signals by node PK. Use one edge for each
+        # directional case so random node UUIDs cannot change event order.
+        ("rel create for parent delete", "POST", base, ADMIN, {"name": "m8-rel-drop", "parents": [p]}, JSON),
+        ("rel delete with parent", "DELETE", base + "{group:m8-rel-drop}/", ADMIN, None, None),
+        ("rel attach child", "PATCH", base + "{group:m8-rel-y}/", ADMIN, {"parents": ["{group:m8-rel-w}"]}, JSON),
+        ("rel delete with children", "DELETE", base + "{group:m8-rel-w}/", ADMIN, None, None),
+        ("rel role delete", "DELETE", "/api/v3/rbac/roles/{role:m8-rel-role}/", ADMIN, None, None),
+        (GROUP_RENDER_FALLBACK, "POST", base + "?include_parents=false", ADMIN,
+         {"name": "m8-rel-render-fallback", "parents": [GROUP_LARGE_PARENT]}, JSON),
+        ("rel create with hidden parent and user", "POST", base + "?include_parents=false", ADMIN,
+         {"name": "m8-rel-render-user", "parents": [GROUP_LARGE_PARENT], "users": [u1]}, JSON),
+    ]
+
+
+TOKEN_RUST_CASES = {
+    "token create missing identifier": "core_tokens_create",
+    "token create invalid slug": "core_tokens_create",
+    "token create unknown choice": "core_tokens_create",
+    "token create disallowed intent": "core_tokens_create",
+    "token create malformed expiry": "core_tokens_create",
+    "token create invalid expiring": "core_tokens_create",
+    "token create defaults": "core_tokens_create",
+    "token create duplicate": "core_tokens_create",
+    "token create explicit API": "core_tokens_create",
+    "token patch description": "core_tokens_update",
+    "token patch empty": "core_tokens_update",
+    "token patch null expiry": "core_tokens_update",
+    "token patch user change": "core_tokens_update",
+    "token patch disallowed intent": "core_tokens_update",
+    "token delete default": "core_tokens_destroy",
+    "token delete explicit": "core_tokens_destroy",
+    "token delete missing": "core_tokens_destroy",
+}
+
+
+def seed_token_avatar_cache(db):
+    # Nested UserSerializer falls back to initials with a cached Gravatar
+    # outage. Seed it on every stack to avoid network-dependent eligibility.
+    # gAWJLg== is base64 of protocol-5 pickle False.
+    psql(db, """INSERT INTO django_postgres_cache_cacheentry (cache_key, value, expires)
+        VALUES ('public::1:goauthentik.io/lib/avatars/www.gravatar.com/available',
+                'gAWJLg==', clock_timestamp() + interval '1 hour')
+        ON CONFLICT (cache_key) DO UPDATE SET value = EXCLUDED.value, expires = EXCLUDED.expires;""")
+
+
+def token_cases():
+    """Superuser API-token CRUD, using fixture users and its own token rows."""
+    default = "m8-token-default"
+    explicit = "m8-token-explicit"
+    detail = TOKEN_PATH + default + "/"
+    explicit_detail = TOKEN_PATH + explicit + "/"
+    other_user = "{user:m6-direct}"
+    invalid = {"identifier": "m8-token-invalid"}
+    return [
+        ("token create missing identifier", "POST", TOKEN_PATH, ADMIN, {}, JSON),
+        ("token create invalid slug", "POST", TOKEN_PATH, ADMIN, {"identifier": "invalid slug"}, JSON),
+        ("token create unknown choice", "POST", TOKEN_PATH, ADMIN, {**invalid, "intent": "unknown"}, JSON),
+        ("token create disallowed intent", "POST", TOKEN_PATH, ADMIN, {**invalid, "intent": "recovery"}, JSON),
+        ("token create malformed expiry", "POST", TOKEN_PATH, ADMIN, {**invalid, "expires": "invalid"}, JSON),
+        ("token create invalid expiring", "POST", TOKEN_PATH, ADMIN, {**invalid, "expiring": "invalid"}, JSON),
+        ("token create defaults", "POST", TOKEN_PATH, ADMIN, {"identifier": default}, JSON),
+        ("token create duplicate", "POST", TOKEN_PATH, ADMIN, {"identifier": default}, JSON),
+        ("token create explicit API", "POST", TOKEN_PATH, ADMIN,
+         {"identifier": explicit, "intent": "api", "user": other_user,
+          "expiring": False, "expires": "2000-01-01T00:00:00Z"}, JSON),
+        ("token patch description", "PATCH", detail, ADMIN, {"description": "updated"}, JSON),
+        ("token patch empty", "PATCH", detail, ADMIN, {}, JSON),
+        ("token patch null expiry", "PATCH", explicit_detail, ADMIN, {"expiring": True, "expires": None}, JSON),
+        ("token patch user change", "PATCH", detail, ADMIN, {"user": other_user}, JSON),
+        ("token patch disallowed intent", "PATCH", detail, ADMIN, {"intent": "verification"}, JSON),
+        ("token delete default", "DELETE", detail, ADMIN, None, None),
+        ("token delete explicit", "DELETE", explicit_detail, ADMIN, None, None),
+        ("token delete missing", "DELETE", detail, ADMIN, None, None),
+    ]
+
+
 def self_test(results):
     """A seeded difference in a case's response or changes must be found;
     otherwise the comparison proves nothing and the run is void."""
@@ -747,7 +1106,7 @@ def self_test(results):
     row = first[0]["new"] or first[0]["old"]
     row[next(iter(row))] = "SEEDED"
     text = json.dumps(changes)
-    ids = sorted(set(re.findall(r"<id(\d+)>", text)), key=int)
+    ids = re.findall(r"<id\d+\.\d+>", text)
     seeds = {
         "value": first,
         "dropped row": changes[:-1],
@@ -755,7 +1114,7 @@ def self_test(results):
         "status": None,
     }
     if ids:
-        seeds["reference"] = json.loads(text.replace(f"<id{ids[0]}>", f"<id{int(ids[-1]) + 1}>", 1))
+        seeds["reference"] = json.loads(text.replace(ids[0], "<id0.0>", 1))
     for name, seeded in seeds.items():
         if name == "status":
             mutated = [cand["response"][0] + 1, *cand["response"][1:]]
@@ -780,27 +1139,52 @@ def main():
     pool = concurrent.futures.ThreadPoolExecutor(len(STACKS))
     known = dict(zip(STACKS, pool.map(lambda db: preexisting(db), (db for _, db in STACKS.values()))))
     norm = {name: Normalizer(known[name]) for name in STACKS}
+    token_norm = {}
+    if "tokens" in chosen:
+        length, duration = token_defaults(STACKS["ref"][1])
+        fixture_hashes = pool.map(token_fixture_hashes, (db for _, db in STACKS.values()))
+        report_secret = os.urandom(32)
+        token_norm = {name: TokenNormalizer(norm[name], length, duration, hashes, report_secret)
+                      for name, hashes in zip(STACKS, fixture_hashes)}
     results, buckets, served = [], {}, 0
-    for name, method, path, token, body, ctype in (c for g in chosen for c in all_groups[g]):
+    cases = (case for group in chosen for case in all_groups[group])
+    for index, (name, method, path, token, body, ctype) in enumerate(cases, start=1):
+        for normalizer in norm.values():
+            normalizer.begin_case(index)
+        token_case = path.startswith(TOKEN_PATH)
+
         def run(stack):
             base, db = STACKS[stack]
             resolved = resolve(base, path)
             resolved_body = resolve_body(base, body)
+            if name == GROUP_RENDER_FALLBACK:
+                seed_group_render_fallback(db)
+                known[stack].add(GROUP_LARGE_PARENT.replace("-", ""))
+            if name == "token create missing identifier":
+                seed_token_avatar_cache(db)
             take_changes(db)
             since = time.time() - 2
+            start = token_clock(db) if token_case else None
             status, headers, payload = request(base, method, resolved, token, resolved_body, ctype)
+            end = token_clock(db) if token_case else None
             changes = take_changes(db)
-            rust = TRACE in headers
+            trace = headers.get(TRACE, [])
+            rust = bool(trace)
             headers = {
                 k: (["<normalized>"] * len(v) if k in NORMALIZED_HEADERS else v)
                 for k, v in headers.items()
                 if k not in IGNORED_HEADERS
             }
-            return {
-                "rust": rust,
-                "response": norm[stack].walk([status, headers, payload], since),
-                "changes": norm[stack].walk(changes, since),
-            }
+            response = [status, headers, payload]
+            if token_case:
+                identifier = body.get("identifier") if method == "POST" else path[len(TOKEN_PATH):].rstrip("/")
+                response, changes = token_norm[stack].outcome(method, identifier, response, changes, start, end, since)
+            else:
+                response, changes = norm[stack].walk(response, since), norm[stack].walk(changes, since)
+            result = {"rust": rust, "response": response, "changes": changes}
+            if token_case:
+                result["rust_route"] = trace
+            return result
 
         # The stacks run each case at once; each still sees every case in
         # order, and its own normalizer numbers its fresh values.
@@ -808,6 +1192,19 @@ def main():
         diffs = [k for k in ("response", "changes") if out["ref"][k] != out["cand"][k]]
         noise = [k for k in ("response", "changes") if out["ref"][k] != out["ref2"][k]]
         bucket = "equal" if not diffs else ("nondeterministic" if set(diffs) <= set(noise) else "different")
+        expected_group_status = GROUP_RUST_CASES.get(name)
+        if expected_group_status is not None:
+            if not out["cand"]["rust"]:
+                diffs.append("missing Rust coverage")
+            if out["ref"]["response"][0] != expected_group_status:
+                diffs.append("unexpected reference status")
+            if diffs:
+                bucket = "different"
+        expected_route = TOKEN_RUST_CASES.get(name)
+        if expected_route is not None and (out["cand"]["rust_route"] != [expected_route] or diffs):
+            bucket = "different"
+            if out["cand"]["rust_route"] != [expected_route]:
+                diffs.append(f"expected X-Authentik-Rs: {expected_route}")
         buckets[bucket] = buckets.get(bucket, 0) + 1
         served += out["cand"]["rust"]
         results.append({"case": name, "bucket": bucket, "diffs": diffs, "rust": out["cand"]["rust"], **out})
