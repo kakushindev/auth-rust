@@ -60,9 +60,12 @@ Inputs where Django's own answer depends on the process are left out of the case
 
 `tests/writes/write_diff.py` runs after the read suite on the same three stacks (`API_SUITES="reads writes"` by default, `API_SUITES=writes` alone). `capture.sql` installs a trigger on every public table that appends each row change (table, operation, old and new row as JSON) to `m8cap.changes`. Cases run one at a time on each stack, and the harness collects that case's changes right after its response. `uncapture.sql` removes the triggers before the schema guard runs.
 
+The API harness defaults `WEB_MAX_REQUESTS=0` across all three stacks so Gunicorn worker startup writes stay outside the capture window. The standalone HTTP harness retains the reference's default worker recycle threshold.
+
 Normalization, and nothing more:
 - A UUID or 32-hex value absent from that stack's `pg_dump` before the suite becomes `<idN.M>`, numbered by its first case and then by order of appearance within that case. Later references retain that alias. Extra UUIDs in one case cannot renumber new values in later cases.
-- A timestamp from the case's start onward becomes `<now>`.
+- A timestamp from the case's start onward becomes `<now>`. For certificate rows, the harness records observed create and update timestamps per row and field so subsequent cases can still compare them. The reported and persisted `cert_expiry` is compared literally because it comes from the uploaded certificate.
+- User credentials and stored certificate keys are keyed-hashed for the report. The random unusable password in a create is normalized only after checking the two User saves, the generated value's format and uniqueness, and subsequent references to that value.
 - A task's pickled `message` is compared as its `pickletools.genops` opcodes (read, never run): 128-bit integers become `uuid:<text>` (so fresh UUIDs get their placeholders), epoch milliseconds become `<ms>`, `FRAME` lengths are dropped. Every other opcode and argument, including the dispatched actors' arguments and string interning (memo references), is compared.
 - Rows no case request wrote are dropped: the embedded outpost's state heartbeat, WebSocket channel membership insertions/deletions from connect and disconnect, and the reference IPC brand-polling errors (`goauthentik.io/ipc/`) with their dispatch task and log. Messages sent by a REST request to connected channels are still compared. IPC polling is an open item in COMPATIBILITY_REPORT.
 

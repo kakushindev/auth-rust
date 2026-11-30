@@ -70,6 +70,7 @@ impl Resource for Notifications {
         unique_together: &[],
         audit: None,
         decline_keys: &["event"],
+        auto_now: &[],
     };
     // No create route.
     const ALLOW_LIST: &'static str = "GET, HEAD, OPTIONS";

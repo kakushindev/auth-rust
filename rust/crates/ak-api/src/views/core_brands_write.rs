@@ -189,6 +189,7 @@ impl Resource for Brands {
         unique_together: &[],
         audit: Some(Name::Fn(brand_str)),
         decline_keys: &[],
+        auto_now: &[],
     };
     const ALLOW_LIST: &'static str = ALLOW_LIST;
     const ALLOW_DETAIL: &'static str = ALLOW_DETAIL;
@@ -260,7 +261,7 @@ impl Resource for Brands {
         .map_err(db)?;
         Ok(Collected {
             events: Vec::new(),
-            deletes: vec![(THROUGH, ids)],
+            deletes: vec![(THROUGH, ids.into())],
         })
     }
 

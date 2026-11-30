@@ -23,6 +23,7 @@ Standard library only; the databases are read through `docker exec psql`.
 """
 
 import argparse
+import base64
 import concurrent.futures
 import datetime
 import hashlib
@@ -53,6 +54,7 @@ ADMIN = "m7-akadmin"
 NORMALIZED_HEADERS = {"date", "x-authentik-id", "x-request-id"}
 IGNORED_HEADERS = {"server", TRACE}
 
+UNUSABLE_RE = re.compile(r"![A-Za-z0-9]{40}")
 UUID_RE = re.compile(r"\b[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}\b", re.I)
 TS_RE = re.compile(r"\b\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d(?::?\d\d)?)\b")
 BYTEA_RE = re.compile(r"^\\x[0-9a-f]*$")
@@ -235,7 +237,6 @@ class Normalizer:
     def text(self, s, since):
         if BYTEA_RE.match(s):
             return "<bytea>"
-
         def ts(m):
             text = m.group(0).replace(" ", "T").replace("Z", "+00:00")
             if re.search(r"[+-]\d\d$", text):
@@ -262,7 +263,7 @@ class Normalizer:
             return out
         if isinstance(value, list):
             return [self.walk(v, since) for v in value]
-        if isinstance(value, TokenLiteral):
+        if isinstance(value, LiteralValue):
             return str(value)
         if isinstance(value, str):
             return self.text(value, since)
@@ -278,8 +279,8 @@ TOKEN_WRITES = {
 }
 
 
-class TokenLiteral(str):
-    """Keep token fields out of the generic UUID and future-timestamp rules."""
+class LiteralValue(str):
+    """Keep contract fields out of the generic UUID and timestamp rules."""
 
 
 def token_defaults(container):
@@ -379,7 +380,7 @@ class TokenNormalizer:
             previous = self.expiries.get(pk)
             unchanged = previous is not None and old is not None and old["expires"] == previous[0]
             if old and isinstance(old["expires"], str):
-                old["expires"] = "<token expiry>" if unchanged else TokenLiteral(old["expires"])
+                old["expires"] = "<token expiry>" if unchanged else LiteralValue(old["expires"])
             expiry = None
             if new and isinstance(new["expires"], str):
                 raw_expiry = new["expires"]
@@ -387,7 +388,7 @@ class TokenNormalizer:
                     expiry = self.written_expiry(raw_expiry, previous, start, end)
                 if expiry is not None:
                     self.expiries[pk] = (raw_expiry, expiry)
-                new["expires"] = "<token expiry>" if expiry is not None else TokenLiteral(raw_expiry)
+                new["expires"] = "<token expiry>" if expiry is not None else LiteralValue(raw_expiry)
             if expected:
                 target = row
                 target_expiry = previous[1] if operation == "DELETE" and unchanged else expiry
@@ -398,7 +399,7 @@ class TokenNormalizer:
                     and expiry == target_expiry.isoformat().replace("+00:00", "Z")):
                 payload["expires"] = "<token expiry>"
             else:
-                payload["expires"] = TokenLiteral(expiry)
+                payload["expires"] = LiteralValue(expiry)
 
         for change in changes:
             if change["tbl"] != "authentik_events_event":
@@ -415,7 +416,7 @@ class TokenNormalizer:
                     and name == f"{identifier} (expires={target_expiry})"):
                 model["name"] = f"{identifier} (expires=<token expiry>)"
             else:
-                model["name"] = TokenLiteral(name)
+                model["name"] = LiteralValue(name)
 
         # Also redact unexpected copies of captured keys in response text,
         # headers or audit context. Keep unrelated fields on the usual walk.
@@ -508,7 +509,214 @@ def groups():
         "groups": group_cases(),
         "group_relations": group_relation_cases(),
         "tokens": token_cases(),
+        "users": user_cases(),
+        "certificates": certificate_cases(),
     }
+
+
+CERTIFICATE_RUST_CASES = {
+    "cert create public RSA": (201, "crypto_certificatekeypairs_create"),
+    "cert create duplicate name": (400, "crypto_certificatekeypairs_create"),
+    "cert create missing PEM": (400, "crypto_certificatekeypairs_create"),
+    "cert create anonymous": (403, "crypto_certificatekeypairs_create"),
+    "cert create forbidden": (403, "crypto_certificatekeypairs_create"),
+    "cert patch anonymous": (403, "crypto_certificatekeypairs_update"),
+    "cert patch forbidden": (403, "crypto_certificatekeypairs_update"),
+    "cert patch with view only": (403, "crypto_certificatekeypairs_update"),
+    "cert patch filtered": (404, "crypto_certificatekeypairs_update"),
+    "cert patch duplicate name": (400, "crypto_certificatekeypairs_update"),
+    "cert patch blank name": (400, "crypto_certificatekeypairs_update"),
+    "cert patch public RSA name": (200, "crypto_certificatekeypairs_update"),
+    "cert patch restores RSA metadata": (200, "crypto_certificatekeypairs_update"),
+    "cert view by object grant": (200, "crypto_certificatekeypairs"),
+    "cert delete with view only": (403, "crypto_certificatekeypairs_destroy"),
+    "cert delete filtered": (404, "crypto_certificatekeypairs_destroy"),
+    "cert delete unreferenced": (204, "crypto_certificatekeypairs_destroy"),
+    "cert delete missing": (404, "crypto_certificatekeypairs_destroy"),
+    "cert delete uploaded RSA": (204, "crypto_certificatekeypairs_destroy"),
+}
+CERTIFICATE_OUTPOST_PATCH = "cert patch LDAP outpost reference"
+CERTIFICATE_LEGACY_PATCH = "cert patch stored invalid signature parameters"
+CERTIFICATE_DJANGO_CASES = {
+    "cert create invalid PEM": 400,
+    "cert create extra DER element": 400,
+    "cert create invalid explicit key": 400,
+    "cert put public RSA": 200,
+    "cert patch PEM": 200,
+    "cert patch explicit empty key": 200,
+    "cert patch with stored key": 200,
+    "cert patch public non-RSA": 200,
+    "cert patch brand reference": 200,
+    CERTIFICATE_OUTPOST_PATCH: 200,
+    CERTIFICATE_LEGACY_PATCH: 200,
+    "cert delete referenced": 204,
+}
+PUBLIC_RSA_FIXTURE = "<public RSA certificate fixture>"
+RSA_FIXTURE_EXTRA_ELEMENT = "<public RSA certificate with an extra DER element>"
+RSA_FIXTURE_INVALID_PARAMETERS = "<public RSA certificate with invalid signature parameters>"
+CERTIFICATE_PATH = "/api/v3/crypto/certificatekeypairs/"
+CERTIFICATE_OUTPOST_FIXTURE_PK = "fe710000-0000-4000-8000-000000000001"
+CERTIFICATE_LEGACY_FIXTURE_PK = "fe710000-0000-4000-8000-000000000002"
+CERTIFICATE_RENAMED = "m8-public-rsa renamed é"
+
+
+def public_rsa_pem(db, fixture):
+    pem = json.loads(psql(db, """
+        SELECT to_json(certificate_data) FROM authentik_crypto_certificatekeypair
+        WHERE name = 'm7-cert-rsa';
+    """))
+    if fixture == PUBLIC_RSA_FIXTURE:
+        return pem
+    der = base64.b64decode("".join(pem.strip().splitlines()[1:-1]), validate=True)
+    if fixture == RSA_FIXTURE_INVALID_PARAMETERS:
+        signature = bytes.fromhex("06092a864886f70d01010b0500")
+        assert der.count(signature) == 2, "fixture must use SHA-256 RSA with NULL parameters"
+        der = der.replace(signature, signature[:-2] + b"\x04\x00")
+    else:
+        # Keep the frame valid and add a fourth element inside the outer sequence.
+        assert der[0] == 0x30 and der[1] >= 0x81, "expected long-form certificate length"
+        width = der[1] & 0x7f
+        length = int.from_bytes(der[2:2 + width], "big")
+        assert len(der) == 2 + width + length
+        der = der[:2] + (length + 2).to_bytes(width, "big") + der[2 + width:] + b"\x05\x00"
+    payload = base64.b64encode(der).decode("ascii")
+    lines = [payload[i:i + 64] for i in range(0, len(payload), 64)]
+    return "\n".join(["-----BEGIN CERTIFICATE-----", *lines, "-----END CERTIFICATE-----"])
+
+
+def normalize_certificate_outcome(payload, changes, recorded, since, report_secret):
+    def preserve(row):
+        if isinstance(row, dict) and isinstance(row.get("cert_expiry"), str):
+            row["cert_expiry"] = LiteralValue(row["cert_expiry"])
+
+    preserve(payload)
+    for change in changes:
+        if change["tbl"] != "authentik_crypto_certificatekeypair":
+            continue
+        for side in ("old", "new"):
+            row = change[side]
+            if row is None:
+                continue
+            preserve(row)
+            if row["key_data"]:
+                key = hmac.digest(report_secret, row["key_data"].encode(), "sha256").hex()
+                row["key_data"] = LiteralValue(f"<redacted certificate key {key}>")
+            for field in ("created", "last_updated"):
+                value = row[field]
+                if not isinstance(value, str):
+                    continue
+                key = row["kp_uuid"], field
+                generated = side == "new" and (
+                    change["op"] == "INSERT" or (change["op"] == "UPDATE" and field == "last_updated")
+                )
+                if generated and datetime.datetime.fromisoformat(value).timestamp() >= since:
+                    recorded[key] = value
+                row[field] = LiteralValue("<now>" if recorded.get(key) == value else value)
+
+
+def certificate_patch_invariants(changes, keep_metadata=False):
+    rows = [c for c in changes if c["tbl"] == "authentik_crypto_certificatekeypair"]
+    if len(rows) != 1 or rows[0]["op"] != "UPDATE":
+        return ["expected one certificate UPDATE"]
+    old, new = rows[0]["old"], rows[0]["new"]
+    errors = []
+    fields = ["created", "kp_uuid", "managed", "certificate_data", "key_data", "kid"]
+    if keep_metadata:
+        fields.extend(("key_type", "cert_subject", "cert_expiry", "fingerprint_sha1", "fingerprint_sha256"))
+    for field in fields:
+        if old[field] != new[field]:
+            errors.append(f"{field} changed")
+    if datetime.datetime.fromisoformat(new["last_updated"]) <= datetime.datetime.fromisoformat(old["last_updated"]):
+        errors.append("last_updated did not advance")
+    return errors
+
+
+def seed_certificate_outpost_reference(db):
+    psql(db, f"""
+        BEGIN;
+        INSERT INTO authentik_outposts_outpost (uuid, name, type, _config)
+        VALUES ('{CERTIFICATE_OUTPOST_FIXTURE_PK}', 'm8-cert-patch-ldap', 'ldap', '{{}}');
+        INSERT INTO authentik_outposts_outpost_providers (outpost_id, provider_id)
+        SELECT '{CERTIFICATE_OUTPOST_FIXTURE_PK}', id FROM authentik_core_provider WHERE name = 'm4-ldap';
+        UPDATE authentik_providers_ldap_ldapprovider SET certificate_id = (
+            SELECT kp_uuid FROM authentik_crypto_certificatekeypair WHERE name = '{CERTIFICATE_RENAMED}'
+        ) WHERE provider_ptr_id = (SELECT id FROM authentik_core_provider WHERE name = 'm4-ldap');
+        COMMIT;
+    """)
+
+
+def seed_certificate_legacy(db):
+    pem = public_rsa_pem(db, RSA_FIXTURE_INVALID_PARAMETERS)
+    psql(db, f"""
+        INSERT INTO authentik_crypto_certificatekeypair
+            (kp_uuid, name, created, last_updated, certificate_data, key_data, cert_subject)
+        SELECT '{CERTIFICATE_LEGACY_FIXTURE_PK}', 'm8-cert-legacy', created, created,
+            $public_pem${pem}$public_pem$, '', 'legacy subject'
+        FROM authentik_crypto_certificatekeypair WHERE name = 'm7-cert-rsa';
+    """)
+
+
+def certificate_cases():
+    base = CERTIFICATE_PATH
+    no_key = base + "{cert:m7-cert-nokey}/"
+    view_only = base + "{cert:m7-cert-ecdsa}/"
+    bare_name = 'm7-cert "bare" é'
+    bare = f"{{cert:{bare_name}}}"
+    brands = "/api/v3/core/brands/"
+    brand = brands + "{brand:m8-cert-delete.test}/"
+    public = {"name": "m8-public-rsa", "certificate_data": PUBLIC_RSA_FIXTURE}
+    uploaded = base + "{cert:m8-public-rsa}/"
+    renamed = base + f"{{cert:{CERTIFICATE_RENAMED}}}/"
+    rename = {"name": f"  {CERTIFICATE_RENAMED}  "}
+    same_name = {"name": CERTIFICATE_RENAMED}
+    return [
+        ("cert create anonymous", "POST", base, None, public, JSON),
+        ("cert create forbidden", "POST", base, "m7-m6-none", public, JSON),
+        ("cert create public RSA", "POST", base, ADMIN, public, JSON),
+        ("cert create duplicate name", "POST", base, ADMIN, public, JSON),
+        ("cert create missing PEM", "POST", base, ADMIN, {"name": "m8-cert-no-pem"}, JSON),
+        ("cert create invalid PEM", "POST", base, ADMIN,
+         {"name": "m8-cert-invalid", "certificate_data": "not a certificate"}, JSON),
+        ("cert create extra DER element", "POST", base, ADMIN,
+         {"name": "m8-cert-extra-der", "certificate_data": RSA_FIXTURE_EXTRA_ELEMENT}, JSON),
+        ("cert create invalid explicit key", "POST", base, ADMIN,
+         {**public, "name": "m8-cert-invalid-key", "key_data": "not a private key"}, JSON),
+        ("cert patch anonymous", "PATCH", uploaded, None, rename, JSON),
+        ("cert patch forbidden", "PATCH", uploaded, "m7-m6-none", rename, JSON),
+        ("cert patch with view only", "PATCH", view_only, "m7-m6-child-direct", rename, JSON),
+        ("cert patch filtered", "PATCH", uploaded + "?has_key=true", ADMIN, rename, JSON),
+        ("cert patch duplicate name", "PATCH", uploaded, ADMIN, {"name": "m7-cert-rsa"}, JSON),
+        ("cert patch blank name", "PATCH", uploaded, ADMIN, {"name": "   "}, JSON),
+        ("cert patch public RSA name", "PATCH", uploaded + "?name=m8-public-rsa&key_type=rsa",
+         ADMIN, rename, JSON),
+        # The bare fixture already has public RSA PEM and deliberately NULL
+        # derived metadata. Keeping its name also exercises self-exclusion.
+        ("cert patch restores RSA metadata", "PATCH", base + bare + "/", ADMIN,
+         {"name": bare_name}, JSON),
+        ("cert put public RSA", "PUT", renamed, ADMIN,
+         {**same_name, "certificate_data": PUBLIC_RSA_FIXTURE}, JSON),
+        ("cert patch PEM", "PATCH", renamed, ADMIN, {"certificate_data": PUBLIC_RSA_FIXTURE}, JSON),
+        ("cert patch explicit empty key", "PATCH", renamed, ADMIN, {**same_name, "key_data": ""}, JSON),
+        ("cert patch with stored key", "PATCH", base + "{cert:m7-cert-rsa}/", ADMIN,
+         {"name": "m7-cert-rsa"}, JSON),
+        ("cert patch public non-RSA", "PATCH", no_key, ADMIN, {"name": "m7-cert-nokey"}, JSON),
+        (CERTIFICATE_OUTPOST_PATCH, "PATCH", renamed, ADMIN, same_name, JSON),
+        (CERTIFICATE_LEGACY_PATCH, "PATCH", base + CERTIFICATE_LEGACY_FIXTURE_PK + "/", ADMIN,
+         {"name": "m8-cert-legacy-renamed"}, JSON),
+        ("cert delete uploaded RSA", "DELETE", renamed, ADMIN, None, None),
+        ("cert delete anonymous", "DELETE", no_key, None, None, None),
+        ("cert delete forbidden", "DELETE", no_key, "m7-m6-none", None, None),
+        ("cert view by object grant", "GET", view_only, "m7-m6-child-direct", None, None),
+        ("cert delete with view only", "DELETE", view_only, "m7-m6-child-direct", None, None),
+        ("cert delete filtered", "DELETE", no_key + "?has_key=true", ADMIN, None, None),
+        ("cert delete unreferenced", "DELETE", no_key, ADMIN, None, None),
+        ("cert delete missing", "DELETE", base + "00000000-0000-4000-8000-000000000000/", ADMIN, None, None),
+        ("cert referenced brand fixture", "POST", brands, ADMIN,
+         {"domain": "m8-cert-delete.test", "web_certificate": bare}, JSON),
+        ("cert patch brand reference", "PATCH", base + bare + "/", ADMIN, {"name": bare_name}, JSON),
+        ("cert delete referenced", "DELETE", base + bare + "/", ADMIN, None, None),
+        ("cert referenced brand cleanup", "DELETE", brand, ADMIN, None, None),
+    ]
 
 
 def role_cases():
@@ -950,6 +1158,32 @@ def group_cases():
 
 GROUP_RENDER_FALLBACK = "rel create with oversized hidden parent attributes"
 GROUP_LARGE_PARENT = "00000000-0000-4000-8000-000000000083"
+GROUP_DELETE_ROOT, GROUP_DELETE_PIVOT, GROUP_DELETE_CHILD, GROUP_DELETE_OTHER = (
+    f"00000000-0000-4000-8000-{n:012x}" for n in range(0x84, 0x88)
+)
+GROUP_DELETE_NODES = tuple(f"00000000-0000-4000-8000-{n:012x}" for n in range(0x88, 0x8C))
+GROUP_DELETE_DENIED = "rel delete multi-edge without permission"
+GROUP_DELETE_MULTI = "rel delete multi-edge with users and roles"
+GROUP_DELETE_CASES = {
+    "grp delete with parentage": (204, True),
+    "grp delete rule destination": (204, False),
+    "grp delete with members": (204, False),  # Parentage plus m7-rule-c.
+    "rel delete with parent": (204, True),
+    "rel delete with children": (204, True),
+    GROUP_DELETE_DENIED: (404, True),
+    GROUP_DELETE_MULTI: (204, True),
+}
+GROUP_DELETE_REMAINING = [(GROUP_DELETE_CHILD, GROUP_DELETE_ROOT)]
+GROUP_DELETE_ANCESTRY = {
+    GROUP_DELETE_DENIED: [
+        (GROUP_DELETE_PIVOT, GROUP_DELETE_ROOT),
+        (GROUP_DELETE_PIVOT, GROUP_DELETE_OTHER),
+        *GROUP_DELETE_REMAINING,
+        (GROUP_DELETE_CHILD, GROUP_DELETE_PIVOT),
+        (GROUP_DELETE_CHILD, GROUP_DELETE_OTHER),
+    ],
+    GROUP_DELETE_MULTI: GROUP_DELETE_REMAINING,
+}
 GROUP_RUST_CASES = {
     "rel create users": 201, "rel create roles": 201, "rel create parents": 201,
     "rel create children": 201, "rel create everything": 201,
@@ -966,6 +1200,251 @@ def seed_group_render_fallback(db):
     # encodes the hidden parent sees an integer outside orjson's range.
     psql(db, f"""INSERT INTO authentik_core_group (group_uuid, name, attributes, is_superuser)
         VALUES ('{GROUP_LARGE_PARENT}', 'm8-rel-large-parent', '{{"large":18446744073709551616}}', false);""")
+
+
+def seed_group_delete(db, known):
+    root, pivot, child, other = GROUP_DELETE_ROOT, GROUP_DELETE_PIVOT, GROUP_DELETE_CHILD, GROUP_DELETE_OTHER
+    keep, first, second, third = GROUP_DELETE_NODES
+    # Insert out of PK order, with the first audited node found via parent_id
+    # and the other two via child_id. All three must be sorted together.
+    psql(db, f"""
+        INSERT INTO authentik_core_group (group_uuid, name, attributes, is_superuser) VALUES
+          ('{root}', 'm8-rel-delete-root', '{{}}', false),
+          ('{pivot}', 'm8-rel-delete-pivot', '{{}}', false),
+          ('{child}', 'm8-rel-delete-child', '{{}}', false),
+          ('{other}', 'm8-rel-delete-other', '{{}}', false);
+        INSERT INTO authentik_core_groupparentage (uuid, child_id, parent_id) VALUES
+          ('{third}', '{pivot}', '{other}'), ('{keep}', '{child}', '{root}'),
+          ('{first}', '{child}', '{pivot}'), ('{second}', '{pivot}', '{root}');
+        INSERT INTO authentik_core_group_roles (group_id, role_id)
+          SELECT '{pivot}', uuid FROM authentik_rbac_role WHERE name = 'm6-parent';
+        INSERT INTO authentik_core_user_groups (group_id, user_id)
+          SELECT '{pivot}', id FROM authentik_core_user WHERE username = 'm7-user-c';
+    """)
+    known.update(key.replace("-", "") for key in (root, pivot, child, other, *GROUP_DELETE_NODES))
+
+
+def group_delete_ancestry(db):
+    rows = psql(db, f"""
+        SELECT descendant_id, ancestor_id FROM authentik_core_groupancestry
+        WHERE descendant_id IN ('{GROUP_DELETE_PIVOT}', '{GROUP_DELETE_CHILD}')
+        ORDER BY descendant_id, ancestor_id;
+    """)
+    return [tuple(row.split("|")) for row in rows.splitlines()]
+
+
+USER_PATH = "/api/v3/core/users/"
+USER_TABLE = "authentik_core_user"
+USER_CREATE_CASES = {
+    "user create": (201, True),
+    "user create full": (201, True),
+    "user create with add permission": (201, True),
+    "user create missing required fields": (400, True),
+    "user create invalid fields": (400, True),
+    "user create duplicate username": (400, True),
+    "user create internal service account": (400, True),
+    "user create no permission": (403, True),
+    "user create anonymous": (403, True),
+    "user create inactive": (201, False),
+    "user create groups": (201, False),
+    "user create roles": (201, False),
+    "user create null roles": (400, False),
+}
+USER_ROLE_PATCH_CASES = {
+    "user patch roles add with duplicates": (200, True),
+    "user patch roles no-op reordered": (200, True),
+    "user patch roles duplicate retained": (200, True),
+    "user patch roles replace": (200, True),
+    "user patch roles remove": (200, True),
+    "user patch roles missing ID": (400, True),
+    "user patch roles unsupported mapping": (400, False),
+    "user patch roles no permission": (403, True),
+    "user patch roles self": (400, False),
+    "user patch roles inactive": (200, False),
+}
+
+
+def grant_user_create(db):
+    return psql(db, """
+        INSERT INTO guardian_rolemodelpermission (role_id, permission_id, content_type_id)
+        SELECT r.uuid, p.id, c.id FROM authentik_rbac_role r
+        CROSS JOIN django_content_type c JOIN auth_permission p ON p.content_type_id = c.id
+        WHERE r.name = 'm6-dup-b' AND c.app_label = 'authentik_core' AND c.model = 'user'
+          AND p.codename = 'add_user'
+        RETURNING id;
+    """)
+
+
+class UserPasswords:
+    """Check the two User saves before substituting a per-user password marker."""
+
+    def __init__(self, report_secret):
+        self.report_secret = report_secret
+        self.created = {}
+
+    def protected(self, value):
+        encoded = json.dumps(value, sort_keys=True).encode()
+        digest = hmac.digest(self.report_secret, encoded, 'sha256').hex()
+        return f"<redacted user credential {digest}>"
+
+    def remember(self, row, errors):
+        password = row.get("password")
+        if not isinstance(password, str) or not UNUSABLE_RE.fullmatch(password):
+            return False
+        protected = self.protected(password)
+        if protected in self.created.values():
+            errors.append("User save reused an unusable password")
+        self.created[row["id"]] = protected
+        return True
+
+    def normalize(self, changes, payload, expect_create):
+        user_changes = [c for c in changes if c["tbl"] == USER_TABLE]
+        errors = []
+        if expect_create:
+            self.check_create(user_changes, payload, errors)
+        elif expect_create is False and user_changes:
+            errors.append("rejected User POST changed user rows")
+        elif expect_create is None:
+            # Existing UserSerializer PATCH and PUT can also replace an
+            # empty password, including in the group and entitlement suites.
+            for change in user_changes:
+                if change["op"] == "UPDATE" and change["old"].get("password") == "":
+                    self.remember(change["new"], errors)
+        if isinstance(payload, dict):
+            for field in ("password", "permissions"):
+                if field in payload:
+                    errors.append(f"User response exposed {field}")
+                    payload[field] = self.protected(payload[field])
+        for change in user_changes:
+            for side in ("old", "new"):
+                row = change[side]
+                if row is not None and "password" in row and row["password"] != "":
+                    value = self.protected(row["password"])
+                    if self.created.get(row.get("id")) == value:
+                        value = "<unusable user password>"
+                    row["password"] = value
+        return errors
+
+    def check_create(self, changes, payload, errors):
+        if [c["op"] for c in changes] != ["INSERT", "UPDATE"]:
+            errors.append("expected one User insert followed by one update")
+            return
+        inserted, saved = (c["new"] for c in changes)
+        if changes[1]["old"] != inserted or inserted.get("password") != "":
+            errors.append("User first save must start with an empty password")
+        modified = {key for key in inserted.keys() | saved.keys() if inserted.get(key) != saved.get(key)}
+        if modified != {"password", "last_updated"}:
+            errors.append("User second save must change password and last_updated only")
+        if not self.remember(saved, errors):
+            errors.append("User second save did not set an unusable password")
+        if not isinstance(payload, dict) or payload.get("pk") != saved.get("id"):
+            errors.append("User response did not identify the saved row")
+            return
+        try:
+            second_save = datetime.datetime.fromisoformat(saved["last_updated"])
+            first_save = datetime.datetime.fromisoformat(inserted["last_updated"])
+            rendered = datetime.datetime.fromisoformat(payload["last_updated"])
+            if rendered != second_save or second_save <= first_save:
+                errors.append("User response did not render the second save timestamp")
+        except (KeyError, TypeError, ValueError):
+            errors.append("User save timestamp missing or invalid")
+
+
+def user_cases():
+    """User field and role PATCH, standard POST, and Django fallback cases."""
+    base = USER_PATH
+    u = base + "{user:m7-user-a}/"
+    role_user = base + "{user:m7-user-c}/"
+    parent, child, duplicate = "{role:m6-parent}", "{role:m6-child}", "{role:m6-dup-b}"
+    return [
+        ("user patch name", "PATCH", u, ADMIN, {"name": "M6 Dup é"}, JSON),
+        ("user patch blank name", "PATCH", u, ADMIN, {"name": ""}, JSON),
+        ("user patch null name", "PATCH", u, ADMIN, {"name": None}, JSON),
+        ("user patch email", "PATCH", u, ADMIN, {"email": "  m7.a+x@Example.TEST "}, JSON),
+        ("user patch blank email", "PATCH", u, ADMIN, {"email": ""}, JSON),
+        ("user patch bad email", "PATCH", u, ADMIN, {"email": "not an email"}, JSON),
+        ("user patch email localhost", "PATCH", u, ADMIN, {"email": "root@localhost"}, JSON),
+        ("user patch email too long", "PATCH", u, ADMIN, {"email": "a" * 250 + "@b.co"}, JSON),
+        ("user patch username", "PATCH", u, ADMIN, {"username": "m8-user-renamed"}, JSON),
+        ("user patch username back", "PATCH", base + "{user:m8-user-renamed}/", ADMIN, {"username": "m7-user-a"}, JSON),
+        ("user patch duplicate username", "PATCH", u, ADMIN, {"username": "m6-none"}, JSON),
+        ("user patch long username", "PATCH", u, ADMIN, {"username": "x" * 151}, JSON),
+        ("user patch blank username", "PATCH", u, ADMIN, {"username": " "}, JSON),
+        ("user patch attributes", "PATCH", u, ADMIN, {"attributes": {"z": 1, "a": {"b": [None, True]}}}, JSON),
+        ("user patch list attributes", "PATCH", u, ADMIN, {"attributes": [1]}, JSON),
+        ("user patch path", "PATCH", u, ADMIN, {"path": "users/m8/team"}, JSON),
+        ("user patch leading slash path", "PATCH", u, ADMIN, {"path": "/users"}, JSON),
+        ("user patch empty segment path", "PATCH", u, ADMIN, {"path": "users//x"}, JSON),
+        ("user patch blank path", "PATCH", u, ADMIN, {"path": ""}, JSON),
+        ("user patch type", "PATCH", u, ADMIN, {"type": "external"}, JSON),
+        ("user patch bad type", "PATCH", u, ADMIN, {"type": "robot"}, JSON),
+        ("user patch to internal service account", "PATCH", u, ADMIN, {"type": "internal_service_account"}, JSON),
+        ("user patch service account type", "PATCH", base + "{user:m6-service}/", ADMIN, {"type": "internal"}, JSON),
+        ("user patch service account name", "PATCH", base + "{user:m6-service}/", ADMIN, {"name": "x"}, JSON),
+        ("user patch last_login", "PATCH", u, ADMIN, {"last_login": "2026-01-02T03:04:05.123456+07:00"}, JSON),
+        ("user patch null last_login", "PATCH", u, ADMIN, {"last_login": None}, JSON),
+        ("user patch bad last_login", "PATCH", u, ADMIN, {"last_login": "yesterday"}, JSON),
+        ("user patch is_active true", "PATCH", u, ADMIN, {"is_active": True}, JSON),
+        ("user patch include flags", "PATCH", u + "?include_groups=false&include_roles=false", ADMIN, {"name": "M7 User A"}, JSON),
+        ("user patch several errors", "PATCH", u, ADMIN, {"username": "", "email": "x", "path": "/", "type": "?"}, JSON),
+        ("user patch empty", "PATCH", u, ADMIN, {}, JSON),
+        ("user patch no permission", "PATCH", u, "m7-m6-none", {"name": "x"}, JSON),
+        ("user patch anonymous", "PATCH", u, None, {"name": "x"}, JSON),
+        ("user patch missing", "PATCH", base + "999999/", ADMIN, {}, JSON),
+        ("user patch non-integer pk", "PATCH", base + "abc/", ADMIN, {}, JSON),
+        ("user patch groups", "PATCH", u, ADMIN, {"groups": []}, JSON),
+        ("user patch deactivate", "PATCH", base + "{user:m7-user-b}/", ADMIN, {"is_active": False}, JSON),
+        ("user patch roles inactive", "PATCH", base + "{user:m7-user-b}/", ADMIN, {"roles": []}, JSON),
+        ("user patch activate", "PATCH", base + "{user:m6-inactive}/", ADMIN, {"is_active": True}, JSON),
+        ("user patch internal service account dup", "PATCH", base + "{user:m6-dup}/", ADMIN, {"name": "x"}, JSON),
+        ("user patch roles add with duplicates", "PATCH", role_user, ADMIN,
+         {"roles": [duplicate, child, parent, duplicate],
+          "attributes": {"m7": {"avatar": "https://img.example.test/role-user.png"}}}, JSON),
+        ("user patch roles no-op reordered", "PATCH", role_user, ADMIN,
+         {"roles": [parent, duplicate, child]}, JSON),
+        ("user patch roles duplicate retained", "PATCH", role_user, ADMIN,
+         {"roles": [parent, duplicate, child, parent]}, JSON),
+        ("user patch roles replace", "PATCH", role_user + "?include_roles=false", ADMIN,
+         {"roles": [duplicate, "{role:m6-object}"], "name": "M8 Role User"}, JSON),
+        ("user patch roles remove", "PATCH", role_user, ADMIN, {"roles": []}, JSON),
+        ("user patch roles missing ID", "PATCH", role_user, ADMIN,
+         {"roles": ["00000000-0000-4000-8000-000000000000"]}, JSON),
+        ("user patch roles unsupported mapping", "PATCH", role_user, ADMIN, {"roles": {"bad-uuid": True}}, JSON),
+        ("user patch roles no permission", "PATCH", role_user, "m7-m6-none", {"roles": [parent]}, JSON),
+        ("user patch roles self", "PATCH", base + "{user:akadmin}/", ADMIN, {"roles": None}, JSON),
+        ("user put", "PUT", u, ADMIN, {"username": "m7-user-a", "name": "M7 User A"}, JSON),
+        ("user create", "POST", base, ADMIN, {"username": "m8-user-new", "name": "New"}, JSON),
+        ("user create full", "POST", base + "?include_groups=false&include_roles=false", ADMIN, {
+            "username": "  m8-user-full  ", "name": "", "email": "  m8.user+x@Example.TEST ",
+            "is_active": True, "type": "external", "path": "users/m8/staff",
+            "last_login": "2026-01-02T03:04:05.123456+07:00",
+            "attributes": {"m7": {"avatar": "https://img.example.test/user.png"}, "z": [1, None]},
+            "pk": -1, "uuid": "ignored", "date_joined": "ignored", "last_updated": "ignored",
+            "password_change_date": "ignored", "is_superuser": True, "password": None,
+            "permissions": ["authentik_core.change_user"],
+        }, JSON),
+        ("user create with add permission", "POST", base, "m7-m6-dup",
+         {"username": "m8-user-delegated", "name": "Delegated", "type": "service_account"}, JSON),
+        ("user create missing required fields", "POST", base, ADMIN, {}, JSON),
+        ("user create invalid fields", "POST", base, ADMIN, {
+            "username": " ", "name": None, "email": "invalid email", "path": "users//m8",
+            "is_active": "maybe", "type": "unknown", "last_login": "yesterday", "attributes": [1],
+        }, JSON),
+        ("user create duplicate username", "POST", base, ADMIN, {"username": "m8-user-new", "name": "Duplicate"}, JSON),
+        ("user create internal service account", "POST", base, ADMIN,
+         {"username": "m8-user-internal-service", "name": "Internal service", "type": "internal_service_account"}, JSON),
+        ("user create no permission", "POST", base, "m7-m6-direct", {"username": "m8-user-denied", "name": "Denied"}, JSON),
+        ("user create anonymous", "POST", base, None, {"username": "m8-user-anonymous", "name": "Anonymous"}, JSON),
+        ("user create inactive", "POST", base, ADMIN,
+         {"username": "m8-user-inactive", "name": "Inactive", "is_active": False}, JSON),
+        ("user create groups", "POST", base, ADMIN,
+         {"username": "m8-user-groups", "name": "Groups", "groups": ["{group:m6-g-parent}"]}, JSON),
+        ("user create roles", "POST", base, ADMIN,
+         {"username": "m8-user-roles", "name": "Roles", "roles": ["{role:m6-parent}"]}, JSON),
+        ("user create null roles", "POST", base, ADMIN,
+         {"username": "m8-user-null-roles", "name": "Roles", "roles": None}, JSON),
+        ("user delete", "DELETE", base + "{user:m8-user-new}/", ADMIN, None, None),
+    ]
 
 
 def group_relation_cases():
@@ -1022,6 +1501,8 @@ def group_relation_cases():
         ("rel delete with parent", "DELETE", base + "{group:m8-rel-drop}/", ADMIN, None, None),
         ("rel attach child", "PATCH", base + "{group:m8-rel-y}/", ADMIN, {"parents": ["{group:m8-rel-w}"]}, JSON),
         ("rel delete with children", "DELETE", base + "{group:m8-rel-w}/", ADMIN, None, None),
+        (GROUP_DELETE_DENIED, "DELETE", base + GROUP_DELETE_PIVOT + "/", "m7-m6-direct", None, None),
+        (GROUP_DELETE_MULTI, "DELETE", base + GROUP_DELETE_PIVOT + "/", limited, None, None),
         ("rel role delete", "DELETE", "/api/v3/rbac/roles/{role:m8-rel-role}/", ADMIN, None, None),
         (GROUP_RENDER_FALLBACK, "POST", base + "?include_parents=false", ADMIN,
          {"name": "m8-rel-render-fallback", "parents": [GROUP_LARGE_PARENT]}, JSON),
@@ -1139,11 +1620,13 @@ def main():
     pool = concurrent.futures.ThreadPoolExecutor(len(STACKS))
     known = dict(zip(STACKS, pool.map(lambda db: preexisting(db), (db for _, db in STACKS.values()))))
     norm = {name: Normalizer(known[name]) for name in STACKS}
+    certificate_times = {name: {} for name in STACKS}
+    report_secret = os.urandom(32)
+    user_passwords = {name: UserPasswords(report_secret) for name in STACKS}
     token_norm = {}
     if "tokens" in chosen:
         length, duration = token_defaults(STACKS["ref"][1])
         fixture_hashes = pool.map(token_fixture_hashes, (db for _, db in STACKS.values()))
-        report_secret = os.urandom(32)
         token_norm = {name: TokenNormalizer(norm[name], length, duration, hashes, report_secret)
                       for name, hashes in zip(STACKS, fixture_hashes)}
     results, buckets, served = [], {}, 0
@@ -1152,22 +1635,74 @@ def main():
         for normalizer in norm.values():
             normalizer.begin_case(index)
         token_case = path.startswith(TOKEN_PATH)
+        user_create = USER_CREATE_CASES.get(name)
+        user_role_patch = USER_ROLE_PATCH_CASES.get(name)
 
         def run(stack):
             base, db = STACKS[stack]
             resolved = resolve(base, path)
             resolved_body = resolve_body(base, body)
+            if isinstance(resolved_body, dict):
+                fixture = resolved_body.get("certificate_data")
+                if fixture in (PUBLIC_RSA_FIXTURE, RSA_FIXTURE_EXTRA_ELEMENT):
+                    resolved_body["certificate_data"] = public_rsa_pem(db, fixture)
             if name == GROUP_RENDER_FALLBACK:
                 seed_group_render_fallback(db)
                 known[stack].add(GROUP_LARGE_PARENT.replace("-", ""))
+            if name == GROUP_DELETE_DENIED:
+                seed_group_delete(db, known[stack])
             if name == "token create missing identifier":
                 seed_token_avatar_cache(db)
+            if name == "user create":
+                seed_token_avatar_cache(db)
+                psql(db, """INSERT INTO django_postgres_cache_cacheentry (cache_key, value, expires)
+                    VALUES ('public::1:goauthentik.io/policies/app_access/m8-user-create',
+                            'gAWJLg==', clock_timestamp() + interval '1 hour');""")
+            grant_id = int(grant_user_create(db)) if name == "user create with add permission" else None
+            if name == CERTIFICATE_OUTPOST_PATCH:
+                seed_certificate_outpost_reference(db)
+            if name == CERTIFICATE_LEGACY_PATCH:
+                seed_certificate_legacy(db)
             take_changes(db)
             since = time.time() - 2
             start = token_clock(db) if token_case else None
-            status, headers, payload = request(base, method, resolved, token, resolved_body, ctype)
-            end = token_clock(db) if token_case else None
-            changes = take_changes(db)
+            try:
+                status, headers, payload = request(base, method, resolved, token, resolved_body, ctype)
+                end = token_clock(db) if token_case else None
+                changes = take_changes(db)
+            finally:
+                if grant_id is not None:
+                    psql(db, f"DELETE FROM guardian_rolemodelpermission WHERE id = {grant_id};")
+                if name == CERTIFICATE_OUTPOST_PATCH:
+                    psql(db, f"""
+                        BEGIN;
+                        UPDATE authentik_providers_ldap_ldapprovider SET certificate_id = NULL
+                        WHERE provider_ptr_id = (SELECT id FROM authentik_core_provider WHERE name = 'm4-ldap');
+                        DELETE FROM authentik_outposts_outpost_providers
+                        WHERE outpost_id = '{CERTIFICATE_OUTPOST_FIXTURE_PK}';
+                        DELETE FROM authentik_outposts_outpost
+                        WHERE uuid = '{CERTIFICATE_OUTPOST_FIXTURE_PK}';
+                        COMMIT;
+                    """)
+                if name == CERTIFICATE_LEGACY_PATCH:
+                    psql(db, f"DELETE FROM authentik_crypto_certificatekeypair WHERE kp_uuid = '{CERTIFICATE_LEGACY_FIXTURE_PK}';")
+            expected_certificate = CERTIFICATE_RUST_CASES.get(name)
+            certificate_errors = (
+                certificate_patch_invariants(changes, keep_metadata=name == CERTIFICATE_LEGACY_PATCH)
+                if status == 200 and (name == CERTIFICATE_LEGACY_PATCH or
+                                      (method == "PATCH" and expected_certificate and expected_certificate[0] == 200))
+                else []
+            )
+            if name == CERTIFICATE_OUTPOST_PATCH and not any(
+                change["tbl"] == "authentik_tasks_task" and change["op"] == "INSERT"
+                and change["new"]["actor_name"] == "authentik.outposts.tasks.outpost_send_update"
+                for change in changes
+            ):
+                certificate_errors.append("expected LDAP outpost update task")
+            user_errors = user_passwords[stack].normalize(
+                changes, payload if path.startswith(USER_PATH) else None,
+                user_create[0] == 201 if user_create else None,
+            )
             trace = headers.get(TRACE, [])
             rust = bool(trace)
             headers = {
@@ -1176,14 +1711,26 @@ def main():
                 if k not in IGNORED_HEADERS
             }
             response = [status, headers, payload]
+            if path.startswith(CERTIFICATE_PATH):
+                normalize_certificate_outcome(payload, changes, certificate_times[stack], since, report_secret)
             if token_case:
                 identifier = body.get("identifier") if method == "POST" else path[len(TOKEN_PATH):].rstrip("/")
                 response, changes = token_norm[stack].outcome(method, identifier, response, changes, start, end, since)
             else:
                 response, changes = norm[stack].walk(response, since), norm[stack].walk(changes, since)
             result = {"rust": rust, "response": response, "changes": changes}
-            if token_case:
+            if certificate_errors:
+                result["certificate_patch_invariants"] = certificate_errors
+            if name in GROUP_DELETE_ANCESTRY:
+                result["ancestry"] = group_delete_ancestry(db)
+            if name in GROUP_DELETE_CASES:
                 result["rust_route"] = trace
+            if token_case or name in CERTIFICATE_RUST_CASES:
+                result["rust_route"] = trace
+            if user_create or user_role_patch:
+                result["rust_route"] = trace
+            if user_errors:
+                result["user_invariants"] = user_errors
             return result
 
         # The stacks run each case at once; each still sees every case in
@@ -1200,21 +1747,72 @@ def main():
                 diffs.append("unexpected reference status")
             if diffs:
                 bucket = "different"
+        if name in GROUP_DELETE_CASES:
+            status, rust_delete = GROUP_DELETE_CASES[name]
+            expected_trace = ["core_groups_destroy"] if rust_delete else []
+            if out["cand"]["rust_route"] != expected_trace:
+                diffs.append("unexpected Group DELETE route")
+            if out["ref"]["response"][0] != status:
+                diffs.append("unexpected Group DELETE reference status")
+            if name in GROUP_DELETE_ANCESTRY:
+                if any(result["ancestry"] != GROUP_DELETE_ANCESTRY[name] for result in out.values()):
+                    diffs.append("unexpected group ancestry")
+                if noise:
+                    diffs.append("fixed Group DELETE fixture differs between references")
+            if diffs:
+                bucket = "different"
         expected_route = TOKEN_RUST_CASES.get(name)
         if expected_route is not None and (out["cand"]["rust_route"] != [expected_route] or diffs):
             bucket = "different"
             if out["cand"]["rust_route"] != [expected_route]:
                 diffs.append(f"expected X-Authentik-Rs: {expected_route}")
+        expected_certificate = CERTIFICATE_RUST_CASES.get(name)
+        if expected_certificate is not None:
+            expected_certificate_status, expected_route = expected_certificate
+            if out["cand"]["rust_route"] != [expected_route]:
+                diffs.append("missing Rust certificate route coverage")
+            if out["ref"]["response"][0] != expected_certificate_status:
+                diffs.append("unexpected reference status")
+            if diffs:
+                bucket = "different"
+        if any("certificate_patch_invariants" in result for result in out.values()):
+            diffs.append("certificate PATCH invariant")
+            bucket = "different"
+        if (fallback_status := CERTIFICATE_DJANGO_CASES.get(name)) is not None and (
+            out["cand"]["rust"] or out["ref"]["response"][0] != fallback_status or diffs
+        ):
+            bucket = "different"
+            diffs.append("expected equivalent Django certificate fallback")
+        if user_create:
+            status, rust_create = user_create
+            if out["cand"]["rust_route"] != (["core_users_create"] if rust_create else []):
+                diffs.append("unexpected User POST route")
+            if any(result["response"][0] != status for result in out.values()):
+                diffs.append("unexpected User POST status")
+            if diffs:
+                bucket = "different"
+        if user_role_patch:
+            status, rust_patch = user_role_patch
+            if out["cand"]["rust_route"] != (["core_users_update"] if rust_patch else []):
+                diffs.append("unexpected User roles PATCH route")
+            if any(result["response"][0] != status for result in out.values()):
+                diffs.append("unexpected User roles PATCH status")
+            if diffs:
+                bucket = "different"
+        if any("user_invariants" in result for result in out.values()):
+            diffs.append("User write invariant")
+            bucket = "different"
         buckets[bucket] = buckets.get(bucket, 0) + 1
         served += out["cand"]["rust"]
         results.append({"case": name, "bucket": bucket, "diffs": diffs, "rust": out["cand"]["rust"], **out})
         if bucket == "different":
             print(f"DIFF {name}: {diffs}", flush=True)
-    self_test(results)
     summary = {"cases": len(results), "buckets": buckets, "served_by_rust": served}
-    print(json.dumps(summary))
+    # The report first, so a void run (failed self-test) can still be read.
     if args.report:
         pathlib.Path(args.report).write_text(json.dumps({"summary": summary, "results": results}, indent=1) + "\n")
+    self_test(results)
+    print(json.dumps(summary))
     sys.exit(1 if buckets.get("different") else 0)
 
 

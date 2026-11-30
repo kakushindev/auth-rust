@@ -222,7 +222,7 @@ async fn mode_url(
     if !cache::has_key(&mut *conn, now, &image_key).await? {
         return Err(Decline("avatar not cached"));
     }
-    writes.push(Write::Touch(image_key.clone()));
+    writes.push(Write::Touch(cache::make_key(&image_key)));
     match cache::get_touched(conn, &image_key).await? {
         None | Some(PyValue::None) => Ok(None),
         Some(PyValue::Str(url)) => Ok(Some(url).filter(|u| !u.is_empty())),

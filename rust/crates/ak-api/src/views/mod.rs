@@ -10,6 +10,7 @@ pub mod core_groups_write;
 pub mod core_tokens;
 pub(crate) mod core_tokens_write;
 pub mod core_users;
+pub mod core_users_write;
 pub mod crypto_certificatekeypairs;
 pub mod events_events;
 pub mod events_notification_mappings;

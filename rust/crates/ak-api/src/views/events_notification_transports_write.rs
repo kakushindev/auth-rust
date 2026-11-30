@@ -183,6 +183,7 @@ impl Resource for Transports {
         unique_together: &[],
         audit: Some(Name::Column("name")),
         decline_keys: &[],
+        auto_now: &[],
     };
     const ALLOW_LIST: &'static str = ALLOW_LIST;
     const ALLOW_DETAIL: &'static str = ALLOW_DETAIL;
@@ -268,7 +269,7 @@ impl Resource for Transports {
         .map_err(db)?;
         Ok(Collected {
             events: Vec::new(),
-            deletes: vec![(THROUGH, ids)],
+            deletes: vec![(THROUGH, ids.into())],
         })
     }
 

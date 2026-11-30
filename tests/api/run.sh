@@ -43,6 +43,9 @@ export PG_PASS
 export SNAPSHOT_DIR="$(mktemp -d)"
 export WEB_PATH=/
 export RS_API_TRACE=1
+# The read suite can hit Gunicorn's worker recycle threshold just before the
+# write capture. Keep application startup writes outside the capture window.
+export WEB_MAX_REQUESTS="${WEB_MAX_REQUESTS:-0}"
 # CAND_BINARY mounts a locally built binary into the candidate image.
 compose_files=(-f tests/differential/http/compose.yml)
 if [[ -n "${CAND_BINARY:-}" ]]; then compose_files+=(-f tests/differential/http/compose.binary.yml); fi

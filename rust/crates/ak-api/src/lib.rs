@@ -14,6 +14,7 @@ pub mod avatar;
 pub mod cache;
 mod crud;
 pub mod drf;
+mod emailvalidator;
 mod filename;
 pub mod filters;
 pub mod json;
@@ -230,7 +231,9 @@ pub fn handles(method: &str, path: &str) -> bool {
                 | Route::TransportsList
                 | Route::BrandsList
                 | Route::GroupsList
-                | Route::TokensList,
+                | Route::UsersList
+                | Route::TokensList
+                | Route::CertificateKeyPairsList,
             ),
         )
         | (
@@ -246,7 +249,11 @@ pub fn handles(method: &str, path: &str) -> bool {
                 | Route::GroupsRetrieve(_),
             ),
         )
-        | ("PATCH" | "DELETE", Some(Route::TokensRetrieve(_))) => true,
+        | (
+            "PATCH" | "DELETE",
+            Some(Route::TokensRetrieve(_) | Route::CertificateKeyPairsRetrieve(_)),
+        )
+        | ("PATCH", Some(Route::UsersRetrieve(_))) => true,
         _ => false,
     }
 }
@@ -361,6 +368,24 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         Route::TokensRetrieve(pk) if req.method == "DELETE" => (
             "core_tokens_destroy",
             Box::pin(crud::destroy::<views::core_tokens_write::Tokens>(
+                ctx, req, &query, pk,
+            ))
+            .await,
+        ),
+        // `UserViewSet` also takes `AgentAuth`, which is not ported.
+        Route::UsersList if req.method == "POST" && views::core_users::agent_auth(req) => {
+            ("core_users_create", Err(Decline("agent authentication")))
+        }
+        Route::UsersList if req.method == "POST" => (
+            "core_users_create",
+            Box::pin(crud::create::<views::core_users_write::Users>(ctx, req, &query)).await,
+        ),
+        Route::UsersRetrieve(_) if req.method == "PATCH" && views::core_users::agent_auth(req) => {
+            ("core_users_update", Err(Decline("agent authentication")))
+        }
+        Route::UsersRetrieve(pk) if req.method == "PATCH" => (
+            "core_users_update",
+            Box::pin(crud::update::<views::core_users_write::Users>(
                 ctx, req, &query, pk,
             ))
             .await,
@@ -541,9 +566,30 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             "propertymappings_notification",
             views::events_notification_mappings::retrieve(ctx, req, &query, pk).await,
         ),
+        Route::CertificateKeyPairsList if req.method == "POST" => (
+            "crypto_certificatekeypairs_create",
+            Box::pin(crud::create::<views::crypto_certificatekeypairs::CertificateWrites>(
+                ctx, req, &query,
+            ))
+            .await,
+        ),
         Route::CertificateKeyPairsList => (
             "crypto_certificatekeypairs",
             views::crypto_certificatekeypairs::list(ctx, req, &query).await,
+        ),
+        Route::CertificateKeyPairsRetrieve(pk) if req.method == "PATCH" => (
+            "crypto_certificatekeypairs_update",
+            Box::pin(views::crypto_certificatekeypairs::partial_update(
+                ctx, req, &query, pk,
+            ))
+            .await,
+        ),
+        Route::CertificateKeyPairsRetrieve(pk) if req.method == "DELETE" => (
+            "crypto_certificatekeypairs_destroy",
+            Box::pin(crud::destroy::<views::crypto_certificatekeypairs::CertificateWrites>(
+                ctx, req, &query, pk,
+            ))
+            .await,
         ),
         Route::CertificateKeyPairsRetrieve(pk) => (
             "crypto_certificatekeypairs",

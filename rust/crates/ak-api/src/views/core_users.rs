@@ -27,8 +27,8 @@ use crate::{
     views::common::{django_object_filter, django_search, ordering, search_terms},
 };
 
-const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
-const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
+pub(crate) const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
+pub(crate) const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
 
 /// `detail=False` actions, routed before the detail route.
 pub const ACTIONS: &[&str] = &[
@@ -39,7 +39,7 @@ pub const ACTIONS: &[&str] = &[
     "paths",
 ];
 
-const MODEL: Model<'static> = Model {
+pub(crate) const MODEL: Model<'static> = Model {
     app_label: "authentik_core",
     model_name: "user",
     ctype_app_label: "authentik_core",
@@ -55,7 +55,7 @@ macro_rules! col {
     };
 }
 
-const FROM: &str = "\"authentik_core_user\"";
+pub(crate) const FROM: &str = "\"authentik_core_user\"";
 /// Django's select list (`attributes` read as text for rendering).
 pub(crate) const SELECT: &str = concat!(
     col!("id"),
@@ -311,7 +311,7 @@ pub(crate) struct UserData {
     roles_obj: Option<Vec<Role>>,
     email: String,
     avatar: String,
-    attributes: Box<RawValue>,
+    pub(crate) attributes: Box<RawValue>,
     uid: String,
     path: String,
     #[serde(rename = "type")]
@@ -582,7 +582,7 @@ pub(crate) async fn serialize_users_on(
     Ok(out)
 }
 
-async fn filter_queryset(
+pub(crate) async fn filter_queryset(
     ctx: &Context<'_>,
     query: &QueryDict,
     user: &User,

@@ -20,21 +20,22 @@
 //! the collector's `model_deleted` events, and `post_remove`/`post_add` of
 //! `users` send the sync providers' `*_sync_m2m_dispatch`.
 //!
-//! A delete takes the members' and roles' through rows with it. Parentage
-//! nodes decline; so do the sync providers' object mappings, which
-//! reference the group.
+//! A delete collects roles, parentage nodes in both directions, and members.
+//! The nodes are audited before the group, and their deletes refresh group
+//! ancestry through the database trigger. Other references, including the
+//! outgoing sync providers' object mappings, decline to Django.
 
 use ak_pickle::write::Obj;
 use ak_rbac::Object;
 use serde_json::{Value, value::RawValue};
-use sqlx::{PgConnection, Row as _};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::{
     Answer, Decline, cache,
     crud::{
-        Collected, Field, Found, Ids, Kind, Name, Pk, PyDefault, Resource, Row, Session, Spec,
-        Through, Valid, audit_model, delete_ids,
+        Collected, DeleteIds, Field, Found, Ids, Kind, Name, Pk, PyDefault, Resource, Row, Session,
+        Spec, Through, Valid, audit_model, delete_ids,
     },
     drf::{self, Context, User},
     json::render_jsonb,
@@ -376,6 +377,15 @@ impl Relation {
     }
 }
 
+fn parentage_model(uuid: Uuid, child: Uuid, parent: Uuid) -> Value {
+    model_dict(
+        "authentik_core",
+        "groupparentagenode",
+        &Value::String(uuid.simple().to_string()),
+        &format!("Group Parentage Node from #{child} to {parent}"),
+    )
+}
+
 /// The collector sends `pre_delete` in pk order for the real through model.
 async fn remove_parents(
     ctx: &Context<'_>,
@@ -393,12 +403,7 @@ async fn remove_parents(
     .await
     .map_err(db)?;
     for (uuid, parent) in &nodes {
-        let model = model_dict(
-            "authentik_core",
-            "groupparentagenode",
-            &Value::String(uuid.simple().to_string()),
-            &format!("Group Parentage Node from #{group} to {parent}"),
-        );
+        let model = parentage_model(*uuid, group, *parent);
         session.event(ctx, "model_deleted", Some(model)).await?;
     }
     let uuids: Vec<Uuid> = nodes.into_iter().rev().map(|(uuid, _)| uuid).collect();
@@ -480,6 +485,7 @@ impl Resource for Groups {
         unique_together: &[],
         audit: Some(Name::Column("name")),
         decline_keys: &[],
+        auto_now: &[],
     };
     const ALLOW_LIST: &'static str = ALLOW_LIST;
     const ALLOW_DETAIL: &'static str = ALLOW_DETAIL;
@@ -543,39 +549,46 @@ impl Resource for Groups {
         Ok(drf::json(status, &one, allow))
     }
 
-    /// The members' and roles' through rows; parentage nodes decline.
+    /// Django discovers roles first, both parentage FKs next, then members.
     async fn collect(ctx: &Context<'_>, row: &Row) -> Result<Collected, Decline> {
         let uuid = row_uuid(row)?;
         let mut conn = ctx.pool.acquire().await.map_err(db)?;
-        let nodes: bool = sqlx::query(
-            "SELECT EXISTS (SELECT 1 FROM \"authentik_core_groupparentage\" WHERE \
-             \"child_id\" = $1 OR \"parent_id\" = $1)",
+        let nodes: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+            "SELECT \"uuid\", \"child_id\", \"parent_id\" FROM \"authentik_core_groupparentage\" \
+             WHERE \"child_id\" = $1 OR \"parent_id\" = $1 ORDER BY \"uuid\"",
         )
         .bind(uuid)
-        .fetch_one(&mut *conn)
+        .fetch_all(&mut *conn)
         .await
-        .map_err(db)?
-        .try_get(0)
         .map_err(db)?;
-        if nodes {
-            return Err(Decline("group parentage"));
-        }
+        // The OR collects a self-edge only once. Collector sorts ascending
+        // for pre_delete and reverses the keys for the DELETE batches.
+        let events = nodes
+            .iter()
+            .map(|&(id, child, parent)| parentage_model(id, child, parent))
+            .collect();
         let mut deletes = Vec::new();
-        // The collector takes `Group.roles` before the reverse `User.groups`.
-        for table in [ROLES, USERS] {
+        for table in [ROLES, PARENTAGE, USERS] {
+            if table == PARENTAGE {
+                deletes.push((
+                    table,
+                    DeleteIds::Uuid {
+                        column: "uuid",
+                        ids: nodes.iter().rev().map(|&(id, _, _)| id).collect(),
+                    },
+                ));
+                continue;
+            }
             let ids: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT \"id\" FROM \"{table}\" WHERE \"group_id\" = $1"
+                "SELECT \"id\" FROM \"{table}\" WHERE \"group_id\" = $1 ORDER BY \"id\" DESC"
             )))
             .bind(uuid)
             .fetch_all(&mut *conn)
             .await
             .map_err(db)?;
-            deletes.push((table, ids));
+            deletes.extend(ids.chunks(100).map(|batch| (table, batch.to_vec().into())));
         }
-        Ok(Collected {
-            events: Vec::new(),
-            deletes,
-        })
+        Ok(Collected { events, deletes })
     }
 
     /// `validate_is_superuser`.

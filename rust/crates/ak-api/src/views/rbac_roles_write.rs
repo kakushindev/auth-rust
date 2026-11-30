@@ -72,6 +72,7 @@ impl Resource for Roles {
         unique_together: &[],
         audit: Some(Name::Column("name")),
         decline_keys: &[],
+        auto_now: &[],
     };
     const ALLOW_LIST: &'static str = ALLOW_LIST;
     const ALLOW_DETAIL: &'static str = ALLOW_DETAIL;
@@ -224,15 +225,15 @@ impl Resource for Roles {
         Ok(Collected {
             events,
             deletes: vec![
-                ("authentik_core_group_roles", group_roles),
-                ("authentik_core_user_roles", user_roles),
+                ("authentik_core_group_roles", group_roles.into()),
+                ("authentik_core_user_roles", user_roles.into()),
                 (
                     "authentik_rbac_initialpermissions_permissions",
-                    initial_perms,
+                    initial_perms.into(),
                 ),
-                ("guardian_roleobjectpermission", object_perms),
-                ("guardian_rolemodelpermission", model_perms),
-                ("authentik_rbac_initialpermissions", initial_ids),
+                ("guardian_roleobjectpermission", object_perms.into()),
+                ("guardian_rolemodelpermission", model_perms.into()),
+                ("authentik_rbac_initialpermissions", initial_ids.into()),
             ],
         })
     }

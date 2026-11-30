@@ -79,6 +79,7 @@ impl Resource for InitialPermissions {
         unique_together: &[],
         audit: Some(Name::Column("name")),
         decline_keys: &[],
+        auto_now: &[],
     };
     const ALLOW_LIST: &'static str = ALLOW_LIST;
     const ALLOW_DETAIL: &'static str = ALLOW_DETAIL;
@@ -158,7 +159,7 @@ impl Resource for InitialPermissions {
         .collect::<Result<Vec<_>, _>>()?;
         Ok(Collected {
             events: Vec::new(),
-            deletes: vec![(THROUGH, through)],
+            deletes: vec![(THROUGH, through.into())],
         })
     }
     /// No `validate_<field>` method.

@@ -1,4 +1,4 @@
-//! `CertificateKeyPairViewSet`: `list` and `retrieve`.
+//! `CertificateKeyPairViewSet`: reads, public RSA uploads and renames, and unreferenced deletes.
 //!
 //! `authentik.crypto.api`, with `filter_backends = [SecretKeyFilter,
 //! OrderingFilter, SearchFilter]` over
@@ -7,22 +7,41 @@
 //! filters) after the generated `name` and `managed`.
 
 use ak_rbac::{Access, Model, Object, PkCast};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, Datelike as _, Utc};
 use serde::Serialize;
-use sqlx::Row as _;
+use serde_json::Value;
+use sha1::Sha1;
+use sha2::{Digest as _, Sha256};
+use sqlx::{PgConnection, Row as _, postgres::PgRow};
 use uuid::Uuid;
+use x509_parser::{
+    der_parser::der::{Tag, parse_der_sequence},
+    parse_x509_certificate,
+    prelude::FromDer as _,
+    public_key::RSAPublicKey,
+    x509::X509Version,
+};
 
 use crate::{
     Answer, Decline,
+    crud::{
+        Field as WriteField, Found, Kind as WriteKind, Name, Pk, PrepareSave, PyDefault, Resource, Row,
+        Spec,
+    },
     drf::{self, ApiRequest, Context, User},
     filters::{self, Field, Kind, null_boolean},
     pagination::{Page, page_size},
     py::{QueryDict, UuidLookup, uuid_lookup},
     sql::{Bind, DjangoQuery},
     views::common::{django_object_filter, django_search, ordering, search_terms},
+    write::{self, Audit, CharField, Data, Input, SIDE_EFFECT_MODELS},
 };
 
 const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
 const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
+const NAME_INPUT: CharField = CharField::new(true);
+const DUPLICATE_NAME: &str = "Certificate-Key Pair with this name already exists.";
 
 const MODEL: Model<'static> = Model {
     app_label: "authentik_crypto",
@@ -120,11 +139,11 @@ struct CertificateKeyPair {
     managed: Option<String>,
 }
 
-fn keypair(row: &sqlx::postgres::PgRow) -> Result<CertificateKeyPair, Decline> {
+fn keypair(row: &PgRow) -> Result<CertificateKeyPair, Decline> {
     let db = |_| Decline("database error");
     let pk: Uuid = row.try_get(3).map_err(db)?;
     let key_data: String = row.try_get(6).map_err(db)?;
-    let expiry: Option<chrono::DateTime<chrono::Utc>> = row.try_get(8).map_err(db)?;
+    let expiry: Option<DateTime<Utc>> = row.try_get(8).map_err(db)?;
     Ok(CertificateKeyPair {
         name: row.try_get(4).map_err(db)?,
         fingerprint_sha256: row.try_get(10).map_err(db)?,
@@ -255,23 +274,9 @@ pub async fn retrieve(
         Ok(user) => user,
         Err(answer) => return Ok(answer),
     };
-    let mut qs = match filter_queryset(ctx, query, &user, ALLOW_DETAIL).await? {
-        Ok(qs) => qs,
+    let (uuid, row) = match lookup(ctx, query, &user, pk).await? {
+        Ok(found) => found,
         Err(answer) => return Ok(answer),
-    };
-    let uuid = match uuid_lookup(pk).map_err(|_| Decline("pk syntax"))? {
-        UuidLookup::Valid(uuid) => uuid,
-        UuidLookup::Invalid => return Ok(drf::detail(404, "Not found.", ALLOW_DETAIL)),
-    };
-    let p = qs.bind(Bind::Uuid(uuid));
-    qs.filter(format!("{} = {p}", col!("kp_uuid")));
-    let rows = qs.fetch(ctx.pool, &[], None).await?;
-    let Some(row) = rows.first() else {
-        return Ok(drf::detail(
-            404,
-            "No CertificateKeyPair matches the given query.",
-            ALLOW_DETAIL,
-        ));
     };
     let pk_text = uuid.to_string();
     let access = ak_rbac::has_object_permission(
@@ -287,8 +292,399 @@ pub async fn retrieve(
     .await
     .map_err(|_| Decline("object permission raised"))?;
     match access {
-        Access::Allow => Ok(drf::json(200, &keypair(row)?, ALLOW_DETAIL)),
+        Access::Allow => Ok(drf::json(200, &keypair(&row)?, ALLOW_DETAIL)),
         Access::NotFound => Ok(drf::detail(404, "Not found.", ALLOW_DETAIL)),
         Access::Deny => Ok(drf::permission_denied(&user, ALLOW_DETAIL)),
+    }
+}
+
+async fn lookup(
+    ctx: &Context<'_>,
+    query: &QueryDict,
+    user: &User,
+    pk: &str,
+) -> Result<Result<(Uuid, PgRow), Answer>, Decline> {
+    let mut qs = match filter_queryset(ctx, query, user, ALLOW_DETAIL).await? {
+        Ok(qs) => qs,
+        Err(answer) => return Ok(Err(answer)),
+    };
+    let uuid = match uuid_lookup(pk).map_err(|_| Decline("pk syntax"))? {
+        UuidLookup::Valid(uuid) => uuid,
+        UuidLookup::Invalid => return Ok(Err(drf::detail(404, "Not found.", ALLOW_DETAIL))),
+    };
+    let p = qs.bind(Bind::Uuid(uuid));
+    qs.filter(format!("{} = {p}", col!("kp_uuid")));
+    let rows = qs.fetch(ctx.pool, &[], None).await?;
+    Ok(rows
+        .into_iter()
+        .next()
+        .map(|row| (uuid, row))
+        .ok_or_else(|| {
+            drf::detail(404, "No CertificateKeyPair matches the given query.", ALLOW_DETAIL)
+        }))
+}
+
+fn db(_: sqlx::Error) -> Decline {
+    Decline("database error")
+}
+
+/// Look for all reverse foreign keys in the pinned schema, including
+/// `OutpostModel` providers, Docker TLS configuration, and through tables.
+async fn has_references(conn: &mut PgConnection, pk: Uuid) -> Result<bool, Decline> {
+    // PostgreSQL quotes the schema, table, and column names. Decline on
+    // unexpected targets or composite keys instead of ignoring a relation.
+    let sql: String = sqlx::query_scalar(
+        "SELECT 'SELECT EXISTS (' || string_agg(\
+             format('SELECT 1 FROM %I.%I WHERE %I = $1', n.nspname, r.relname, a.attname), \
+             ' UNION ALL ') || ')' \
+         FROM pg_constraint f \
+         JOIN pg_class r ON r.oid = f.conrelid \
+         JOIN pg_namespace n ON n.oid = r.relnamespace \
+         JOIN pg_attribute a ON a.attrelid = f.conrelid AND a.attnum = f.conkey[1] \
+         JOIN pg_attribute p ON p.attrelid = f.confrelid AND p.attname = 'kp_uuid' \
+         WHERE f.contype = 'f' AND f.confrelid = 'authentik_crypto_certificatekeypair'::regclass \
+         HAVING bool_and(f.confkey = ARRAY[p.attnum] AND cardinality(f.conkey) = 1)",
+    )
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(db)?
+    .ok_or(Decline("certificate reverse schema"))?;
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(pk)
+        .fetch_one(conn)
+        .await
+        .map_err(db)
+}
+
+/// Name-only PATCH of an existing public RSA pair.
+pub(crate) async fn partial_update(
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    query: &QueryDict,
+    pk: &str,
+) -> Result<Answer, Decline> {
+    let data = write::json_body(req)?;
+    let body: Value = serde_json::from_slice(req.body).map_err(|_| Decline("certificate body"))?;
+    if !body
+        .as_object()
+        .is_some_and(|fields| fields.len() == 1 && fields.contains_key("name"))
+    {
+        return Err(Decline("certificate patch is not name-only"));
+    }
+
+    let tenant = drf::tenant(ctx, req).await?;
+    let user = match drf::authenticate(ctx, req, ALLOW_DETAIL).await? {
+        Ok(user) => user,
+        Err(answer) => return Ok(answer),
+    };
+    let (pk, row) = match lookup(ctx, query, &user, pk).await? {
+        Ok(found) => found,
+        Err(answer) => return Ok(answer),
+    };
+    let pk_text = pk.to_string();
+    let object = Object {
+        model: MODEL,
+        pk: &pk_text,
+    };
+    match ak_rbac::has_object_permission(ctx.pool, user.subject(), "PATCH", &object, false)
+        .await
+        .map_err(|_| Decline("object permission raised"))?
+    {
+        Access::Allow => {}
+        Access::NotFound => return Ok(drf::detail(404, "Not found.", ALLOW_DETAIL)),
+        Access::Deny => return Ok(drf::permission_denied(&user, ALLOW_DETAIL)),
+    }
+
+    if !row.try_get::<&str, _>("key_data").map_err(db)?.is_empty() {
+        return Err(Decline("certificate has a private key"));
+    }
+    let current_name: &str = row.try_get("name").map_err(db)?;
+    let managed: Option<&str> = row.try_get("managed").map_err(db)?;
+    let key_type: Option<&str> = row.try_get("key_type").map_err(db)?;
+    if write::initial_permissions_apply(ctx, &user, SIDE_EFFECT_MODELS).await? {
+        return Err(Decline("initial permissions apply"));
+    }
+    let (ip, user_agent) = write::client(req)?;
+    let audit = Audit::new(ctx, req, &tenant, &user, &user_agent, &ip).await?;
+    let mut tx = ctx.pool.begin().await.map_err(db)?;
+    // Recheck the filtered fields under the row lock. FOR UPDATE also
+    // conflicts with the key-share lock a concurrent foreign key needs.
+    let pem: String = sqlx::query_scalar(
+        "SELECT certificate_data FROM authentik_crypto_certificatekeypair \
+         WHERE kp_uuid = $1 AND key_data = '' AND name = $2 \
+         AND managed IS NOT DISTINCT FROM $3 AND key_type IS NOT DISTINCT FROM $4 FOR UPDATE",
+    )
+    .bind(pk)
+    .bind(current_name)
+    .bind(managed)
+    .bind(key_type)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?
+    .ok_or(Decline("certificate changed during lookup"))?;
+    let metadata = PublicCertificate::parse(pem.strip_suffix('\n').unwrap_or(&pem))
+        .ok_or(Decline("certificate PEM or metadata"))?;
+    if has_references(&mut tx, pk).await? {
+        return Err(Decline("certificate has reverse references"));
+    }
+
+    let name = match NAME_INPUT.validate(&data, "name") {
+        Ok(Input::Value(name)) => name,
+        Ok(Input::Absent | Input::Null) => return Err(Decline("certificate patch name")),
+        Err(Ok(message)) => return Ok(drf::field_errors(&[("name", message)], ALLOW_DETAIL)),
+        Err(Err(decline)) => return Err(decline),
+    };
+    let taken: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM authentik_crypto_certificatekeypair \
+         WHERE name = $1 AND kp_uuid <> $2)",
+    )
+    .bind(&name)
+    .bind(pk)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    if taken {
+        return Ok(drf::field_errors(
+            &[("name", DUPLICATE_NAME.to_owned())],
+            ALLOW_DETAIL,
+        ));
+    }
+
+    // certificate_key_pair_pre_save derives metadata from the stored PEM.
+    // With no key it leaves kid alone. Django then updates last_updated.
+    let saved = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "UPDATE {FROM} SET name = $2, last_updated = $3, key_type = 'rsa', \
+         cert_expiry = $4, cert_subject = $5, fingerprint_sha1 = $6, fingerprint_sha256 = $7 \
+         WHERE kp_uuid = $1 RETURNING {SELECT}"
+    )))
+    .bind(pk)
+    .bind(&name)
+    .bind(Utc::now())
+    .bind(metadata.expiry)
+    .bind(metadata.subject)
+    .bind(metadata.sha1)
+    .bind(metadata.sha256)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    let model = write::model_dict(
+        MODEL.app_label,
+        MODEL.model_name,
+        &Value::String(pk.simple().to_string()),
+        &name,
+    );
+    audit.event(&mut tx, "model_updated", model, Utc::now()).await?;
+    let answer = drf::json(200, &keypair(&saved)?, ALLOW_DETAIL);
+    if tx.commit().await.is_err() {
+        // The commit may have succeeded before the connection failed.
+        return Ok(drf::detail(500, "Internal server error.", ALLOW_DETAIL));
+    }
+    Ok(answer)
+}
+
+struct PublicCertificate {
+    subject: String,
+    expiry: DateTime<Utc>,
+    sha1: String,
+    sha256: String,
+}
+
+impl PublicCertificate {
+    /// Common RSA uploads with simple single-valued RDNs. More general PEM and
+    /// distinguished names go through the pinned Python serializer.
+    fn parse(pem: &str) -> Option<Self> {
+        let payload = pem
+            .strip_prefix("-----BEGIN CERTIFICATE-----\n")?
+            .strip_suffix("\n-----END CERTIFICATE-----")?;
+        let der = STANDARD.decode(payload.lines().collect::<String>()).ok()?;
+        let (remaining, cert) = parse_x509_certificate(&der).ok()?;
+        let public = cert.public_key();
+        let signature = &cert.signature_algorithm;
+        if !remaining.is_empty()
+            || der_sequence_len(&der)? != 3
+            || cert.version() != X509Version::V3
+            || der_sequence_len(cert.tbs_certificate.as_ref())?
+                != 7 + usize::from(!cert.extensions().is_empty())
+            || cert.tbs_certificate.issuer_uid.is_some()
+            || cert.tbs_certificate.subject_uid.is_some()
+            || *signature != cert.tbs_certificate.signature
+            || !matches!(
+                signature.algorithm.to_id_string().as_str(),
+                "1.2.840.113549.1.1.11" | "1.2.840.113549.1.1.12" | "1.2.840.113549.1.1.13"
+            )
+            || signature.parameters.as_ref().is_some_and(|value| {
+                value.tag() != Tag::Null || !value.data.is_empty()
+            })
+            || public.algorithm.algorithm.to_id_string() != "1.2.840.113549.1.1.1"
+            || public.algorithm.parameters.as_ref().is_some_and(|value| {
+                value.tag() != Tag::Null || !value.data.is_empty()
+            })
+            || public.subject_public_key.unused_bits != 0
+        {
+            return None;
+        }
+        let key_der = public.subject_public_key.data.as_ref();
+        let (remaining, rsa) = RSAPublicKey::from_der(key_der).ok()?;
+        if !remaining.is_empty()
+            || der_sequence_len(key_der)? != 2
+            || rsa.key_size() < 2048
+            || rsa.try_exponent().ok()? != 65_537
+        {
+            return None;
+        }
+        let mut subject = cert
+            .subject()
+            .iter_rdn()
+            .map(|rdn| {
+                let mut attributes = rdn.iter();
+                let attribute = attributes.next()?;
+                if attributes.next().is_some() {
+                    return None;
+                }
+                let key = match attribute.attr_type().to_id_string().as_str() {
+                    "2.5.4.3" => "CN",
+                    "2.5.4.10" => "O",
+                    "2.5.4.11" => "OU",
+                    _ => return None,
+                };
+                let value = attribute.as_str().ok()?;
+                if value.is_empty()
+                    || value.trim() != value
+                    || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b" -_.".contains(&b))
+                {
+                    return None;
+                }
+                Some(format!("{key}={value}"))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if subject.is_empty() {
+            return None;
+        }
+        // RFC 4514 renders the RDN sequence from leaf to root.
+        subject.reverse();
+        let expiry = DateTime::from_timestamp(cert.validity().not_after.timestamp(), 0)?;
+        if !(1_i32..=9_999_i32).contains(&expiry.year()) {
+            return None;
+        }
+        Some(Self {
+            subject: subject.join(","),
+            expiry,
+            sha1: fingerprint(&Sha1::digest(&der)),
+            sha256: fingerprint(&Sha256::digest(&der)),
+        })
+    }
+}
+
+fn der_sequence_len(der: &[u8]) -> Option<usize> {
+    let (remaining, parsed) = parse_der_sequence(der).ok()?;
+    remaining.is_empty().then_some(parsed.as_sequence().ok()?.len())
+}
+
+fn fingerprint(digest: &[u8]) -> String {
+    let encoded = hex::encode(digest);
+    (0..encoded.len())
+        .step_by(2)
+        .map(|offset| &encoded[offset..offset + 2])
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+fn public_pem(value: &str) -> Result<Option<String>, Decline> {
+    PublicCertificate::parse(value)
+        .map(|_| None)
+        .ok_or(Decline("certificate PEM or metadata"))
+}
+
+pub(crate) struct CertificateWrites;
+
+#[expect(
+    clippy::missing_trait_methods,
+    reason = "Fresh public uploads have no reverse outpost relations and deletes use the default collector"
+)]
+impl Resource for CertificateWrites {
+    const SPEC: Spec = Spec {
+        model: MODEL,
+        pk: Pk::Uuid4,
+        parent: None,
+        fields: &[
+            WriteField {
+                name: "name",
+                column: "name",
+                kind: WriteKind::Char(NAME_INPUT),
+                required: true,
+                unique: Some(DUPLICATE_NAME),
+            },
+            WriteField {
+                name: "certificate_data",
+                column: "certificate_data",
+                kind: WriteKind::CharWith(CharField::new(true), public_pem),
+                required: true,
+                unique: None,
+            },
+        ],
+        defaults: &[("key_data", PyDefault::Text(""))],
+        auto_now: &["last_updated"],
+        unique_together: &[],
+        audit: Some(Name::Column("name")),
+        decline_keys: &["key_data"],
+    };
+    const ALLOW_LIST: &'static str = ALLOW_LIST;
+    const ALLOW_DETAIL: &'static str = ALLOW_DETAIL;
+    const PREPARE_SAVE: Option<PrepareSave> = Some(|ctx, _tenant, _user, _data, row, created| {
+        Box::pin(async move {
+            if !created {
+                return Err(Decline("certificate update"));
+            }
+            let metadata = row
+                .get("certificate_data")
+                .and_then(Value::as_str)
+                .and_then(PublicCertificate::parse)
+                .ok_or(Decline("certificate PEM or metadata"))?;
+            row.insert("created".into(), Value::String(ctx.now.to_rfc3339()));
+            row.insert("key_type".into(), Value::String("rsa".to_owned()));
+            row.insert("cert_subject".into(), Value::String(metadata.subject));
+            row.insert(
+                "cert_expiry".into(),
+                Value::String(drf::datetime(metadata.expiry)),
+            );
+            row.insert("fingerprint_sha1".into(), Value::String(metadata.sha1));
+            row.insert("fingerprint_sha256".into(), Value::String(metadata.sha256));
+            Ok(())
+        })
+    });
+
+    async fn find(
+        ctx: &Context<'_>,
+        query: &QueryDict,
+        user: &User,
+        pk: &str,
+    ) -> Result<Result<Found, Answer>, Decline> {
+        Ok(lookup(ctx, query, user, pk).await?.map(|(uuid, _)| Found {
+            pk: uuid.to_string(),
+            owner: false,
+        }))
+    }
+
+    async fn render(
+        conn: &mut PgConnection,
+        _query: &QueryDict,
+        row: &Row,
+        _data: Option<&Data>,
+        status: u16,
+        allow: &'static str,
+    ) -> Result<Answer, Decline> {
+        let pk = row
+            .get("kp_uuid")
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+            .ok_or(Decline("certificate pk"))?;
+        let saved = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "SELECT {SELECT} FROM {FROM} WHERE {} = $1", col!("kp_uuid")
+        )))
+        .bind(pk)
+        .fetch_one(conn)
+        .await
+        .map_err(|_| Decline("database error"))?;
+        Ok(drf::json(status, &keypair(&saved)?, allow))
     }
 }

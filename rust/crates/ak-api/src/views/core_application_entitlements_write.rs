@@ -88,6 +88,7 @@ impl Resource for Entitlements {
         }],
         audit: Some(Name::Column("name")),
         decline_keys: &[],
+        auto_now: &[],
     };
     const ALLOW_LIST: &'static str = ALLOW_LIST;
     const ALLOW_DETAIL: &'static str = ALLOW_DETAIL;

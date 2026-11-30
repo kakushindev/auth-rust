@@ -160,6 +160,7 @@ impl Resource for Tokens {
         unique_together: &[],
         audit: Some(Name::Fn(audit_name)),
         decline_keys: &[],
+        auto_now: &[],
     };
     const ALLOW_LIST: &'static str = ALLOW_LIST;
     const ALLOW_DETAIL: &'static str = ALLOW_DETAIL;
@@ -167,7 +168,7 @@ impl Resource for Tokens {
     // An independently rotated key must survive even a concurrent PATCH.
     const UPDATE_EXCLUDED_COLUMNS: &'static [&'static str] = &["key"];
     const PREPARE_SAVE: Option<crate::crud::PrepareSave> =
-        Some(|ctx, tenant, user, values, created| {
+        Some(|ctx, tenant, user, _data, values, created| {
             Box::pin(prepare_save(ctx, tenant, user, values, created))
         });
 

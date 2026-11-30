@@ -97,9 +97,10 @@ fn unpickle(data: &[u8]) -> Result<PyValue, Decline> {
 /// A write Django makes while reading the cache.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Write {
-    /// `_base_delete_many` of an expired row found by `get`.
+    /// `_base_delete_many` of an expired row found by `get` (the full key).
     DeleteExpired(String),
-    /// `touch(key)`: `expires = now + DEFAULT_TIMEOUT`.
+    /// `touch(key)`: `expires = now + DEFAULT_TIMEOUT` (the full key, as
+    /// [`make_key`] gives it).
     Touch(String),
 }
 

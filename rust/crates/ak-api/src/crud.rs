@@ -196,6 +196,9 @@ pub(crate) struct Spec {
     /// Serializer fields whose write is not reproduced: their presence
     /// declines.
     pub decline_keys: &'static [&'static str],
+    /// `DateTimeField(auto_now=True)` columns: `pre_save` sets them to
+    /// `timezone.now()` on every save.
+    pub auto_now: &'static [&'static str],
 }
 
 /// What `get_object()` found before the object permission.
@@ -213,14 +216,31 @@ pub(crate) struct Collected {
     /// sent before the instance's own.
     pub events: Vec<Value>,
     /// `(table, ids)`, deleted in this order before the instance.
-    pub deletes: Vec<(&'static str, Vec<i32>)>,
+    pub deletes: Vec<(&'static str, DeleteIds)>,
 }
+
+pub(crate) enum DeleteIds {
+    Int(Vec<i32>),
+    Uuid {
+        column: &'static str,
+        ids: Vec<uuid::Uuid>,
+    },
+}
+
+impl From<Vec<i32>> for DeleteIds {
+    fn from(ids: Vec<i32>) -> Self {
+        Self::Int(ids)
+    }
+}
+
+pub(crate) type AdmitData = fn(&User, &Data, Option<&Row>) -> Result<(), Decline>;
 
 pub(crate) type PrepareSave =
     for<'a> fn(
         &'a Context<'a>,
         &'a Tenant,
         &'a User,
+        &'a Data,
         &'a mut Row,
         bool,
     ) -> Pin<Box<dyn Future<Output = Result<(), Decline>> + Send + 'a>>;
@@ -233,6 +253,8 @@ pub(crate) trait Resource {
     const SUPERUSER_ONLY: bool = false;
     /// Columns owned by other write paths, kept in the database on update.
     const UPDATE_EXCLUDED_COLUMNS: &'static [&'static str] = &[];
+    /// Request shapes that need Django even when they contain invalid fields.
+    const ADMIT_DATA: Option<AdmitData> = None;
     /// Request-dependent defaults on validated columns, before merging a saved row.
     const PREPARE_SAVE: Option<PrepareSave> = None;
 
@@ -1442,11 +1464,14 @@ async fn get_object<R: Resource>(
         .ok_or(Decline("row gone"))
 }
 
-fn body<'d>(spec: &Spec, data: &'d Data) -> Result<&'d Data, Decline> {
-    if spec.decline_keys.iter().any(|k| data.get(k).is_some()) {
+fn admit_data<R: Resource>(user: &User, data: &Data, current: Option<&Row>) -> Result<(), Decline> {
+    if R::SPEC.decline_keys.iter().any(|k| data.get(k).is_some()) {
         return Err(Decline("field write not reproduced"));
     }
-    Ok(data)
+    if let Some(admit) = R::ADMIT_DATA {
+        admit(user, data, current)?;
+    }
+    Ok(())
 }
 
 /// `create()`: `POST` on the list route.
@@ -1470,12 +1495,13 @@ pub(crate) async fn create<R: Resource>(
         return Ok(drf::permission_denied(&user, R::ALLOW_LIST));
     }
     let data = json_body(req)?;
-    let mut valid = match validate::<R>(ctx, &user, body(spec, &data)?, false, None).await? {
+    admit_data::<R>(&user, &data, None)?;
+    let mut valid = match validate::<R>(ctx, &user, &data, false, None).await? {
         Ok(valid) => valid,
         Err(errors) => return Ok(field_errors(&errors, R::ALLOW_LIST)),
     };
     if let Some(prepare) = R::PREPARE_SAVE {
-        prepare(ctx, &tenant, &user, &mut valid.values, true).await?;
+        prepare(ctx, &tenant, &user, &data, &mut valid.values, true).await?;
     }
     let Model {
         db_table: table,
@@ -1494,6 +1520,9 @@ pub(crate) async fn create<R: Resource>(
         values.insert((*column).into(), default.value());
     }
     values.extend(valid.values);
+    for column in spec.auto_now {
+        values.insert((*column).into(), Value::String(ctx.now.to_rfc3339()));
+    }
     let client = session_client(spec, req)?;
     let mut session = Session::begin(ctx, req, &tenant, &user, spec, true, &client).await?;
     if let Some(parent) = &spec.parent {
@@ -1550,14 +1579,14 @@ pub(crate) async fn update<R: Resource>(
     };
     let key = current.get(spec.model.pk_column).ok_or(Decline("pk"))?;
     let data = json_body(req)?;
+    admit_data::<R>(&user, &data, Some(&current))?;
     let partial = req.method == "PATCH";
-    let mut valid =
-        match validate::<R>(ctx, &user, body(spec, &data)?, partial, Some(&current)).await? {
-            Ok(valid) => valid,
-            Err(errors) => return Ok(field_errors(&errors, R::ALLOW_DETAIL)),
-        };
+    let mut valid = match validate::<R>(ctx, &user, &data, partial, Some(&current)).await? {
+        Ok(valid) => valid,
+        Err(errors) => return Ok(field_errors(&errors, R::ALLOW_DETAIL)),
+    };
     if let Some(prepare) = R::PREPARE_SAVE {
-        prepare(ctx, &tenant, &user, &mut valid.values, false).await?;
+        prepare(ctx, &tenant, &user, &data, &mut valid.values, false).await?;
     }
     let parent_row = match &spec.parent {
         Some(parent) => Some(
@@ -1569,6 +1598,9 @@ pub(crate) async fn update<R: Resource>(
     };
     let mut values = current.clone();
     values.extend(valid.values);
+    for column in spec.auto_now {
+        values.insert((*column).into(), Value::String(ctx.now.to_rfc3339()));
+    }
     let client = session_client(spec, req)?;
     let mut session = Session::begin(ctx, req, &tenant, &user, spec, false, &client).await?;
     // `_save_parents` first. Deleted meanwhile: `save()` would insert it
@@ -1659,13 +1691,35 @@ pub(crate) async fn destroy<R: Resource>(
         .event(ctx, "model_deleted", audit_model(spec, &current)?)
         .await?;
     for (table, ids) in &collected.deletes {
-        delete_ids(&mut session.tx, table, ids).await?;
+        match ids {
+            DeleteIds::Int(ids) => delete_ids(&mut session.tx, table, ids).await?,
+            DeleteIds::Uuid { column, ids } => {
+                // DeleteQuery.delete_batch issues one IN query per 100 keys.
+                for batch in ids.chunks(100) {
+                    sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DELETE FROM \"{table}\" WHERE \"{table}\".\"{column}\" = ANY($1)"
+                    )))
+                    .bind(batch)
+                    .persistent(false)
+                    .execute(session.conn())
+                    .await
+                    .map_err(db)?;
+                }
+            }
+        }
     }
     delete_row(&mut session.tx, (table, pk_column), current).await?;
     if let (Some(parent), Some(row)) = (&spec.parent, parent_row) {
         delete_row(&mut session.tx, (parent.table, parent.pk_column), row).await?;
     }
-    Ok(session
-        .commit(no_content(R::ALLOW_DETAIL), R::ALLOW_DETAIL)
-        .await)
+    match session.tx.commit().await {
+        Ok(()) => Ok(no_content(R::ALLOW_DETAIL)),
+        // A deferred FK violation means PostgreSQL rejected the transaction.
+        // Django can now collect a reference that appeared after our check.
+        Err(sqlx::Error::Database(error)) if error.is_foreign_key_violation() => {
+            Err(Decline("referenced by rows added during delete"))
+        }
+        // Losing the connection during COMMIT leaves the outcome unknown.
+        Err(_) => Ok(drf::detail(500, "Internal server error.", R::ALLOW_DETAIL)),
+    }
 }

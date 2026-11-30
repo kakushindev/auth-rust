@@ -2,6 +2,58 @@
 
 Durable resume point for the authentik → Rust rewrite. Update at the end of every batch.
 
+## Batch 40 — 2026-11-30
+
+- **IMPLEMENTED_UNVERIFIED.** A superuser can PATCH another active user's explicit roles. Admission runs before field validation to keep create, self, inactive and other actor cases with Django. The through-table writes follow CPython UUID set order, with Django's audit events before removal and addition. Group edits, PUT and DELETE still use Django.
+- **TESTING.** Candidate `66c5ec50ba0e4229` (PID `940451`, base `22d3f00`) runs all writes and User reads. Baseline `e4d60ce2d9cc635b` produced the six expected missing Rust route failures and corrected one coverage expectation. A denied request is already rejected with 403 by Rust RBAC before it reaches field admission. Batch 40 owns `core_users_write.rs`, the User differential cases and the small `crud.rs` admission hook. See [M8 acceptance](docs/MIGRATION_PLAN.md#milestones) (blob `81b52bfb`).
+
+## Batch 39 — 2026-11-30
+
+- **Certificate PATCH.** Name-only PATCH for an existing, unreferenced public RSA pair. Rust reuses the filtered lookup and checks object permissions, then locks the row, checks reverse references, recomputes the metadata and writes the audit event. Other key/PEM/PUT and referenced paths use Django.
+- **Red baseline.** `b8666fd416970b44` used Batch 38's binary `544a829daa3daa44` with the new cases. It matched all expected responses and transitions, with the eight intended Rust route assertions failing. It supersedes `df79ab9ee644450d`, which exposed cross-case fixture timestamps that needed stable comparison.
+- The stricter RSA signature check and stored invalid PEM, stored key and LDAP outpost fallbacks passed all 35 certificate cases on targeted `d69847c79530c9ed`. Build, 32 unit tests and strict Clippy passed on the same Rust bytes in `944bb61502ff2020`. Earlier candidate `7f75139a4afbf3e2` matched 488 writes and is stale after review found the parser mismatch.
+- **VERIFIED.** Combined snapshot `bdaee96750732433-r2` (base `22d3f00`) passed all 15,768 reads and all write groups (486 equal + 4 reference variations of 490, 447 Rust-served). Build, 32 unit tests, strict Clippy, session and logout state, and all three schema guards passed. Rust served name changes and metadata repair. Django handled the stored key, invalid signature metadata, Brand and LDAP references. The LDAP case emitted `authentik.outposts.tasks.outpost_send_update`. Results are in `rust/target/m8-jobs/bdaee96750732433-r2/`. The live tree has Batch 40 source/test changes that are outside this evidence. See [M8 acceptance](docs/MIGRATION_PLAN.md#milestones) (blob `81b52bfb`).
+
+## Batch 38 — 2026-11-30
+
+- **User POST.** Rust creates supported active users when `groups` and `roles` are omitted. Both saves, the unusable password, audit events, policy cache invalidation and outgoing sync tasks share the write transaction. The response reflects the second save. Django handles inactive users and explicit membership writes.
+- **Public RSA certificate POST.** Rust accepts one supported RSA PEM without `key_data`, derives the key type, exact expiry, simple CN/O/OU subject and both fingerprints, then writes the audit event. Other key or PEM forms stay with Django. The harness compares certificate expiry literally, tests authorization and verifies fallback for DER with an extra sequence element.
+- **VERIFIED.** Frozen candidate `544a829daa3daa44` (base `22d3f00`) passed the build, 32 `ak-api` unit tests, strict Clippy, all three schema guards, and session and logout state. All write groups matched (470 equal + 4 reference variations of 474, 439 Rust-served). All 2,878 user/certificate reads matched. User POST with a delegated add grant and public RSA certificate POST returned 201 via Rust. An extra DER element returned 400 via Django. Reports and manifest are in `rust/target/m8-jobs/544a829daa3daa44/`.
+- This supersedes `4f78afcf04675f7b`, whose write run exposed two fixture dependencies and unrelated Django worker startup writes. The API differential now holds Gunicorn workers stable and uses fixtures that survive earlier write groups. Acceptance follows the [M8 plan](docs/MIGRATION_PLAN.md#milestones) (blob `81b52bfb`) and [write differential](docs/TEST_STRATEGY.md#write-differential-m8).
+
+### Exact next action
+
+Batch 39 covers name-only PATCH of an unreferenced public RSA certificate. Run a new combined-tree differential after it lands. User membership writes, PUT, deactivation and DELETE remain open. Keep webhook expression validation tied to M9b and run the full release-image API gate before closing M8.
+
+## Batch 37 — 2026-11-30
+
+- **Group DELETE with parentage.** The collector now records both parentage directions, emits each node's deletion event before the Group event, and removes the collected rows in Django's order. PostgreSQL refreshes ancestry through the existing trigger. Other references still use Django. Baseline `461330c518c52f14` failed the four new Rust route checks as expected.
+- **Certificate key-pair DELETE.** Rust serves permitted detail deletes for unreferenced pairs and reuses the read-side lookup filters. The audit event uses the stored `name`. Referenced pairs and other certificate write methods use Django. Baseline `5ff794a5bf42ee7b` failed the three new Rust route checks. `4074d151d08fbfe2` caught the audit name mismatch before correction.
+- **Combined evidence.** Candidate `b7858b4b70e8c26b` passed 32 unit tests, 2,104 read cases, all schema checks, and the writes gate (449 equal and 3 reference variations). Its source manifest and logs are under `rust/target/m8-jobs/b7858b4b70e8c26b/`.
+- **VERIFIED.** Candidate `74db241d13db0e6a` passed the build, 32 unit tests, and all write groups (451 equal + 3 reference variations, 424 Rust-served). Both new delete paths were Rust-served, an object-level view-only grant returned 200 on GET and 403 on DELETE, and the referenced certificate used Django. All three schema guards matched. A deferred foreign-key violation permits fallback after PostgreSQL confirms rollback. The earlier read evidence applies to the unchanged read implementation. Strict `ak-api` Clippy passed on the lint-only follow-up. Reports are in `rust/target/m8-jobs/74db241d13db0e6a/`.
+
+### Exact next action
+
+Resume remaining User writes from the actual local User delta. Before adding new paths, verify which create and update hooks are already wired into routing. Continue certificate create/update with the pinned PEM metadata and outpost signal contract, and keep webhook expression validation tied to M9b. Close M8 against the full [read and write API gate](docs/TEST_STRATEGY.md#write-differential-m8).
+
+## Batch 36 — 2026-11-30
+
+- **User PATCH, part 1.** The local changes on `22d3f00` cover supported updates to a user's own fields while the user stays active. Deactivation, replacing group or role memberships, and the other write methods still use Django. Candidate `acfd06216bf4c3ca` built successfully, passed 32 `ak-api` unit tests and matched all 42 cases in `users` (35 Rust-served). All three schema guards matched. The source manifest and logs are under `rust/target/m8-jobs/acfd06216bf4c3ca/`.
+
+### Exact next action
+
+Continue [M8](docs/MIGRATION_PLAN.md#milestones) with group deletes that remove parentage nodes and with unreferenced certificate-key pair deletes. Verify the combined candidate against Django's events, tasks and row changes. Keep the remaining User writes, referenced certificate operations and webhook mappings on the milestone backlog.
+
+## Batch 36 — 2026-11-30
+
+- **User writes, part 1** (`views/core_users_write.rs`): `PATCH` of `username` (150, unique), `name`, `is_active`, `last_login`, `email` (`emailvalidator`: Django 5.2.17's `EmailValidator`, 560 vectors), `attributes`, `path` (`validate_path`), `type` (`validate_type`; changing an internal user *to* internal service account is allowed on update, as upstream), `validate()`'s internal-service-account refusal, `last_updated` (`auto_now`, new `Spec.auto_now`). `post_save`: policy cache, sync direct dispatch. `_set_password`'s second save (an empty password becomes `make_password(None)`) with its own receivers and audit event. Declined: deactivations (token deletion, SAML logout, session deletion), `groups`/`roles`, `PUT`, create, delete, emails whose gravatar is not cached.
+- **Bug fixed since M7**: the avatar cache `touch()` bound the key without `make_key`'s prefix, so it never touched a row (Django cuts the entry to 300 s on every hit). The read differential compares responses only; the write differential found it.
+- Harness: unusable passwords (`!` + 40 alphanumerics) normalize to `<unusable password>` — before that, the random second-save password made every user save "nondeterministic" and hid the missing second save; the report is written before the self-test so a void run is readable.
+- Evidence: all 12 write groups 439 equal + 3 nondeterministic (Django-served) of 442, 410 Rust-served; users 42/42 equal; clippy clean; `cargo test -p ak-api` 32 passed.
+
+### Exact next action
+User relations (`groups`/`roles` m2m with sync m2m dispatch, `validate_groups`/`validate_roles`, `PUT`), then the full `tests/api/run.sh` as the M8 gate.
+
 ## Batch 35 — 2026-11-30
 
 - **Group relation writes** (`views/core_groups_write.rs`): `parents`, `users` (with `PUT`'s `default: list`) and `roles` are `set()` as Django's `ManyRelatedManager` does: model order on a create (`roles`, `parents`, `users`), serializer order on an update; `pre_remove`/`pre_add` send `AuditMiddleware`'s `model_updated`, removed `GroupParentageNode`s get the collector's `model_deleted` events, and `users`' `post_remove`/`post_add` send the sync providers' `*_sync_m2m_dispatch` with `pk_set` in CPython's set order. `validate_users`/`validate_parents`/`validate_roles` are ported; `children` is read-only (a reverse relation through a custom model). `PUT` is served.
