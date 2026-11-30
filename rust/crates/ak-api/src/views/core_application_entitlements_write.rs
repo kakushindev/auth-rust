@@ -168,6 +168,7 @@ impl Resource for Entitlements {
         user: &User,
         field: &'static str,
         value: &serde_json::Value,
+        _current: Option<&Row>,
     ) -> Result<Option<String>, Decline> {
         if field != "app" {
             return Ok(None);
@@ -203,5 +204,14 @@ impl Resource for Entitlements {
         _current: Option<&Row>,
     ) -> Result<Option<Vec<(&'static str, String)>>, Decline> {
         Ok(None)
+    }
+
+    /// No `post_save` receivers before `AuditMiddleware`'s.
+    async fn post_save(
+        _ctx: &Context<'_>,
+        _conn: &mut sqlx::PgConnection,
+        _row: &Row,
+    ) -> Result<(), Decline> {
+        Ok(())
     }
 }

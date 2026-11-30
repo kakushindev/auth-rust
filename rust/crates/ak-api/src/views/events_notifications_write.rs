@@ -150,6 +150,7 @@ impl Resource for Notifications {
         _user: &User,
         _field: &'static str,
         _value: &serde_json::Value,
+        _current: Option<&Row>,
     ) -> Result<Option<String>, Decline> {
         Ok(None)
     }
@@ -161,6 +162,15 @@ impl Resource for Notifications {
         _current: Option<&Row>,
     ) -> Result<Option<Vec<(&'static str, String)>>, Decline> {
         Ok(None)
+    }
+
+    /// No `post_save` receivers before `AuditMiddleware`'s.
+    async fn post_save(
+        _ctx: &Context<'_>,
+        _conn: &mut sqlx::PgConnection,
+        _row: &Row,
+    ) -> Result<(), Decline> {
+        Ok(())
     }
 }
 

@@ -228,7 +228,8 @@ pub fn handles(method: &str, path: &str) -> bool {
                 | Route::EntitlementsList
                 | Route::RulesList
                 | Route::TransportsList
-                | Route::BrandsList,
+                | Route::BrandsList
+                | Route::GroupsList,
             ),
         )
         | (
@@ -240,7 +241,8 @@ pub fn handles(method: &str, path: &str) -> bool {
                 | Route::EntitlementsRetrieve(_)
                 | Route::RulesRetrieve(_)
                 | Route::TransportsRetrieve(_)
-                | Route::BrandsRetrieve(_),
+                | Route::BrandsRetrieve(_)
+                | Route::GroupsRetrieve(_),
             ),
         ) => true,
         _ => false,
@@ -313,6 +315,37 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             >(ctx, req, &query, pk))
             .await,
         ),
+        // `GroupViewSet` also takes `AgentAuth`, which is not ported.
+        Route::GroupsList | Route::GroupsRetrieve(_)
+            if req.method != "GET" && views::core_users::agent_auth(req) =>
+        {
+            ("core_groups_write", Err(Decline("agent authentication")))
+        }
+        Route::GroupsList if req.method == "POST" => (
+            "core_groups_create",
+            Box::pin(crud::create::<views::core_groups_write::Groups>(
+                ctx, req, &query,
+            ))
+            .await,
+        ),
+        Route::GroupsRetrieve(pk) if req.method == "DELETE" => (
+            "core_groups_destroy",
+            Box::pin(crud::destroy::<views::core_groups_write::Groups>(
+                ctx, req, &query, pk,
+            ))
+            .await,
+        ),
+        Route::GroupsRetrieve(pk) if req.method == "PATCH" => (
+            "core_groups_update",
+            Box::pin(crud::update::<views::core_groups_write::Groups>(
+                ctx, req, &query, pk,
+            ))
+            .await,
+        ),
+        // A `PUT` applies the relations' `default: list`, not reproduced.
+        Route::GroupsRetrieve(_) if req.method == "PUT" => {
+            ("core_groups_update", Err(Decline("group PUT")))
+        }
         Route::BrandsList if req.method == "POST" => (
             "core_brands_create",
             Box::pin(crud::create::<views::core_brands_write::Brands>(

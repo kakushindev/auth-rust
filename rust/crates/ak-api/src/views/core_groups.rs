@@ -27,10 +27,10 @@ use crate::{
     },
 };
 
-const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
-const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
+pub(crate) const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
+pub(crate) const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
 
-const MODEL: Model<'static> = Model {
+pub(crate) const MODEL: Model<'static> = Model {
     app_label: "authentik_core",
     model_name: "group",
     ctype_app_label: "authentik_core",
@@ -46,7 +46,7 @@ macro_rules! col {
     };
 }
 
-const FROM: &str = "\"authentik_core_group\"";
+pub(crate) const FROM: &str = "\"authentik_core_group\"";
 pub(crate) const SELECT: &str = concat!(
     col!("attributes"),
     "::text, ",
@@ -151,7 +151,7 @@ pub(crate) struct GroupData {
     parents_obj: Option<Vec<RelatedGroup>>,
     users: Vec<i32>,
     users_obj: Option<Vec<PartialUser>>,
-    attributes: Box<RawValue>,
+    pub(crate) attributes: Box<RawValue>,
     roles: Vec<String>,
     roles_obj: Vec<Role>,
     inherited_roles_obj: Option<Vec<Role>>,
@@ -448,7 +448,7 @@ pub(crate) async fn serialize_groups(
     Ok(out)
 }
 
-async fn filter_queryset(
+pub(crate) async fn filter_queryset(
     ctx: &Context<'_>,
     query: &QueryDict,
     user: &User,

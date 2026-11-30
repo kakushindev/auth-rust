@@ -2,6 +2,17 @@
 
 Durable resume point for the authentik → Rust rewrite. Update at the end of every batch.
 
+## Batch 34 — 2026-11-30
+
+- **Group writes, part 1** (`views/core_groups_write.rs`): create, PATCH and delete of `name` (unique, "Group with this name already exists."), `is_superuser` (`validate_is_superuser`: `enable_`/`disable_group_superuser`, model-wide or on the group) and `attributes`. A body naming `parents`/`users`/`roles`/`children`, and any `PUT` (their `default: list` clears relations), decline; on a create those defaults set nothing. `AgentAuth` declines.
+- `post_save`, in app order before `AuditMiddleware`'s event: `invalidate_policy_cache` (regex delete of `user_app_cache_key("*")` cache rows), then each outgoing sync provider type with a row sends `*_sync_direct_dispatch("authentik.core.models.Group", UUID)`. The fixture has a provider of every type, so every group save enqueues three tasks, all byte-identical to Django's.
+- A delete takes the members' and roles' through rows; parentage nodes decline, and sync mappings or other references decline through `referenced_elsewhere`.
+- Engine: `Resource::post_save` (receivers before the audit event), `validate_field` gets `self.instance`. Harness: `num_pk` of a fresh group follows its pk's placeholder.
+- Evidence: `quick.sh groups` 45 equal + 1 nondeterministic (`grp user role`, Django-served) of 46, 38 Rust-served; clippy clean.
+
+### Exact next action
+Group writes, part 2: the relations. `users`/`roles` (auto-created through rows) and `parents`/`children` (`GroupParentageNode`, a real model with UUID keys and a trigger refreshing `authentik_core_groupancestry`), `validate_users`/`validate_parents`/`validate_roles`, `PUT`'s list defaults, and `m2m_changed`'s `model_updated` events for `Group` (`pre_add`/`pre_remove`/`post_clear`) plus the sync providers' `*_sync_m2m_dispatch` for `User.groups`.
+
 ## Batch 33 — 2026-11-30
 
 - **Brand writes** (`views/core_brands_write.rs`): `domain` with its validators replaced by a plain `UniqueValidator` ("This field must be unique.", checked against rows the database lets repeat), `validate()`'s single default brand, the six flow keys, `default_application`, `web_certificate`, the `client_certificates` m2m, `attributes`, and `Brand.__str__` ("Default brand" / "Brand <domain>") in audit events (`Name::Fn`).

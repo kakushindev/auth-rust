@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 ak-auth = { path = "../ak-auth" }
 ak-events = { path = "../ak-events" }
+ak-pickle = { path = "../ak-pickle" }
 ak-rbac = { path = "../ak-rbac" }
 base64.workspace = true
 chrono.workspace = true

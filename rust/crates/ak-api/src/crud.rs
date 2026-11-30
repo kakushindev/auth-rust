@@ -237,6 +237,16 @@ pub(crate) trait Resource {
         allow: &'static str,
     ) -> Result<Answer, Decline>;
 
+    /// `post_save` receivers connected before `AuditMiddleware`'s (at app
+    /// load), run on the write's connection after the row is saved.
+    async fn post_save(
+        _ctx: &Context<'_>,
+        _conn: &mut PgConnection,
+        _row: &Row,
+    ) -> Result<(), Decline> {
+        Ok(())
+    }
+
     /// The rows deleted with `row`.
     async fn collect(_ctx: &Context<'_>, _row: &Row) -> Result<Collected, Decline> {
         Ok(Collected::default())
@@ -260,6 +270,7 @@ pub(crate) trait Resource {
         _user: &User,
         _field: &'static str,
         _value: &Value,
+        _current: Option<&Row>,
     ) -> Result<Option<String>, Decline> {
         Ok(None)
     }
@@ -1075,7 +1086,7 @@ async fn validate<R: Resource>(
         }
         if let Some(value) = valid.values.get(field.column)
             && !errors.iter().any(|(name, _)| *name == field.name)
-            && let Some(message) = R::validate_field(ctx, user, field.name, value).await?
+            && let Some(message) = R::validate_field(ctx, user, field.name, value, current).await?
         {
             valid.values.remove(field.column);
             errors.push((field.name, message));
@@ -1373,6 +1384,7 @@ pub(crate) async fn create<R: Resource>(
     }
     let serial = matches!(spec.pk, Pk::Serial);
     let saved = insert(ctx, &mut session.tx, (table, pk_column), serial, &values).await?;
+    R::post_save(ctx, &mut session.tx, &saved).await?;
     session
         .event(ctx, "model_created", audit_model(spec, &saved)?)
         .await?;
@@ -1441,6 +1453,7 @@ pub(crate) async fn update<R: Resource>(
     )
     .await?
     .ok_or(Decline("row gone"))?;
+    R::post_save(ctx, &mut session.tx, &saved).await?;
     session
         .event(ctx, "model_updated", audit_model(spec, &saved)?)
         .await?;

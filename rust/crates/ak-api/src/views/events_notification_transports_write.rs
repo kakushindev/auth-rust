@@ -278,6 +278,7 @@ impl Resource for Transports {
         _user: &User,
         field: &'static str,
         value: &Value,
+        _current: Option<&Row>,
     ) -> Result<Option<String>, Decline> {
         if field != "email_template" {
             return Ok(None);
@@ -305,5 +306,14 @@ impl Resource for Transports {
         let webhook = matches!(mode, Some("webhook" | "webhook_slack"));
         Ok((webhook && url.is_none_or(str::is_empty))
             .then(|| vec![("webhook_url", "Webhook URL may not be empty.".to_owned())]))
+    }
+
+    /// No `post_save` receivers before `AuditMiddleware`'s.
+    async fn post_save(
+        _ctx: &Context<'_>,
+        _conn: &mut sqlx::PgConnection,
+        _row: &Row,
+    ) -> Result<(), Decline> {
+        Ok(())
     }
 }

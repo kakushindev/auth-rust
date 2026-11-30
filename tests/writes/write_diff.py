@@ -205,7 +205,15 @@ class Normalizer:
 
     def walk(self, value, since):
         if isinstance(value, dict):
-            return {self.text(k, since): self.walk(v, since) for k, v in value.items()}
+            out = {self.text(k, since): self.walk(v, since) for k, v in value.items()}
+            # `GroupSerializer.num_pk` is the first five digits of a fresh
+            # group's `uuid.int`: it follows the pk's placeholder.
+            pk = value.get("pk")
+            if isinstance(pk, str) and UUID_RE.fullmatch(pk) and isinstance(value.get("num_pk"), int):
+                fresh = self.placeholder(pk) != pk
+                if fresh and value["num_pk"] == int(str(uuid.UUID(pk).int)[:5]):
+                    out["num_pk"] = f"<num_pk {self.placeholder(pk)}>"
+            return out
         if isinstance(value, list):
             return [self.walk(v, since) for v in value]
         if isinstance(value, str):
@@ -283,6 +291,7 @@ def groups():
         "rules": rule_cases(),
         "transports": transport_cases(),
         "brands": brand_cases(),
+        "groups": group_cases(),
     }
 
 
@@ -662,6 +671,65 @@ def brand_cases():
         ("brand delete fixture", "DELETE", base + "{brand:m7-full.test}/", ADMIN, None, None),
         ("brand delete plain", "DELETE", base + "{brand:m8-brand-a3.test}/", ADMIN, None, None),
         ("brand delete again", "DELETE", base + "{brand:m8-brand-a3.test}/", ADMIN, None, None),
+    ]
+
+
+def group_cases():
+    """Groups, first part: the group's own fields. m6-none gets a role with
+    model-wide add/change/delete/view on groups but neither superuser
+    permission, for `validate_is_superuser`'s refusals. Requests naming a
+    relation, and `PUT`s, stay with Django (declined here)."""
+    base = "/api/v3/core/groups/"
+    limited = "m7-m6-none"
+    perms = [f"authentik_core.{p}_group" for p in ("add", "change", "delete", "view")]
+    a, s = base + "{group:m8-grp-a}/", base + "{group:m8-grp-s}/"
+    return [
+        ("grp role", "POST", "/api/v3/rbac/roles/", ADMIN, {"name": "m8-grp-role"}, JSON),
+        ("grp role assign", "POST", "/api/v3/rbac/permissions/assigned_by_roles/{role:m8-grp-role}/assign/", ADMIN, {"permissions": perms}, JSON),
+        ("grp user role", "PATCH", "/api/v3/core/users/{user:m6-none}/", ADMIN, {"roles": ["{role:m8-grp-role}"]}, JSON),
+        ("grp create minimal", "POST", base, ADMIN, {"name": "m8-grp-a"}, JSON),
+        ("grp create superuser", "POST", base, ADMIN, {"name": "m8-grp-s", "is_superuser": True}, JSON),
+        ("grp create attributes", "POST", base, ADMIN, {"name": "m8-grp-b", "attributes": {"z": [1, "x"], "a": {"n": None}}}, JSON),
+        ("grp create include_users false", "POST", base + "?include_users=false&include_children=true", ADMIN, {"name": "m8-grp-c"}, JSON),
+        ("grp create duplicate", "POST", base, ADMIN, {"name": "m6-g-parent"}, JSON),
+        ("grp create trimmed duplicate", "POST", base, ADMIN, {"name": " m8-grp-a "}, JSON),
+        ("grp create blank", "POST", base, ADMIN, {"name": "  "}, JSON),
+        ("grp create missing", "POST", base, ADMIN, {}, JSON),
+        ("grp create null name", "POST", base, ADMIN, {"name": None}, JSON),
+        ("grp create bad superuser", "POST", base, ADMIN, {"name": "m8-grp-x", "is_superuser": "maybe"}, JSON),
+        ("grp create null superuser", "POST", base, ADMIN, {"name": "m8-grp-x", "is_superuser": None}, JSON),
+        ("grp create list attributes", "POST", base, ADMIN, {"name": "m8-grp-x", "attributes": ["a"]}, JSON),
+        ("grp create with users", "POST", base, ADMIN, {"name": "m8-grp-u", "users": []}, JSON),
+        ("grp create limited", "POST", base, limited, {"name": "m8-grp-l"}, JSON),
+        ("grp create limited not superuser", "POST", base, limited, {"name": "m8-grp-l2", "is_superuser": False}, JSON),
+        ("grp create limited superuser", "POST", base, limited, {"name": "m8-grp-x", "is_superuser": True}, JSON),
+        ("grp create limited superuser and blank", "POST", base, limited, {"name": "", "is_superuser": True}, JSON),
+        ("grp create no permission", "POST", base, "m7-m6-direct", {"name": "m8-grp-x"}, JSON),
+        ("grp create anonymous", "POST", base, None, {"name": "m8-grp-x"}, JSON),
+        ("grp patch limited superuser", "PATCH", base + "{group:m8-grp-l}/", limited, {"is_superuser": True}, JSON),
+        ("grp patch limited same superuser", "PATCH", base + "{group:m8-grp-l}/", limited, {"is_superuser": False, "attributes": {"by": "limited"}}, JSON),
+        ("grp patch limited unset superuser", "PATCH", s, limited, {"is_superuser": False}, JSON),
+        ("grp patch admin unset superuser", "PATCH", s, ADMIN, {"is_superuser": False}, JSON),
+        ("grp patch rename", "PATCH", a, ADMIN, {"name": "m8-grp-a2"}, JSON),
+        ("grp patch duplicate", "PATCH", base + "{group:m8-grp-a2}/", ADMIN, {"name": "m6-g-child"}, JSON),
+        ("grp patch same name", "PATCH", base + "{group:m8-grp-a2}/", ADMIN, {"name": "m8-grp-a2"}, JSON),
+        ("grp patch attributes order", "PATCH", base + "{group:m8-grp-b}/", ADMIN, {"attributes": {"y": 1, "b": 2}}, JSON),
+        ("grp patch empty", "PATCH", base + "{group:m8-grp-b}/", ADMIN, {}, JSON),
+        ("grp patch fixture with members", "PATCH", base + "{group:m6-g-super}/?include_parents=true&include_inherited_roles=true", ADMIN, {"attributes": {"k": "v"}}, JSON),
+        ("grp patch fixture parent", "PATCH", base + "{group:m6-g-parent}/?include_children=true", ADMIN, {"name": "m6-g-parent"}, JSON),
+        ("grp patch with parents", "PATCH", base + "{group:m8-grp-b}/", ADMIN, {"parents": []}, JSON),
+        ("grp put", "PUT", base + "{group:m8-grp-b}/", ADMIN, {"name": "m8-grp-b"}, JSON),
+        ("grp patch no permission", "PATCH", base + "{group:m6-g-child}/", "m7-m6-direct", {"name": "x"}, JSON),
+        ("grp patch missing", "PATCH", base + "00000000-0000-4000-8000-000000000000/", ADMIN, {}, JSON),
+        ("grp delete anonymous", "DELETE", base + "{group:m8-grp-a2}/", None, None, None),
+        ("grp delete no permission", "DELETE", base + "{group:m8-grp-a2}/", "m7-m6-direct", None, None),
+        ("grp delete limited", "DELETE", base + "{group:m8-grp-l2}/", limited, None, None),
+        ("grp delete with parentage", "DELETE", base + "{group:m6-g-grandchild}/", ADMIN, None, None),
+        ("grp delete rule destination", "DELETE", base + "{group:m7-group}/", ADMIN, None, None),
+        ("grp delete with members", "DELETE", base + "{group:m6-g-super-child}/", ADMIN, None, None),
+        ("grp delete plain", "DELETE", base + "{group:m8-grp-a2}/", ADMIN, None, None),
+        ("grp delete again", "DELETE", base + "{group:m8-grp-a2}/", ADMIN, None, None),
+        ("grp role delete", "DELETE", "/api/v3/rbac/roles/{role:m8-grp-role}/", ADMIN, None, None),
     ]
 
 
