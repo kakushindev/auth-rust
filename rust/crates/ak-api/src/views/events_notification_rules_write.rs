@@ -214,10 +214,11 @@ impl Resource for Rules {
     }
 
     /// No `validate()`.
-    fn validate_attrs(
+    async fn validate_attrs(
+        _ctx: &Context<'_>,
         _valid: &crate::crud::Valid,
-        _partial: bool,
-    ) -> Option<Vec<(&'static str, String)>> {
-        None
+        _current: Option<&Row>,
+    ) -> Result<Option<Vec<(&'static str, String)>>, Decline> {
+        Ok(None)
     }
 }

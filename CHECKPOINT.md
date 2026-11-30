@@ -2,6 +2,16 @@
 
 Durable resume point for the authentik → Rust rewrite. Update at the end of every batch.
 
+## Batch 33 — 2026-11-30
+
+- **Brand writes** (`views/core_brands_write.rs`): `domain` with its validators replaced by a plain `UniqueValidator` ("This field must be unique.", checked against rows the database lets repeat), `validate()`'s single default brand, the six flow keys, `default_application`, `web_certificate`, the `client_certificates` m2m, `attributes`, and `Brand.__str__` ("Default brand" / "Brand <domain>") in audit events (`Name::Fn`).
+- **`filename`**: `validate_file_name` for every `FileField` (passthrough `fa://`/`http:`/`https://` and `/static` names, then the upload-path rules with `PurePosixPath` semantics); 52 vectors from the reference (`tests/differential/filename/gen.py`).
+- Engine: `validate_attrs` is async with the database and `self.instance`; validators return owned messages. The write futures in `serve_inner` are boxed: it had grown to a 513 KB stack frame (`clippy::large_stack_frames`).
+- Evidence: `quick.sh brands,transports` 72/72 equal, all Rust-served; clippy `-D warnings` clean on `ak-api` and the server; `cargo test -p ak-api pyset urlvalidator filename` passes.
+
+### Exact next action
+Groups writes (the `parents`/`users`/`roles` m2ms, `validate_is_superuser`/`validate_users`/`validate_parents`/`validate_roles`, `m2m_changed` audit events for `Group`, `policies/signals.py`'s cache invalidation on `post_save`), then tokens (random keys need a harness normalizer), then the full `tests/api/run.sh` at the end of M8.
+
 ## Batch 32 — 2026-11-30
 
 - **Verified `9115aed` (entitlement writes)**, which had been committed without a run. Its harness crashed (entitlements serialize `pbm_uuid`, not `pk`; a raw body's `%s` was never filled), and once it ran, 5 cases differed: authentik's `ModelSerializer` maps every model `JSONField` to `JSONDictField` (`is_dict`), so a non-dict `attributes` is a 400. `Kind::Json` now does that.

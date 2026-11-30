@@ -437,6 +437,15 @@ Served from Rust on the write engine: `core/application_entitlements`, `events/r
 | `tests/writes/quick.sh entitlements,rules,transports`: 39 entitlement, 59 rule and 34 transport cases | 131 equal + 1 nondeterministic (Django-served `ent user role`), 125 Rust-served |
 | `cargo test -p ak-api pyset urlvalidator` | 290 int + 132 UUID set orders; 471 `DomainlessURLValidator` verdicts |
 
+## Brand writes (M8, batch 33)
+
+`core/brands` create, update (PUT/PATCH) and delete are served from Rust. `domain` is unique by validator only (the database holds repeats); one brand may be default; the logo, favicon and flow background run `validate_file_name`. **Declined**: floats in `attributes`, everything every write declines.
+
+| Evidence | Result |
+| --- | --- |
+| `tests/writes/quick.sh brands,transports`: 38 brand cases (every validation message, defaults, keys, m2m replace, deletes) plus the transports | 72/72 equal, all Rust-served |
+| `cargo test -p ak-api filename` | 52 `validate_file_name` verdicts and messages |
+
 ## Not verified / open
 
 - **Brand TLS polling (M2)**: 2026.2.7's Go server and embedded outpost refresh brand TLS through the brands API over IPC. Our server reads the database instead. Responses are unaffected, but when that API fails (as for this harness's `1e20` brand attribute), Django records a `system_exception` event per poll on the reference and none on the candidate. This must be reproduced, or explicitly accepted, before M17.

@@ -4,6 +4,7 @@ pub(crate) mod common;
 pub mod core_application_entitlements;
 pub mod core_application_entitlements_write;
 pub mod core_brands;
+pub mod core_brands_write;
 pub mod core_groups;
 pub mod core_tokens;
 pub mod core_users;

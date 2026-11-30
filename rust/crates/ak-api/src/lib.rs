@@ -14,6 +14,7 @@ pub mod avatar;
 pub mod cache;
 mod crud;
 pub mod drf;
+mod filename;
 pub mod filters;
 pub mod json;
 pub mod pagination;
@@ -226,7 +227,8 @@ pub fn handles(method: &str, path: &str) -> bool {
                 | Route::InitialPermissionsList
                 | Route::EntitlementsList
                 | Route::RulesList
-                | Route::TransportsList,
+                | Route::TransportsList
+                | Route::BrandsList,
             ),
         )
         | (
@@ -237,7 +239,8 @@ pub fn handles(method: &str, path: &str) -> bool {
                 | Route::InitialPermissionsRetrieve(_)
                 | Route::EntitlementsRetrieve(_)
                 | Route::RulesRetrieve(_)
-                | Route::TransportsRetrieve(_),
+                | Route::TransportsRetrieve(_)
+                | Route::BrandsRetrieve(_),
             ),
         ) => true,
         _ => false,
@@ -298,102 +301,145 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         ),
         Route::NotificationsRetrieve(pk) if req.method == "DELETE" => (
             "events_notifications_destroy",
-            crud::destroy::<views::events_notifications_write::Notifications>(ctx, req, &query, pk)
-                .await,
+            Box::pin(crud::destroy::<
+                views::events_notifications_write::Notifications,
+            >(ctx, req, &query, pk))
+            .await,
         ),
         Route::NotificationsRetrieve(pk) if req.method != "GET" => (
             "events_notifications_update",
-            crud::update::<views::events_notifications_write::Notifications>(ctx, req, &query, pk)
-                .await,
+            Box::pin(crud::update::<
+                views::events_notifications_write::Notifications,
+            >(ctx, req, &query, pk))
+            .await,
+        ),
+        Route::BrandsList if req.method == "POST" => (
+            "core_brands_create",
+            Box::pin(crud::create::<views::core_brands_write::Brands>(
+                ctx, req, &query,
+            ))
+            .await,
+        ),
+        Route::BrandsRetrieve(pk) if req.method == "DELETE" => (
+            "core_brands_destroy",
+            Box::pin(crud::destroy::<views::core_brands_write::Brands>(
+                ctx, req, &query, pk,
+            ))
+            .await,
+        ),
+        Route::BrandsRetrieve(pk) if req.method != "GET" => (
+            "core_brands_update",
+            Box::pin(crud::update::<views::core_brands_write::Brands>(
+                ctx, req, &query, pk,
+            ))
+            .await,
         ),
         Route::TransportsList if req.method == "POST" => (
             "events_transports_create",
-            crud::create::<views::events_notification_transports_write::Transports>(
-                ctx, req, &query,
-            )
+            Box::pin(crud::create::<
+                views::events_notification_transports_write::Transports,
+            >(ctx, req, &query))
             .await,
         ),
         Route::TransportsRetrieve(pk) if req.method == "DELETE" => (
             "events_transports_destroy",
-            crud::destroy::<views::events_notification_transports_write::Transports>(
-                ctx, req, &query, pk,
-            )
+            Box::pin(crud::destroy::<
+                views::events_notification_transports_write::Transports,
+            >(ctx, req, &query, pk))
             .await,
         ),
         Route::TransportsRetrieve(pk) if req.method != "GET" => (
             "events_transports_update",
-            crud::update::<views::events_notification_transports_write::Transports>(
-                ctx, req, &query, pk,
-            )
+            Box::pin(crud::update::<
+                views::events_notification_transports_write::Transports,
+            >(ctx, req, &query, pk))
             .await,
         ),
         Route::RulesList if req.method == "POST" => (
             "events_rules_create",
-            crud::create::<views::events_notification_rules_write::Rules>(ctx, req, &query).await,
+            Box::pin(
+                crud::create::<views::events_notification_rules_write::Rules>(ctx, req, &query),
+            )
+            .await,
         ),
         Route::RulesRetrieve(pk) if req.method == "DELETE" => (
             "events_rules_destroy",
-            crud::destroy::<views::events_notification_rules_write::Rules>(ctx, req, &query, pk)
-                .await,
+            Box::pin(
+                crud::destroy::<views::events_notification_rules_write::Rules>(
+                    ctx, req, &query, pk,
+                ),
+            )
+            .await,
         ),
         Route::RulesRetrieve(pk) if req.method != "GET" => (
             "events_rules_update",
-            crud::update::<views::events_notification_rules_write::Rules>(ctx, req, &query, pk)
-                .await,
+            Box::pin(
+                crud::update::<views::events_notification_rules_write::Rules>(ctx, req, &query, pk),
+            )
+            .await,
         ),
         Route::EntitlementsList if req.method == "POST" => (
             "core_application_entitlements_create",
-            crud::create::<views::core_application_entitlements_write::Entitlements>(
-                ctx, req, &query,
-            )
+            Box::pin(crud::create::<
+                views::core_application_entitlements_write::Entitlements,
+            >(ctx, req, &query))
             .await,
         ),
         Route::EntitlementsRetrieve(pk) if req.method == "DELETE" => (
             "core_application_entitlements_destroy",
-            crud::destroy::<views::core_application_entitlements_write::Entitlements>(
-                ctx, req, &query, pk,
-            )
+            Box::pin(crud::destroy::<
+                views::core_application_entitlements_write::Entitlements,
+            >(ctx, req, &query, pk))
             .await,
         ),
         Route::EntitlementsRetrieve(pk) if req.method != "GET" => (
             "core_application_entitlements_update",
-            crud::update::<views::core_application_entitlements_write::Entitlements>(
-                ctx, req, &query, pk,
-            )
+            Box::pin(crud::update::<
+                views::core_application_entitlements_write::Entitlements,
+            >(ctx, req, &query, pk))
             .await,
         ),
         Route::InitialPermissionsList if req.method == "POST" => (
             "rbac_initial_permissions_create",
-            crud::create::<views::rbac_initial_permissions_write::InitialPermissions>(
-                ctx, req, &query,
-            )
+            Box::pin(crud::create::<
+                views::rbac_initial_permissions_write::InitialPermissions,
+            >(ctx, req, &query))
             .await,
         ),
         Route::InitialPermissionsRetrieve(pk) if req.method == "DELETE" => (
             "rbac_initial_permissions_destroy",
-            crud::destroy::<views::rbac_initial_permissions_write::InitialPermissions>(
-                ctx, req, &query, pk,
-            )
+            Box::pin(crud::destroy::<
+                views::rbac_initial_permissions_write::InitialPermissions,
+            >(ctx, req, &query, pk))
             .await,
         ),
         Route::InitialPermissionsRetrieve(pk) if req.method != "GET" => (
             "rbac_initial_permissions_update",
-            crud::update::<views::rbac_initial_permissions_write::InitialPermissions>(
-                ctx, req, &query, pk,
-            )
+            Box::pin(crud::update::<
+                views::rbac_initial_permissions_write::InitialPermissions,
+            >(ctx, req, &query, pk))
             .await,
         ),
         Route::RolesList if req.method == "POST" => (
             "rbac_roles_create",
-            crud::create::<views::rbac_roles_write::Roles>(ctx, req, &query).await,
+            Box::pin(crud::create::<views::rbac_roles_write::Roles>(
+                ctx, req, &query,
+            ))
+            .await,
         ),
         Route::RolesRetrieve(pk) if req.method == "DELETE" => (
             "rbac_roles_destroy",
-            crud::destroy::<views::rbac_roles_write::Roles>(ctx, req, &query, pk).await,
+            Box::pin(crud::destroy::<views::rbac_roles_write::Roles>(
+                ctx, req, &query, pk,
+            ))
+            .await,
         ),
         Route::RolesRetrieve(pk) if req.method != "GET" => (
             "rbac_roles_update",
-            crud::update::<views::rbac_roles_write::Roles>(ctx, req, &query, pk).await,
+            Box::pin(crud::update::<views::rbac_roles_write::Roles>(
+                ctx, req, &query, pk,
+            ))
+            .await,
         ),
         Route::RolesList => (
             "rbac_roles",

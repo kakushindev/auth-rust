@@ -66,10 +66,10 @@ fn db(_: sqlx::Error) -> Decline {
 }
 
 /// `DomainlessURLValidator`, declining what it does not reproduce.
-fn webhook_url(value: &str) -> Result<Option<&'static str>, Decline> {
+fn webhook_url(value: &str) -> Result<Option<String>, Decline> {
     match urlvalidator::validate(value) {
         Verdict::Valid => Ok(None),
-        Verdict::Invalid => Ok(Some(urlvalidator::MESSAGE)),
+        Verdict::Invalid => Ok(Some(urlvalidator::MESSAGE.to_owned())),
         Verdict::Unsure => Err(Decline("URL validation not reproduced")),
     }
 }
@@ -295,11 +295,15 @@ impl Resource for Transports {
 
     /// `validate()`: the webhook modes need a non-empty `webhook_url` in
     /// the request.
-    fn validate_attrs(valid: &Valid, _partial: bool) -> Option<Vec<(&'static str, String)>> {
+    async fn validate_attrs(
+        _ctx: &Context<'_>,
+        valid: &Valid,
+        _current: Option<&Row>,
+    ) -> Result<Option<Vec<(&'static str, String)>>, Decline> {
         let mode = valid.values.get("mode").and_then(Value::as_str);
         let url = valid.values.get("webhook_url").and_then(Value::as_str);
         let webhook = matches!(mode, Some("webhook" | "webhook_slack"));
-        (webhook && url.is_none_or(str::is_empty))
-            .then(|| vec![("webhook_url", "Webhook URL may not be empty.".to_owned())])
+        Ok((webhook && url.is_none_or(str::is_empty))
+            .then(|| vec![("webhook_url", "Webhook URL may not be empty.".to_owned())]))
     }
 }

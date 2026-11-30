@@ -121,7 +121,7 @@ pub(crate) enum Kind {
 }
 
 /// A Django validator on a string: its message, or `None` when it passes.
-pub(crate) type Validator = fn(&str) -> Result<Option<&'static str>, Decline>;
+pub(crate) type Validator = fn(&str) -> Result<Option<String>, Decline>;
 
 pub(crate) struct Field {
     /// The serializer field.
@@ -139,6 +139,8 @@ pub(crate) struct Field {
 pub(crate) enum Name {
     /// The instance's `name` attribute.
     Column(&'static str),
+    /// `cleanse_str(instance)`: the model's `__str__` on the saved row.
+    Fn(fn(&Row) -> Result<String, Decline>),
 }
 
 /// A Python default for a column a create leaves out.
@@ -241,9 +243,14 @@ pub(crate) trait Resource {
     }
 
     /// `Serializer.validate(attrs)` on the validated columns (`attrs` holds
-    /// only what the request set): its errors as `(field, message)`.
-    fn validate_attrs(_valid: &Valid, _partial: bool) -> Option<Vec<(&'static str, String)>> {
-        None
+    /// only what the request set; `current` is `self.instance`): its errors
+    /// as `(field, message)`.
+    async fn validate_attrs(
+        _ctx: &Context<'_>,
+        _valid: &Valid,
+        _current: Option<&Row>,
+    ) -> Result<Option<Vec<(&'static str, String)>>, Decline> {
+        Ok(None)
     }
 
     /// `validate_<field>(value)` after the field's own validation: its
@@ -422,11 +429,14 @@ fn audit_model(spec: &Spec, row: &Row) -> Result<Option<Value>, Decline> {
     let Some(name) = &spec.audit else {
         return Ok(None);
     };
-    let Name::Column(column) = name;
-    let name = row
-        .get(*column)
-        .and_then(Value::as_str)
-        .ok_or(Decline("audit name"))?;
+    let name = match name {
+        Name::Column(column) => row
+            .get(*column)
+            .and_then(Value::as_str)
+            .ok_or(Decline("audit name"))?
+            .to_owned(),
+        Name::Fn(name) => name(row)?.replace('\0', ""),
+    };
     let pk = row.get(spec.model.pk_column).ok_or(Decline("pk"))?;
     // `model_to_dict` gives a UUID as its hex.
     let pk = match spec.model.pk_cast {
@@ -442,7 +452,7 @@ fn audit_model(spec: &Spec, row: &Row) -> Result<Option<Value>, Decline> {
         spec.model.app_label,
         spec.model.model_name,
         &pk,
-        name,
+        &name,
     )))
 }
 
@@ -962,7 +972,7 @@ async fn validate<R: Resource>(
                     && !blank
                     && let Some(message) = validator(&text)?
                 {
-                    messages.push(message.to_owned());
+                    messages.push(message);
                 }
                 if let Some(message) = field.unique
                     && !blank
@@ -1099,7 +1109,7 @@ async fn validate<R: Resource>(
         }
     }
     // `Serializer.validate(attrs)`, after the validators.
-    if let Some(errors) = R::validate_attrs(&valid, partial) {
+    if let Some(errors) = R::validate_attrs(ctx, &valid, current).await? {
         return Ok(Err(errors));
     }
     Ok(Ok(valid))

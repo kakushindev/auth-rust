@@ -229,13 +229,17 @@ def resolve(base, path):
             "rule": "/api/v3/events/rules/?name=",
             "transport": "/api/v3/events/transports/?name=",
             "mapping": "/api/v3/propertymappings/notification/?name=",
+            "brand": "/api/v3/core/brands/?domain=",
+            "flow": "/api/v3/flows/instances/?slug=",
+            "cert": "/api/v3/crypto/certificatekeypairs/?name=",
         }[kind]
         _, _, body = request(base, "GET", lookup + urllib.parse.quote(name), ADMIN, None, None)
         results = body["results"]
         if not results:
             return "00000000-0000-4000-8000-000000000000"
-        # Entitlements serialize their key as `pbm_uuid`, not `pk`.
-        return str(results[0]["pk"] if "pk" in results[0] else results[0]["pbm_uuid"])
+        # Entitlements and brands serialize their key as `pbm_uuid` and
+        # `brand_uuid`, not `pk`.
+        return str(next(results[0][k] for k in ("pk", "pbm_uuid", "brand_uuid") if k in results[0]))
 
     return re.sub(PLACEHOLDER, one, path)
 
@@ -278,6 +282,7 @@ def groups():
         "entitlements": entitlement_cases(),
         "rules": rule_cases(),
         "transports": transport_cases(),
+        "brands": brand_cases(),
     }
 
 
@@ -605,6 +610,58 @@ def transport_cases():
         ("tr delete used by rules", "DELETE", base + "{transport:m7-webhook}/", ADMIN, None, None),
         ("tr delete plain", "DELETE", base + "{transport:m8-tr-a3}/", ADMIN, None, None),
         ("tr delete again", "DELETE", base + "{transport:m8-tr-a3}/", ADMIN, None, None),
+    ]
+
+
+def brand_cases():
+    """Brands: the replaced `domain` validators (unique only, against rows
+    the database lets repeat), one default brand, `validate_file_name` on
+    the three file fields, the flow/application/certificate keys, the
+    `client_certificates` m2m, `attributes`, and `Brand.__str__` in the
+    audit events."""
+    base = "/api/v3/core/brands/"
+    auth, inval = "{flow:default-authentication-flow}", "{flow:default-invalidation-flow}"
+    c1, c2 = "{cert:m7-cert-rsa}", "{cert:m7-cert-ecdsa}"
+    a = base + "{brand:m8-brand-a.test}/"
+    return [
+        ("brand create minimal", "POST", base, ADMIN, {"domain": "m8-brand-a.test"}, JSON),
+        ("brand create full", "POST", base, ADMIN, {"domain": "m8-brand-b.test", "branding_title": "B é", "branding_logo": "https://cdn.example.test/logo.png", "branding_favicon": "fa://fa-star", "branding_custom_css": ".x { color: red; }", "branding_default_flow_background": "brand/%(theme)s/bg.jpg", "flow_authentication": auth, "flow_invalidation": inval, "default_application": "{app:m4-app-0}", "web_certificate": c1, "client_certificates": [c2, c1, c2], "attributes": {"z": 1, "a": {"y": [True, None]}}}, JSON),
+        ("brand create duplicate", "POST", base, ADMIN, {"domain": "m7-one.test"}, JSON),
+        ("brand create duplicate of repeated", "POST", base, ADMIN, {"domain": "m7-dup.test"}, JSON),
+        ("brand create second default", "POST", base, ADMIN, {"domain": "m8-brand-x.test", "default": True}, JSON),
+        ("brand create not default", "POST", base, ADMIN, {"domain": "m8-brand-c.test", "default": False}, JSON),
+        ("brand create missing domain", "POST", base, ADMIN, {"branding_title": "x"}, JSON),
+        ("brand create blank title", "POST", base, ADMIN, {"domain": "m8-brand-x.test", "branding_title": ""}, JSON),
+        ("brand create bad logo chars", "POST", base, ADMIN, {"domain": "m8-brand-x.test", "branding_logo": "my logo.png"}, JSON),
+        ("brand create absolute logo", "POST", base, ADMIN, {"domain": "m8-brand-x.test", "branding_logo": "/media/x.png"}, JSON),
+        ("brand create parent favicon", "POST", base, ADMIN, {"domain": "m8-brand-x.test", "branding_favicon": "a/../b.png"}, JSON),
+        ("brand create hidden background", "POST", base, ADMIN, {"domain": "m8-brand-x.test", "branding_default_flow_background": ".bg.jpg"}, JSON),
+        ("brand create double slash", "POST", base, ADMIN, {"domain": "m8-brand-x.test", "branding_logo": "a//b.png"}, JSON),
+        ("brand create relative logo", "POST", base, ADMIN, {"domain": "m8-brand-d.test", "branding_logo": "media/public/logo.svg"}, JSON),
+        ("brand create unknown flow", "POST", base, ADMIN, {"domain": "m8-brand-x.test", "flow_recovery": "00000000-0000-4000-8000-000000000000"}, JSON),
+        ("brand create invalid cert", "POST", base, ADMIN, {"domain": "m8-brand-x.test", "web_certificate": "nope"}, JSON),
+        ("brand create null keys", "POST", base, ADMIN, {"domain": "m8-brand-e.test", "flow_authentication": None, "default_application": None, "web_certificate": None, "client_certificates": []}, JSON),
+        ("brand create list attributes", "POST", base, ADMIN, {"domain": "m8-brand-x.test", "attributes": [1]}, JSON),
+        ("brand create several errors", "POST", base, ADMIN, {"domain": "", "branding_logo": "x y", "web_certificate": "nope", "attributes": "x"}, JSON),
+        ("brand create no permission", "POST", base, "m7-m6-none", {"domain": "m8-brand-x.test"}, JSON),
+        ("brand create anonymous", "POST", base, None, {"domain": "m8-brand-x.test"}, JSON),
+        ("brand patch default brand default", "PATCH", base + "{brand:authentik-default}/", ADMIN, {"default": True, "branding_title": "authentik"}, JSON),
+        ("brand patch to default", "PATCH", a, ADMIN, {"default": True}, JSON),
+        ("brand patch domain to existing", "PATCH", a, ADMIN, {"domain": "m7-one.test"}, JSON),
+        ("brand patch same domain", "PATCH", a, ADMIN, {"domain": "m8-brand-a.test"}, JSON),
+        ("brand patch certificates", "PATCH", base + "{brand:m8-brand-b.test}/", ADMIN, {"client_certificates": [c1, "{cert:m7-cert-ed25519}"]}, JSON),
+        ("brand patch attributes", "PATCH", base + "{brand:m8-brand-b.test}/", ADMIN, {"attributes": {"b": 2, "a": 1}}, JSON),
+        ("brand patch fixture flows", "PATCH", base + "{brand:m7-full.test}/", ADMIN, {"flow_authentication": None, "flow_device_code": auth}, JSON),
+        ("brand patch rename", "PATCH", a, ADMIN, {"domain": "m8-brand-a2.test", "branding_title": "A2"}, JSON),
+        ("brand put", "PUT", base + "{brand:m8-brand-a2.test}/", ADMIN, {"domain": "m8-brand-a3.test"}, JSON),
+        ("brand put missing domain", "PUT", base + "{brand:m8-brand-a3.test}/", ADMIN, {"branding_title": "x"}, JSON),
+        ("brand patch object permission", "PATCH", base + "{brand:m7-one.test}/", "m7-m6-child-direct", {"branding_title": "x"}, JSON),
+        ("brand patch no permission", "PATCH", base + "{brand:m7-one.test}/", "m7-m6-none", {"branding_title": "x"}, JSON),
+        ("brand patch missing", "PATCH", base + "00000000-0000-4000-8000-000000000000/", ADMIN, {}, JSON),
+        ("brand delete with certificates", "DELETE", base + "{brand:m8-brand-b.test}/", ADMIN, None, None),
+        ("brand delete fixture", "DELETE", base + "{brand:m7-full.test}/", ADMIN, None, None),
+        ("brand delete plain", "DELETE", base + "{brand:m8-brand-a3.test}/", ADMIN, None, None),
+        ("brand delete again", "DELETE", base + "{brand:m8-brand-a3.test}/", ADMIN, None, None),
     ]
 
 

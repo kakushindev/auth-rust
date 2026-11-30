@@ -22,10 +22,10 @@ use crate::{
     views::common::{django_object_filter, ordering, search_terms},
 };
 
-const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
-const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
+pub(crate) const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
+pub(crate) const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
 
-const MODEL: Model<'static> = Model {
+pub(crate) const MODEL: Model<'static> = Model {
     app_label: "authentik_brands",
     model_name: "brand",
     ctype_app_label: "authentik_brands",
@@ -36,9 +36,9 @@ const MODEL: Model<'static> = Model {
 };
 
 const T: &str = "\"authentik_brands_brand\"";
-const FROM: &str = "\"authentik_brands_brand\"";
+pub(crate) const FROM: &str = "\"authentik_brands_brand\"";
 /// Django's select list (`attributes` read as text for rendering).
-const SELECT: &str = "\"authentik_brands_brand\".\"brand_uuid\", \"authentik_brands_brand\".\"domain\", \
+pub(crate) const SELECT: &str = "\"authentik_brands_brand\".\"brand_uuid\", \"authentik_brands_brand\".\"domain\", \
                       \"authentik_brands_brand\".\"default\", \
                       \"authentik_brands_brand\".\"branding_title\", \
                       \"authentik_brands_brand\".\"branding_logo\", \
@@ -198,7 +198,7 @@ const ORDERING: &[(&str, &str)] = &[
 
 /// `BrandSerializer`.
 #[derive(Serialize)]
-struct Brand {
+pub(crate) struct Brand {
     brand_uuid: String,
     domain: String,
     default: bool,
@@ -216,7 +216,7 @@ struct Brand {
     default_application: Option<String>,
     web_certificate: Option<String>,
     client_certificates: Vec<String>,
-    attributes: Box<RawValue>,
+    pub(crate) attributes: Box<RawValue>,
 }
 
 /// `SearchFilter` with `must_call_distinct`: `base.filter(Exists(…))`.
@@ -248,7 +248,7 @@ fn search(qs: &mut DjangoQuery, terms: &[String]) {
     ));
 }
 
-async fn filter_queryset(
+pub(crate) async fn filter_queryset(
     ctx: &Context<'_>,
     query: &QueryDict,
     user: &User,
@@ -275,7 +275,10 @@ async fn filter_queryset(
     Ok(Ok(qs))
 }
 
-async fn serialize(ctx: &Context<'_>, row: &sqlx::postgres::PgRow) -> Result<Brand, Decline> {
+pub(crate) async fn serialize(
+    ctx: &Context<'_>,
+    row: &sqlx::postgres::PgRow,
+) -> Result<Brand, Decline> {
     let db = |_| Decline("database error");
     let uuid = |i: usize| -> Result<Option<String>, Decline> {
         Ok(row
