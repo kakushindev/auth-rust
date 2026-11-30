@@ -23,6 +23,8 @@ pub struct Context<'a> {
     pub now: DateTime<Utc>,
     /// What session middleware needs; `None` declines session cookies.
     pub sessions: Option<&'a SessionSettings>,
+    /// `email.template_dir`: custom email templates (`get_template_choices`).
+    pub template_dir: &'a str,
 }
 
 /// Settings `SessionMiddleware` and `BoundSessionMiddleware` read.

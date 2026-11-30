@@ -19,10 +19,10 @@ use crate::{
     views::common::{django_object_filter, django_search, ordering, search_terms},
 };
 
-const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
-const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
+pub(crate) const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
+pub(crate) const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
 
-const MODEL: Model<'static> = Model {
+pub(crate) const MODEL: Model<'static> = Model {
     app_label: "authentik_events",
     model_name: "notificationtransport",
     ctype_app_label: "authentik_events",
@@ -38,9 +38,9 @@ macro_rules! col {
     };
 }
 
-const FROM: &str = "\"authentik_events_notificationtransport\"";
+pub(crate) const FROM: &str = "\"authentik_events_notificationtransport\"";
 /// Django's select list, in model field order.
-const SELECT: &str = concat!(
+pub(crate) const SELECT: &str = concat!(
     col!("uuid"),
     ", ",
     col!("name"),
@@ -61,7 +61,7 @@ const SELECT: &str = concat!(
 );
 
 /// `TransportMode`: value and label.
-const MODES: &[(&str, &str)] = &[
+pub(crate) const MODES: &[(&str, &str)] = &[
     ("local", "authentik inbuilt notifications"),
     ("webhook", "Generic Webhook"),
     ("webhook_slack", "Slack Webhook (Slack/Discord)"),
@@ -117,7 +117,7 @@ const ORDERING: &[(&str, &str)] = &[
 
 /// `NotificationTransportSerializer`.
 #[derive(Serialize)]
-struct NotificationTransport {
+pub(crate) struct NotificationTransport {
     pk: String,
     name: String,
     mode: String,
@@ -130,7 +130,7 @@ struct NotificationTransport {
     send_once: bool,
 }
 
-fn transport(row: &sqlx::postgres::PgRow) -> Result<NotificationTransport, Decline> {
+pub(crate) fn transport(row: &sqlx::postgres::PgRow) -> Result<NotificationTransport, Decline> {
     let db = |_| Decline("database error");
     let uuid: Uuid = row.try_get(0).map_err(db)?;
     let mode: String = row.try_get(2).map_err(db)?;
@@ -158,7 +158,7 @@ fn transport(row: &sqlx::postgres::PgRow) -> Result<NotificationTransport, Decli
     })
 }
 
-async fn filter_queryset(
+pub(crate) async fn filter_queryset(
     ctx: &Context<'_>,
     query: &QueryDict,
     user: &User,

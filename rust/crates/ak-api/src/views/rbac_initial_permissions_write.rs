@@ -54,6 +54,7 @@ impl Resource for InitialPermissions {
                 kind: Kind::ForeignUuid {
                     table: "authentik_rbac_role",
                     column: "uuid",
+                    null: false,
                 },
                 required: true,
                 unique: None,
@@ -113,6 +114,7 @@ impl Resource for InitialPermissions {
 
     async fn render(
         ctx: &Context<'_>,
+        _query: &QueryDict,
         row: &Row,
         _data: Option<&Data>,
         status: u16,
@@ -167,5 +169,13 @@ impl Resource for InitialPermissions {
         _value: &serde_json::Value,
     ) -> Result<Option<String>, Decline> {
         Ok(None)
+    }
+
+    /// No `validate()`.
+    fn validate_attrs(
+        _valid: &crate::crud::Valid,
+        _partial: bool,
+    ) -> Option<Vec<(&'static str, String)>> {
+        None
     }
 }

@@ -314,6 +314,10 @@ pub struct Config {
     pub sessions: SessionsConfig,
     #[serde(default)]
     pub cookie_domain: Option<String>,
+    // authentik-rs: `email.template_dir`, the custom email templates'
+    // directory (`TEMPLATES[0]["DIRS"]`).
+    #[serde(default)]
+    pub email: EmailConfig,
 
     // Outpost specific fields
     pub host: Option<String>,
@@ -415,6 +419,25 @@ impl Default for SessionsConfig {
     fn default() -> Self {
         Self {
             unauthenticated_age: "days=1".to_owned(),
+        }
+    }
+}
+
+/// `email`: only `template_dir` is read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmailConfig {
+    #[serde(default = "default_template_dir")]
+    pub template_dir: String,
+}
+
+fn default_template_dir() -> String {
+    "/templates".to_owned()
+}
+
+impl Default for EmailConfig {
+    fn default() -> Self {
+        Self {
+            template_dir: default_template_dir(),
         }
     }
 }

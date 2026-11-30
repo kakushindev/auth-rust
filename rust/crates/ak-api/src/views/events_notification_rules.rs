@@ -24,10 +24,10 @@ use crate::{
     },
 };
 
-const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
-const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
+pub(crate) const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
+pub(crate) const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
 
-const MODEL: Model<'static> = Model {
+pub(crate) const MODEL: Model<'static> = Model {
     app_label: "authentik_events",
     model_name: "notificationrule",
     ctype_app_label: "authentik_events",
@@ -43,8 +43,8 @@ macro_rules! col {
     };
 }
 
-const FROM: &str = "\"authentik_events_notificationrule\"";
-const SELECT: &str = concat!(
+pub(crate) const FROM: &str = "\"authentik_events_notificationrule\"";
+pub(crate) const SELECT: &str = concat!(
     "\"authentik_policies_policybindingmodel\".\"pbm_uuid\", ",
     "\"authentik_policies_policybindingmodel\".\"policy_engine_mode\", ",
     col!("policybindingmodel_ptr_id"),
@@ -57,7 +57,7 @@ const SELECT: &str = concat!(
     ", ",
     col!("destination_event_user"),
 );
-const JOIN_PARENT: &str = "INNER JOIN \"authentik_policies_policybindingmodel\" ON \
+pub(crate) const JOIN_PARENT: &str = "INNER JOIN \"authentik_policies_policybindingmodel\" ON \
                            (\"authentik_events_notificationrule\".\"policybindingmodel_ptr_id\" = \
                            \"authentik_policies_policybindingmodel\".\"pbm_uuid\")";
 const JOIN_GROUP_OUTER: &str = "LEFT OUTER JOIN \"authentik_core_group\" ON \
@@ -98,7 +98,7 @@ const ORDERING: &[(&str, &str)] = &[
 
 /// `NotificationRuleSerializer`.
 #[derive(Serialize)]
-struct RuleData {
+pub(crate) struct RuleData {
     pk: String,
     name: String,
     transports: Vec<String>,
@@ -112,7 +112,7 @@ fn db(_: sqlx::Error) -> Decline {
     Decline("database error")
 }
 
-async fn serialize(
+pub(crate) async fn serialize(
     ctx: &Context<'_>,
     query: &QueryDict,
     rows: &[sqlx::postgres::PgRow],
@@ -163,7 +163,7 @@ async fn serialize(
     Ok(out)
 }
 
-async fn filter_queryset(
+pub(crate) async fn filter_queryset(
     ctx: &Context<'_>,
     query: &QueryDict,
     user: &User,

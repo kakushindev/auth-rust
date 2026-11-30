@@ -68,6 +68,7 @@ impl Resource for Entitlements {
                 kind: Kind::ForeignUuid {
                     table: "authentik_core_application",
                     column: "policybindingmodel_ptr_id",
+                    null: false,
                 },
                 required: true,
                 unique: None,
@@ -127,6 +128,7 @@ impl Resource for Entitlements {
     /// request's key order, which `jsonb` does not).
     async fn render(
         ctx: &Context<'_>,
+        _query: &QueryDict,
         row: &Row,
         data: Option<&Data>,
         status: u16,
@@ -192,5 +194,13 @@ impl Resource for Entitlements {
             .await
             .map_err(raised)?;
         Ok((!allowed).then(|| "User does not have access to application.".to_owned()))
+    }
+
+    /// No `validate()`.
+    fn validate_attrs(
+        _valid: &crate::crud::Valid,
+        _partial: bool,
+    ) -> Option<Vec<(&'static str, String)>> {
+        None
     }
 }

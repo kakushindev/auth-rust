@@ -423,6 +423,20 @@ The role, notification and InitialPermissions writes now run on one generic engi
 
 Evidence: the same 125 write cases as before the move give the same buckets (124 equal + 1 nondeterministic from Django's own 500) and the same 115 Rust-served cases. A full run on a release image is in the batch's checkpoint.
 
+## Entitlement, notification rule and transport writes (M8, batch 32)
+
+Served from Rust on the write engine: `core/application_entitlements`, `events/rules` and `events/transports` create, update (PUT/PATCH) and delete.
+
+- Every model `JSONField` is authentik's `JSONDictField`: a non-dict value is `Value must be a dictionary, and not have any duplicate keys.`
+- `NotificationRule.transports` is set in CPython's `UUID` set order (`hash(uuid.int)`).
+- `NotificationTransport.webhook_url` runs Django 5.2.17's `URLValidator` as `DomainlessURLValidator` does; `validate()` requires a non-empty `webhook_url` in the request for the webhook modes, whatever the stored URL.
+- **Declined**: deletes of a row with policy bindings or attached tasks; non-ASCII webhook URLs and bracketed hosts with a zone; non-built-in email templates while `email.template_dir` holds `.html` files; floats in JSON; everything every write declines.
+
+| Evidence | Result |
+| --- | --- |
+| `tests/writes/quick.sh entitlements,rules,transports`: 39 entitlement, 59 rule and 34 transport cases | 131 equal + 1 nondeterministic (Django-served `ent user role`), 125 Rust-served |
+| `cargo test -p ak-api pyset urlvalidator` | 290 int + 132 UUID set orders; 471 `DomainlessURLValidator` verdicts |
+
 ## Not verified / open
 
 - **Brand TLS polling (M2)**: 2026.2.7's Go server and embedded outpost refresh brand TLS through the brands API over IPC. Our server reads the database instead. Responses are unaffected, but when that API fails (as for this harness's `1e20` brand attribute), Django records a `system_exception` event per poll on the reference and none on the candidate. This must be reproduced, or explicitly accepted, before M17.

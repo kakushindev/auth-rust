@@ -113,6 +113,7 @@ impl Resource for Notifications {
     /// `NotificationSerializer(instance).data`, nested event included.
     async fn render(
         ctx: &Context<'_>,
+        _query: &QueryDict,
         row: &Row,
         _data: Option<&Data>,
         status: u16,
@@ -151,6 +152,14 @@ impl Resource for Notifications {
         _value: &serde_json::Value,
     ) -> Result<Option<String>, Decline> {
         Ok(None)
+    }
+
+    /// No `validate()`.
+    fn validate_attrs(
+        _valid: &crate::crud::Valid,
+        _partial: bool,
+    ) -> Option<Vec<(&'static str, String)>> {
+        None
     }
 }
 

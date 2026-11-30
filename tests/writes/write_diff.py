@@ -226,16 +226,34 @@ def resolve(base, path):
             "entitlement": "/api/v3/core/application_entitlements/?name=",
             "user": "/api/v3/core/users/?username=",
             "group": "/api/v3/core/groups/?name=",
+            "rule": "/api/v3/events/rules/?name=",
+            "transport": "/api/v3/events/transports/?name=",
+            "mapping": "/api/v3/propertymappings/notification/?name=",
         }[kind]
         _, _, body = request(base, "GET", lookup + urllib.parse.quote(name), ADMIN, None, None)
         results = body["results"]
-        return str(results[0]["pk"]) if results else "00000000-0000-4000-8000-000000000000"
+        if not results:
+            return "00000000-0000-4000-8000-000000000000"
+        # Entitlements serialize their key as `pbm_uuid`, not `pk`.
+        return str(results[0]["pk"] if "pk" in results[0] else results[0]["pbm_uuid"])
 
-    return re.sub(r"\{(\w+):([^}]+)\}", one, path)
+    return re.sub(PLACEHOLDER, one, path)
+
+
+PLACEHOLDER = r"\{(\w+):([^}]+)\}"
+PLACEHOLDER_RE = re.compile(PLACEHOLDER.encode())
 
 
 def resolve_body(base, body):
-    """`resolve` on every string of a JSON body."""
+    """`resolve` on every string of a JSON body, and on a raw body's text
+    (raw bodies carry JSON that `json.dumps` cannot write, such as repeated
+    keys; a placeholder never starts with a quote, so JSON objects in them
+    are left alone). A raw body without placeholders is sent byte for byte,
+    so invalid UTF-8 cases stay as written."""
+    if isinstance(body, bytes):
+        if not PLACEHOLDER_RE.search(body):
+            return body
+        return resolve(base, body.decode()).encode()
     if isinstance(body, dict):
         return {k: resolve_body(base, v) for k, v in body.items()}
     if isinstance(body, list):
@@ -258,6 +276,8 @@ def groups():
         "notifications": notification_cases(),
         "initial_permissions": initial_permission_cases(),
         "entitlements": entitlement_cases(),
+        "rules": rule_cases(),
+        "transports": transport_cases(),
     }
 
 
@@ -445,7 +465,7 @@ def entitlement_cases():
         ("ent create string attributes", "POST", base, ADMIN, {"name": "m8-ent-c", "app": app2, "attributes": "x"}, JSON),
         ("ent create escaped attributes", "POST", base, ADMIN, {"name": "m8-ent-d", "app": app2, "attributes": {"s": "\u00e9\n\t\"\\ \U0001f600 \u0001 \u2028", "": 0, "big": 2**62}}, JSON),
         ("ent create float attributes", "POST", base, ADMIN, {"name": "m8-ent-e", "app": app2, "attributes": {"f": 1.5}}, JSON),
-        ("ent create duplicate keys", "POST", base, ADMIN, b'{"name": "m8-ent-f", "app": "%s", "attributes": {"k": 1, "k": 2}}', JSON),
+        ("ent create duplicate keys", "POST", base, ADMIN, b'{"name": "m8-ent-f", "app": "{app:m4-app-2}", "attributes": {"k": 1, "k": 2}}', JSON),
         ("ent create no app access", "POST", base, limited, {"name": "m8-ent-g", "app": app0}, JSON),
         ("ent create no app access and blank", "POST", base, limited, {"name": "", "app": app0}, JSON),
         ("ent create no permission", "POST", base, "m7-m6-direct", {"name": "m8-ent-g", "app": app0}, JSON),
@@ -468,6 +488,125 @@ def entitlement_cases():
         ("ent delete admin", "DELETE", base + "{entitlement:m8-ent-a}/", ADMIN, None, None),
         ("ent role delete", "DELETE", "/api/v3/rbac/roles/{role:m8-ent-role}/", ADMIN, None, None),
     ]
+
+def rule_cases():
+    """Notification rules (a `PolicyBindingModel` child with a UUID-keyed
+    m2m): every field kind's branches, `transports` set in CPython's UUID
+    set order, the nested `GroupSerializer` under `include_users`, and
+    deletes with and without through rows or a binding."""
+    base = "/api/v3/events/rules/"
+    t = {n: "{transport:%s}" % n for n in ("m7-webhook", "m7-slack é", "m7-email", "m7-local")}
+    tw, ts, te, tl = t.values()
+    group = "{group:m6-g-parent}"
+    a, b = base + "{rule:m8-rule-a}/", base + "{rule:m8-rule-b}/"
+    return [
+        ("rule create minimal", "POST", base, ADMIN, {"name": "m8-rule-a"}, JSON),
+        ("rule create full", "POST", base, ADMIN, {"name": "m8-rule-b", "transports": [tw, ts, te, tl], "severity": "warning", "destination_group": group, "destination_event_user": True}, JSON),
+        ("rule create repeated transports", "POST", base, ADMIN, {"name": "m8-rule-c", "transports": [tl, tw, tl, te, tw], "severity": "alert"}, JSON),
+        ("rule create include_users false", "POST", base + "?include_users=false", ADMIN, {"name": "m8-rule-d", "destination_group": "{group:m7-group}"}, JSON),
+        ("rule create duplicate", "POST", base, ADMIN, {"name": "m8-rule-a"}, JSON),
+        ("rule create trimmed duplicate", "POST", base, ADMIN, {"name": "  m8-rule-a\t"}, JSON),
+        ("rule create duplicate fixture", "POST", base, ADMIN, {"name": "m7-rule-b"}, JSON),
+        ("rule create missing", "POST", base, ADMIN, {}, JSON),
+        ("rule create blank", "POST", base, ADMIN, {"name": " "}, JSON),
+        ("rule create null name", "POST", base, ADMIN, {"name": None}, JSON),
+        ("rule create bad severity", "POST", base, ADMIN, {"name": "m8-rule-x", "severity": "fatal"}, JSON),
+        ("rule create empty severity", "POST", base, ADMIN, {"name": "m8-rule-x", "severity": ""}, JSON),
+        ("rule create int severity", "POST", base, ADMIN, {"name": "m8-rule-x", "severity": 1}, JSON),
+        ("rule create bool severity", "POST", base, ADMIN, {"name": "m8-rule-x", "severity": True}, JSON),
+        ("rule create null severity", "POST", base, ADMIN, {"name": "m8-rule-x", "severity": None}, JSON),
+        ("rule create null group", "POST", base, ADMIN, {"name": "m8-rule-e", "destination_group": None}, JSON),
+        ("rule create invalid group", "POST", base, ADMIN, {"name": "m8-rule-x", "destination_group": "nope"}, JSON),
+        ("rule create unknown group", "POST", base, ADMIN, {"name": "m8-rule-x", "destination_group": "00000000-0000-4000-8000-000000000000"}, JSON),
+        ("rule create int group", "POST", base, ADMIN, {"name": "m8-rule-x", "destination_group": 5}, JSON),
+        ("rule create bool group", "POST", base, ADMIN, {"name": "m8-rule-x", "destination_group": False}, JSON),
+        ("rule create transports str", "POST", base, ADMIN, {"name": "m8-rule-x", "transports": tw}, JSON),
+        ("rule create transports null", "POST", base, ADMIN, {"name": "m8-rule-x", "transports": None}, JSON),
+        ("rule create transports int", "POST", base, ADMIN, {"name": "m8-rule-x", "transports": 3}, JSON),
+        ("rule create transports invalid", "POST", base, ADMIN, {"name": "m8-rule-x", "transports": [tw, "nope"]}, JSON),
+        ("rule create transports unknown", "POST", base, ADMIN, {"name": "m8-rule-x", "transports": ["00000000-0000-4000-8000-000000000001"]}, JSON),
+        ("rule create transports bool item", "POST", base, ADMIN, {"name": "m8-rule-x", "transports": [True]}, JSON),
+        ("rule create transports empty", "POST", base, ADMIN, {"name": "m8-rule-f", "transports": []}, JSON),
+        ("rule create bad event user", "POST", base, ADMIN, {"name": "m8-rule-x", "destination_event_user": "maybe"}, JSON),
+        ("rule create string event user", "POST", base, ADMIN, {"name": "m8-rule-g", "destination_event_user": "on"}, JSON),
+        ("rule create null event user", "POST", base, ADMIN, {"name": "m8-rule-x", "destination_event_user": None}, JSON),
+        ("rule create several errors", "POST", base, ADMIN, {"name": "", "severity": "x", "destination_group": "nope", "transports": "x"}, JSON),
+        ("rule create no permission", "POST", base, "m7-m6-none", {"name": "m8-rule-x"}, JSON),
+        ("rule create anonymous", "POST", base, None, {"name": "m8-rule-x"}, JSON),
+        ("rule patch transports overlap", "PATCH", b, ADMIN, {"transports": [te, tl, tl]}, JSON),
+        ("rule patch transports reorder", "PATCH", b, ADMIN, {"transports": [tw, ts, te, tl]}, JSON),
+        ("rule patch transports clear", "PATCH", b, ADMIN, {"transports": []}, JSON),
+        ("rule patch severity and group", "PATCH", a, ADMIN, {"severity": "alert", "destination_group": group}, JSON),
+        ("rule patch group null", "PATCH", a, ADMIN, {"destination_group": None}, JSON),
+        ("rule patch rename", "PATCH", a, ADMIN, {"name": "m8-rule-a2"}, JSON),
+        ("rule patch duplicate", "PATCH", base + "{rule:m8-rule-a2}/", ADMIN, {"name": "m8-rule-c"}, JSON),
+        ("rule patch same name", "PATCH", base + "{rule:m8-rule-a2}/", ADMIN, {"name": "m8-rule-a2"}, JSON),
+        ("rule patch empty", "PATCH", base + "{rule:m8-rule-a2}/", ADMIN, {}, JSON),
+        ("rule patch fixture transports", "PATCH", base + "{rule:m7-rule-a}/", ADMIN, {"transports": [tl, tw]}, JSON),
+        ("rule patch fixture include_users", "PATCH", base + "{rule:m7-rule-c}/?include_users=false", ADMIN, {"destination_event_user": True}, JSON),
+        ("rule put", "PUT", base + "{rule:m8-rule-a2}/", ADMIN, {"name": "m8-rule-a3", "transports": [ts], "severity": "notice"}, JSON),
+        ("rule put missing name", "PUT", base + "{rule:m8-rule-a3}/", ADMIN, {"severity": "alert"}, JSON),
+        ("rule put extra fields", "PUT", base + "{rule:m8-rule-a3}/", ADMIN, {"name": "m8-rule-a3", "pk": "x", "destination_group_obj": {}}, JSON),
+        ("rule patch no permission", "PATCH", base + "{rule:m7-rule-c}/", "m7-m6-none", {"name": "x"}, JSON),
+        ("rule patch object permission", "PATCH", base + "{rule:m7-rule-c}/", "m7-m6-child-direct", {"name": "x"}, JSON),
+        ("rule patch missing", "PATCH", base + "00000000-0000-4000-8000-000000000000/", ADMIN, {}, JSON),
+        ("rule patch invalid pk", "PATCH", base + "nope/", ADMIN, {}, JSON),
+        ("rule binding", "POST", "/api/v3/policies/bindings/", ADMIN, {"target": "{rule:m8-rule-f}", "group": "{group:m6-g-super}", "order": 0}, JSON),
+        ("rule delete with binding", "DELETE", base + "{rule:m8-rule-f}/", ADMIN, None, None),
+        ("rule delete anonymous", "DELETE", base + "{rule:m8-rule-c}/", None, None, None),
+        ("rule delete no permission", "DELETE", base + "{rule:m8-rule-c}/", "m7-m6-none", None, None),
+        ("rule delete with transports", "DELETE", base + "{rule:m8-rule-c}/", ADMIN, None, None),
+        ("rule delete fixture", "DELETE", base + "{rule:m7-rule-a}/", ADMIN, None, None),
+        ("rule delete plain", "DELETE", base + "{rule:m8-rule-a3}/", ADMIN, None, None),
+        ("rule delete again", "DELETE", base + "{rule:m8-rule-a3}/", ADMIN, None, None),
+    ]
+
+
+def transport_cases():
+    """Notification transports: `validate()`'s webhook URL rule (on the
+    request's attrs only), `DomainlessURLValidator`, the built-in email
+    templates, the nullable mapping keys, defaults, and deletes that take
+    the rules' through rows with them."""
+    base = "/api/v3/events/transports/"
+    body, headers = "{mapping:m7-body}", "{mapping:m7-headers}"
+    a = base + "{transport:m8-tr-a}/"
+    return [
+        ("tr create minimal", "POST", base, ADMIN, {"name": "m8-tr-a"}, JSON),
+        ("tr create webhook", "POST", base, ADMIN, {"name": "m8-tr-b", "mode": "webhook", "webhook_url": "https://hooks.example.test/x?y=1#z", "webhook_mapping_body": body, "webhook_mapping_headers": headers, "send_once": True}, JSON),
+        ("tr create slack", "POST", base, ADMIN, {"name": "m8-tr-c", "mode": "webhook_slack", "webhook_url": "http://localhost:8080/hook"}, JSON),
+        ("tr create email", "POST", base, ADMIN, {"name": "m8-tr-d", "mode": "email", "email_subject_prefix": "", "email_template": "email/password_reset.html"}, JSON),
+        ("tr create webhook no url", "POST", base, ADMIN, {"name": "m8-tr-x", "mode": "webhook"}, JSON),
+        ("tr create webhook blank url", "POST", base, ADMIN, {"name": "m8-tr-x", "mode": "webhook_slack", "webhook_url": "  "}, JSON),
+        ("tr create local blank url", "POST", base, ADMIN, {"name": "m8-tr-e", "mode": "local", "webhook_url": ""}, JSON),
+        ("tr create bad url", "POST", base, ADMIN, {"name": "m8-tr-x", "mode": "webhook", "webhook_url": "not a url"}, JSON),
+        ("tr create bad scheme", "POST", base, ADMIN, {"name": "m8-tr-x", "webhook_url": "gopher://example.test"}, JSON),
+        ("tr create bare host", "POST", base, ADMIN, {"name": "m8-tr-f", "mode": "webhook", "webhook_url": "http://hooks"}, JSON),
+        ("tr create ipv6", "POST", base, ADMIN, {"name": "m8-tr-g", "mode": "webhook", "webhook_url": "http://[::1]:9000/x"}, JSON),
+        ("tr create bad ipv6", "POST", base, ADMIN, {"name": "m8-tr-x", "mode": "webhook", "webhook_url": "http://[::g]/"}, JSON),
+        ("tr create bad url and mode", "POST", base, ADMIN, {"name": "m8-tr-x", "mode": "push", "webhook_url": "x"}, JSON),
+        ("tr create bad template", "POST", base, ADMIN, {"name": "m8-tr-x", "email_template": "email/nope.html"}, JSON),
+        ("tr create blank template", "POST", base, ADMIN, {"name": "m8-tr-x", "email_template": ""}, JSON),
+        ("tr create unknown mapping", "POST", base, ADMIN, {"name": "m8-tr-x", "webhook_mapping_body": "00000000-0000-4000-8000-000000000000"}, JSON),
+        ("tr create null mapping", "POST", base, ADMIN, {"name": "m8-tr-h", "webhook_mapping_body": None, "webhook_mapping_headers": None}, JSON),
+        ("tr create duplicate", "POST", base, ADMIN, {"name": "m7-email"}, JSON),
+        ("tr create missing", "POST", base, ADMIN, {}, JSON),
+        ("tr create no permission", "POST", base, "m7-m6-none", {"name": "m8-tr-x"}, JSON),
+        ("tr create anonymous", "POST", base, None, {"name": "m8-tr-x"}, JSON),
+        ("tr patch mode webhook without url", "PATCH", base + "{transport:m7-webhook}/", ADMIN, {"mode": "webhook"}, JSON),
+        ("tr patch url only", "PATCH", base + "{transport:m7-webhook}/", ADMIN, {"webhook_url": "https://other.example.test/"}, JSON),
+        ("tr patch mapping null", "PATCH", base + "{transport:m7-webhook}/", ADMIN, {"webhook_mapping_body": None}, JSON),
+        ("tr patch rename", "PATCH", a, ADMIN, {"name": "m8-tr-a2", "send_once": "true"}, JSON),
+        ("tr patch empty", "PATCH", base + "{transport:m8-tr-a2}/", ADMIN, {}, JSON),
+        ("tr put", "PUT", base + "{transport:m8-tr-a2}/", ADMIN, {"name": "m8-tr-a3", "mode": "email"}, JSON),
+        ("tr put missing name", "PUT", base + "{transport:m8-tr-a3}/", ADMIN, {"mode": "local"}, JSON),
+        ("tr patch object permission", "PATCH", base + "{transport:m7-local}/", "m7-m6-child-direct", {"name": "x"}, JSON),
+        ("tr patch missing", "PATCH", base + "00000000-0000-4000-8000-000000000000/", ADMIN, {}, JSON),
+        ("tr delete no permission", "DELETE", base + "{transport:m7-local}/", "m7-m6-none", None, None),
+        ("tr delete used by rules", "DELETE", base + "{transport:m7-webhook}/", ADMIN, None, None),
+        ("tr delete plain", "DELETE", base + "{transport:m8-tr-a3}/", ADMIN, None, None),
+        ("tr delete again", "DELETE", base + "{transport:m8-tr-a3}/", ADMIN, None, None),
+    ]
+
 
 def self_test(results):
     """A seeded difference in a case's response or changes must be found;

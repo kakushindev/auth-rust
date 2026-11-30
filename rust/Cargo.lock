@@ -39,6 +39,7 @@ dependencies = [
  "http",
  "md-5",
  "percent-encoding",
+ "regex",
  "ryu",
  "serde",
  "serde_json",

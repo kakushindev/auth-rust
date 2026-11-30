@@ -22,6 +22,7 @@ pub mod pyset;
 mod registry;
 mod session;
 pub mod sql;
+mod urlvalidator;
 pub mod views;
 pub mod write;
 
@@ -220,7 +221,13 @@ pub fn handles(method: &str, path: &str) -> bool {
         ("GET", Some(_))
         | (
             "POST",
-            Some(Route::RolesList | Route::InitialPermissionsList | Route::EntitlementsList),
+            Some(
+                Route::RolesList
+                | Route::InitialPermissionsList
+                | Route::EntitlementsList
+                | Route::RulesList
+                | Route::TransportsList,
+            ),
         )
         | (
             "PUT" | "PATCH" | "DELETE",
@@ -228,7 +235,9 @@ pub fn handles(method: &str, path: &str) -> bool {
                 Route::RolesRetrieve(_)
                 | Route::NotificationsRetrieve(_)
                 | Route::InitialPermissionsRetrieve(_)
-                | Route::EntitlementsRetrieve(_),
+                | Route::EntitlementsRetrieve(_)
+                | Route::RulesRetrieve(_)
+                | Route::TransportsRetrieve(_),
             ),
         ) => true,
         _ => false,
@@ -297,10 +306,47 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             crud::update::<views::events_notifications_write::Notifications>(ctx, req, &query, pk)
                 .await,
         ),
+        Route::TransportsList if req.method == "POST" => (
+            "events_transports_create",
+            crud::create::<views::events_notification_transports_write::Transports>(
+                ctx, req, &query,
+            )
+            .await,
+        ),
+        Route::TransportsRetrieve(pk) if req.method == "DELETE" => (
+            "events_transports_destroy",
+            crud::destroy::<views::events_notification_transports_write::Transports>(
+                ctx, req, &query, pk,
+            )
+            .await,
+        ),
+        Route::TransportsRetrieve(pk) if req.method != "GET" => (
+            "events_transports_update",
+            crud::update::<views::events_notification_transports_write::Transports>(
+                ctx, req, &query, pk,
+            )
+            .await,
+        ),
+        Route::RulesList if req.method == "POST" => (
+            "events_rules_create",
+            crud::create::<views::events_notification_rules_write::Rules>(ctx, req, &query).await,
+        ),
+        Route::RulesRetrieve(pk) if req.method == "DELETE" => (
+            "events_rules_destroy",
+            crud::destroy::<views::events_notification_rules_write::Rules>(ctx, req, &query, pk)
+                .await,
+        ),
+        Route::RulesRetrieve(pk) if req.method != "GET" => (
+            "events_rules_update",
+            crud::update::<views::events_notification_rules_write::Rules>(ctx, req, &query, pk)
+                .await,
+        ),
         Route::EntitlementsList if req.method == "POST" => (
             "core_application_entitlements_create",
-            crud::create::<views::core_application_entitlements_write::Entitlements>(ctx, req)
-                .await,
+            crud::create::<views::core_application_entitlements_write::Entitlements>(
+                ctx, req, &query,
+            )
+            .await,
         ),
         Route::EntitlementsRetrieve(pk) if req.method == "DELETE" => (
             "core_application_entitlements_destroy",
@@ -318,8 +364,10 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         ),
         Route::InitialPermissionsList if req.method == "POST" => (
             "rbac_initial_permissions_create",
-            crud::create::<views::rbac_initial_permissions_write::InitialPermissions>(ctx, req)
-                .await,
+            crud::create::<views::rbac_initial_permissions_write::InitialPermissions>(
+                ctx, req, &query,
+            )
+            .await,
         ),
         Route::InitialPermissionsRetrieve(pk) if req.method == "DELETE" => (
             "rbac_initial_permissions_destroy",
@@ -337,7 +385,7 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         ),
         Route::RolesList if req.method == "POST" => (
             "rbac_roles_create",
-            crud::create::<views::rbac_roles_write::Roles>(ctx, req).await,
+            crud::create::<views::rbac_roles_write::Roles>(ctx, req, &query).await,
         ),
         Route::RolesRetrieve(pk) if req.method == "DELETE" => (
             "rbac_roles_destroy",

@@ -123,6 +123,7 @@ async fn read_api(
         ipc_key: ipc_key.as_deref(),
         now: chrono::Utc::now(),
         sessions: session_settings(),
+        template_dir: &config::get().email.template_dir,
     };
     let req = ak_api::ApiRequest {
         path: &path,

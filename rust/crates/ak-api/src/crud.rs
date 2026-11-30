@@ -52,7 +52,7 @@ use crate::{
     Answer, Decline,
     drf::{self, ApiRequest, Context, Tenant, User},
     py::{PyInt, QueryDict, UuidLookup, int4, py_int, uuid_lookup},
-    pyset::IntSet,
+    pyset::{IntSet, UuidSet},
     write::{
         Audit, CharField, Data, FieldError, Input, SIDE_EFFECT_MODELS, boolean_field, client,
         field_errors, initial_permissions_apply, json_body, model_dict, no_content,
@@ -87,13 +87,22 @@ pub(crate) struct Through {
 /// A writable serializer field.
 pub(crate) enum Kind {
     Char(CharField),
+    /// A `CharField` with one more validator (a model field's), which runs
+    /// with the unique and length validators on a non-blank value.
+    CharWith(CharField, Validator),
     Bool,
-    /// `JSONField` (`allow_null=False`): any JSON value.
+    /// `ChoiceField` (`allow_blank=False`, `allow_null=False`) over these
+    /// values, each its own `str()`.
+    Choice(&'static [&'static str]),
+    /// authentik's `JSONDictField` (`ModelSerializer` maps every model
+    /// `JSONField` to it; `allow_null=False`): a JSON object, by `is_dict`.
     Json,
-    /// `PrimaryKeyRelatedField` to a model with a UUID primary key.
+    /// `PrimaryKeyRelatedField` to a model with a UUID primary key;
+    /// `null` is the model field's (`allow_null`).
     ForeignUuid {
         table: &'static str,
         column: &'static str,
+        null: bool,
     },
     /// `ManyRelatedField` of `PrimaryKeyRelatedField`s to an integer
     /// primary key.
@@ -102,7 +111,17 @@ pub(crate) enum Kind {
         column: &'static str,
         through: Through,
     },
+    /// `ManyRelatedField` of `PrimaryKeyRelatedField`s to a UUID primary
+    /// key.
+    ManyUuid {
+        table: &'static str,
+        column: &'static str,
+        through: Through,
+    },
 }
+
+/// A Django validator on a string: its message, or `None` when it passes.
+pub(crate) type Validator = fn(&str) -> Result<Option<&'static str>, Decline>;
 
 pub(crate) struct Field {
     /// The serializer field.
@@ -126,6 +145,7 @@ pub(crate) enum Name {
 #[derive(Clone, Copy)]
 pub(crate) enum PyDefault {
     Text(&'static str),
+    Bool(bool),
     EmptyObject,
 }
 
@@ -133,6 +153,7 @@ impl PyDefault {
     fn value(self) -> Value {
         match self {
             Self::Text(text) => Value::String(text.to_owned()),
+            Self::Bool(b) => Value::Bool(b),
             Self::EmptyObject => Value::Object(Map::new()),
         }
     }
@@ -203,9 +224,11 @@ pub(crate) trait Resource {
 
     /// The serializer's output for the saved row. `data` is the request's
     /// (after a create or update, a field the request set renders from it,
-    /// as Django's in-memory instance does).
+    /// as Django's in-memory instance does). `query` is the request's, for
+    /// nested serializers that read it (`GroupSerializer`'s `include_*`).
     async fn render(
         ctx: &Context<'_>,
+        query: &QueryDict,
         row: &Row,
         data: Option<&Data>,
         status: u16,
@@ -215,6 +238,12 @@ pub(crate) trait Resource {
     /// The rows deleted with `row`.
     async fn collect(_ctx: &Context<'_>, _row: &Row) -> Result<Collected, Decline> {
         Ok(Collected::default())
+    }
+
+    /// `Serializer.validate(attrs)` on the validated columns (`attrs` holds
+    /// only what the request set): its errors as `(field, message)`.
+    fn validate_attrs(_valid: &Valid, _partial: bool) -> Option<Vec<(&'static str, String)>> {
+        None
     }
 
     /// `validate_<field>(value)` after the field's own validation: its
@@ -561,6 +590,59 @@ async fn many_int(
     Ok(ids)
 }
 
+/// `ManyRelatedField.to_internal_value` over UUID keys: the first bad item
+/// is the error.
+async fn many_uuid(
+    ctx: &Context<'_>,
+    table: &str,
+    column: &str,
+    value: &PyValue,
+) -> Result<Vec<uuid::Uuid>, FieldError> {
+    let not_a_list = |t: &str| {
+        Err(Ok(format!(
+            "Expected a list of items but got type \"{t}\"."
+        )))
+    };
+    let items = match value {
+        PyValue::List(items) => items,
+        PyValue::Str(_) => return not_a_list("str"),
+        PyValue::Int(_) => return not_a_list("int"),
+        PyValue::Bool(_) => return not_a_list("bool"),
+        PyValue::Float(_) => return not_a_list("float"),
+        PyValue::None => return Err(Ok("This field may not be null.".into())),
+        // A dict iterates its keys.
+        PyValue::Dict(_) => return Err(Err(Decline("many dict"))),
+    };
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        ids.push(pk_uuid(ctx, table, column, item).await?);
+    }
+    Ok(ids)
+}
+
+/// `ChoiceField.to_internal_value`: `str(data)` among the choices, or
+/// `invalid_choice` with `str(data)`. Values whose `str()` is not
+/// reproduced (floats, lists, dicts) decline.
+fn choice(choices: &[&str], value: &PyValue) -> Result<String, FieldError> {
+    let text = match value {
+        PyValue::Str(s) => s.to_string_lossless().ok_or(Err(Decline("surrogate")))?,
+        // orjson reads `-0` as the integer 0.
+        PyValue::Int(digits) if digits == "-0" => return Err(Err(Decline("choice -0"))),
+        PyValue::Int(digits) => digits.clone(),
+        PyValue::Bool(true) => "True".to_owned(),
+        PyValue::Bool(false) => "False".to_owned(),
+        PyValue::None => return Err(Ok("This field may not be null.".into())),
+        PyValue::Float(_) | PyValue::List(_) | PyValue::Dict(_) => {
+            return Err(Err(Decline("choice str()")));
+        }
+    };
+    if choices.contains(&text.as_str()) {
+        Ok(text)
+    } else {
+        Err(Ok(format!("\"{text}\" is not a valid choice.")))
+    }
+}
+
 /// `JSONField.to_internal_value`, then what `jsonb` stores: floats (whose
 /// `json.dumps` text is not reproduced) and NUL characters (`jsonb` refuses
 /// them: Django's 500) decline.
@@ -723,10 +805,71 @@ async fn referenced_elsewhere(
     Ok(false)
 }
 
+/// A many-to-many field's validated ids, in the request's order.
+pub(crate) enum Ids {
+    Int(Vec<i32>),
+    Uuid(Vec<uuid::Uuid>),
+}
+
+impl Ids {
+    /// The related key's SQL type.
+    fn sql_type(&self) -> &'static str {
+        match self {
+            Self::Int(_) => "int",
+            Self::Uuid(_) => "uuid",
+        }
+    }
+
+    /// Each id as `PostgreSQL` renders it in `::text`.
+    fn texts(&self) -> Vec<String> {
+        match self {
+            Self::Int(ids) => ids.iter().map(i32::to_string).collect(),
+            Self::Uuid(ids) => ids.iter().map(uuid::Uuid::to_string).collect(),
+        }
+    }
+
+    /// `target_ids.difference(present)` in `CPython`'s set order, over
+    /// `new` (the ids to add, possibly repeated) as texts.
+    fn missing(&self, new: &[String], present: &[String]) -> Result<Vec<String>, Decline> {
+        match self {
+            Self::Int(_) => {
+                let parse = |t: &String| t.parse::<i64>().map_err(|_| Decline("m2m id"));
+                let mut set = IntSet::new();
+                for t in new {
+                    set.add(parse(t)?);
+                }
+                let present = present.iter().map(parse).collect::<Result<Vec<_>, _>>()?;
+                Ok(set
+                    .difference_iter(present)
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect())
+            }
+            Self::Uuid(_) => {
+                let parse = |t: &String| {
+                    uuid::Uuid::parse_str(t)
+                        .map(|u| u.as_u128())
+                        .map_err(|_| Decline("m2m uuid"))
+                };
+                let mut set = UuidSet::new();
+                for t in new {
+                    set.add(parse(t)?);
+                }
+                let present = present.iter().map(parse).collect::<Result<Vec<_>, _>>()?;
+                Ok(set
+                    .difference_iter(present)
+                    .iter()
+                    .map(|id| uuid::Uuid::from_u128(id).to_string())
+                    .collect())
+            }
+        }
+    }
+}
+
 /// The validated data: column values and many-to-many id lists.
 pub(crate) struct Valid {
     pub values: Row,
-    pub m2m: Vec<(&'static Through, Vec<i32>)>,
+    pub m2m: Vec<(&'static Through, Ids)>,
 }
 
 /// `UniqueValidator`: another row holds `value`.
@@ -786,7 +929,11 @@ async fn validate<R: Resource>(
             Err(decline) => Err(decline),
         };
         match &field.kind {
-            Kind::Char(char_field) => {
+            Kind::Char(char_field) | Kind::CharWith(char_field, _) => {
+                let extra = match &field.kind {
+                    Kind::CharWith(_, validator) => Some(*validator),
+                    _ => None,
+                };
                 // `UniqueValidator` runs before `max_length`'s validator.
                 let base = CharField {
                     required,
@@ -805,9 +952,20 @@ async fn validate<R: Resource>(
                         continue;
                     }
                 };
-                // `run_validators` reports every validator's message.
+                // `run_validators` reports every validator's message: the
+                // model field's, then the unique and length validators. A
+                // blank value returns before them (`validate_<field>` still
+                // runs).
+                let blank = text.is_empty();
                 let mut messages = Vec::new();
+                if let Some(validator) = extra
+                    && !blank
+                    && let Some(message) = validator(&text)?
+                {
+                    messages.push(message.to_owned());
+                }
                 if let Some(message) = field.unique
+                    && !blank
                     && taken(ctx, spec, field.column, &text, except).await?
                 {
                     messages.push(message.to_owned());
@@ -833,9 +991,13 @@ async fn validate<R: Resource>(
                 None if required => fail(Ok("This field is required.".into()))?,
                 None => {}
                 Some(PyValue::None) => fail(Ok("This field may not be null.".into()))?,
-                Some(value) => {
+                Some(value @ PyValue::Dict(_)) => {
                     valid.values.insert(field.column.into(), json_value(value)?);
                 }
+                // `is_dict`, after `to_internal_value` accepted the value.
+                Some(_) => fail(Ok(
+                    "Value must be a dictionary, and not have any duplicate keys.".into(),
+                ))?,
             },
             Kind::Bool => match boolean_field(data, field.name, required) {
                 Ok(Input::Value(b)) => {
@@ -844,9 +1006,28 @@ async fn validate<R: Resource>(
                 Ok(Input::Absent | Input::Null) => {}
                 Err(error) => fail(error)?,
             },
-            Kind::ForeignUuid { table, column } => match data.get(field.name) {
+            Kind::Choice(choices) => match data.get(field.name) {
                 None if required => fail(Ok("This field is required.".into()))?,
                 None => {}
+                Some(value) => match choice(choices, value) {
+                    Ok(text) => {
+                        valid
+                            .values
+                            .insert(field.column.into(), Value::String(text));
+                    }
+                    Err(error) => fail(error)?,
+                },
+            },
+            Kind::ForeignUuid {
+                table,
+                column,
+                null,
+            } => match data.get(field.name) {
+                None if required => fail(Ok("This field is required.".into()))?,
+                None => {}
+                Some(PyValue::None) if *null => {
+                    valid.values.insert(field.column.into(), Value::Null);
+                }
                 Some(PyValue::None) => fail(Ok("This field may not be null.".into()))?,
                 Some(value) => match pk_uuid(ctx, table, column, value).await {
                     Ok(uuid) => {
@@ -865,7 +1046,19 @@ async fn validate<R: Resource>(
                 None if required => fail(Ok("This field is required.".into()))?,
                 None => {}
                 Some(value) => match many_int(ctx, table, column, value).await {
-                    Ok(ids) => valid.m2m.push((through, ids)),
+                    Ok(ids) => valid.m2m.push((through, Ids::Int(ids))),
+                    Err(error) => fail(error)?,
+                },
+            },
+            Kind::ManyUuid {
+                table,
+                column,
+                through,
+            } => match data.get(field.name) {
+                None if required => fail(Ok("This field is required.".into()))?,
+                None => {}
+                Some(value) => match many_uuid(ctx, table, column, value).await {
+                    Ok(ids) => valid.m2m.push((through, Ids::Uuid(ids))),
                     Err(error) => fail(error)?,
                 },
             },
@@ -905,6 +1098,10 @@ async fn validate<R: Resource>(
             )]));
         }
     }
+    // `Serializer.validate(attrs)`, after the validators.
+    if let Some(errors) = R::validate_attrs(&valid, partial) {
+        return Ok(Err(errors));
+    }
     Ok(Ok(valid))
 }
 
@@ -918,17 +1115,19 @@ async fn set_m2m(
     conn: &mut PgConnection,
     through: &Through,
     owner: &Value,
-    ids: &[i32],
+    ids: &Ids,
 ) -> Result<(), Decline> {
     let Through {
         table,
         source,
         target,
     } = through;
+    let ty = ids.sql_type();
     let owner = pk_text(owner)?;
     // The owner's key compared as text: an integer or UUID column alike.
-    let current: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT \"{target}\" FROM \"{table}\" WHERE \"{source}\"::text = $1"
+    // Related keys travel as their text and are cast back to their type.
+    let current: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT \"{target}\"::text FROM \"{table}\" WHERE \"{source}\"::text = $1"
     )))
     .bind(&owner)
     .fetch_all(&mut *conn)
@@ -936,8 +1135,8 @@ async fn set_m2m(
     .map_err(db)?;
     let mut old = current;
     let mut new = Vec::new();
-    for &id in ids {
-        if let Some(at) = old.iter().position(|&o| o == id) {
+    for id in ids.texts() {
+        if let Some(at) = old.iter().position(|o| *o == id) {
             old.swap_remove(at);
         } else {
             new.push(id);
@@ -946,7 +1145,7 @@ async fn set_m2m(
     if !old.is_empty() {
         let rows: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT id FROM \"{table}\" WHERE (\"{source}\"::text = $1 AND \"{target}\" = \
-             ANY($2))"
+             ANY($2::text[]::{ty}[]))"
         )))
         .bind(&owner)
         .bind(&old)
@@ -958,24 +1157,16 @@ async fn set_m2m(
     if new.is_empty() {
         return Ok(());
     }
-    let mut target_ids = IntSet::new();
-    for &id in &new {
-        target_ids.add(i64::from(id));
-    }
-    let present: Vec<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT \"{target}\" FROM \"{table}\" WHERE (\"{source}\"::text = $1 AND \"{target}\" \
-         = ANY($2))"
+    let present: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT \"{target}\"::text FROM \"{table}\" WHERE (\"{source}\"::text = $1 AND \
+         \"{target}\" = ANY($2::text[]::{ty}[]))"
     )))
     .bind(&owner)
     .bind(&new)
     .fetch_all(&mut *conn)
     .await
     .map_err(db)?;
-    let missing: Vec<i32> = target_ids
-        .difference_iter(present.into_iter().map(i64::from))
-        .iter()
-        .map(|id| i32::try_from(id).map_err(|_| Decline("m2m id")))
-        .collect::<Result<_, _>>()?;
+    let missing = ids.missing(&new, &present)?;
     if missing.is_empty() {
         return Ok(());
     }
@@ -984,8 +1175,9 @@ async fn set_m2m(
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO \"{table}\" (\"{source}\", \"{target}\") SELECT \
          (SELECT \"{source}\" FROM jsonb_populate_record(NULL::\"{table}\", \
-         jsonb_build_object('{source}', $1::text))), u.p FROM unnest($2::int[]) WITH \
-         ORDINALITY AS u(p, o) ORDER BY u.o ON CONFLICT DO NOTHING"
+         jsonb_build_object('{source}', $1::text))), u.p FROM \
+         unnest($2::text[]::{ty}[]) WITH ORDINALITY AS u(p, o) ORDER BY u.o ON CONFLICT DO \
+         NOTHING"
     )))
     .bind(&owner)
     .bind(&missing)
@@ -1112,6 +1304,7 @@ fn body<'d>(spec: &Spec, data: &'d Data) -> Result<&'d Data, Decline> {
 pub(crate) async fn create<R: Resource>(
     ctx: &Context<'_>,
     req: &ApiRequest<'_>,
+    query: &QueryDict,
 ) -> Result<Answer, Decline> {
     let spec = &R::SPEC;
     let tenant = drf::tenant(ctx, req).await?;
@@ -1178,7 +1371,7 @@ pub(crate) async fn create<R: Resource>(
         set_m2m(&mut session.tx, through, pk, ids).await?;
     }
     session.tx.commit().await.map_err(db)?;
-    R::render(ctx, &saved, Some(&data), 201, R::ALLOW_LIST).await
+    R::render(ctx, query, &saved, Some(&data), 201, R::ALLOW_LIST).await
 }
 
 /// `update()`/`partial_update()`: `PUT`/`PATCH` on the detail route.
@@ -1245,7 +1438,7 @@ pub(crate) async fn update<R: Resource>(
         set_m2m(&mut session.tx, through, key, ids).await?;
     }
     session.tx.commit().await.map_err(db)?;
-    R::render(ctx, &saved, Some(&data), 200, R::ALLOW_DETAIL).await
+    R::render(ctx, query, &saved, Some(&data), 200, R::ALLOW_DETAIL).await
 }
 
 /// `destroy()`: `DELETE` on the detail route.

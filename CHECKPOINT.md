@@ -2,6 +2,22 @@
 
 Durable resume point for the authentik → Rust rewrite. Update at the end of every batch.
 
+## Batch 32 — 2026-11-30
+
+- **Verified `9115aed` (entitlement writes)**, which had been committed without a run. Its harness crashed (entitlements serialize `pbm_uuid`, not `pk`; a raw body's `%s` was never filled), and once it ran, 5 cases differed: authentik's `ModelSerializer` maps every model `JSONField` to `JSONDictField` (`is_dict`), so a non-dict `attributes` is a 400. `Kind::Json` now does that.
+- **Notification rule writes** (`views/events_notification_rules_write.rs`) and **transport writes** (`views/events_notification_transports_write.rs`) on the engine. New engine pieces:
+  - `Kind::Choice`, nullable `ForeignUuid`, `Kind::ManyUuid` (m2m to UUID keys), `Kind::CharWith` (a model validator joined with the unique/length messages, skipped for blank values as DRF does), `PyDefault::Bool`;
+  - `Resource::validate_attrs` (`Serializer.validate`, after the validators), and `render` gets the request's query (`GroupSerializer`'s `include_*`);
+  - `set_m2m` over int or UUID keys.
+- **`pyset`** is generic: `UuidSet` hashes `hash(uuid.int)`. Checking it against CPython found a latent bug for ints too: `set_difference_update_internal` resizes away more than 1/4 dummies, which reorders the table. Also the MINSIZE no-op resize and `freeslot` = last dummy. 290 int + 132 UUID vectors (`tests/differential/pyset/gen_uuid.py`) match.
+- **`urlvalidator`**: Django 5.2.17's `URLValidator` as `DomainlessURLValidator` uses it, for ASCII values (others decline); 471 vectors from the reference (`tests/differential/urlvalidator/gen.py`).
+- `email.template_dir` in the config schema; non-built-in `email_template` values decline while that directory holds `.html` files.
+- Harness: raw bodies resolve placeholders; lookups for rules, transports, mappings; host-visible `TMPDIR` is needed when Docker runs on another host (`TMPDIR=~/.cache/ak-tmp`).
+- Evidence: `quick.sh entitlements,rules,transports` 131 equal + 1 nondeterministic (`ent user role`, Django-served) of 132, 125 Rust-served; schema guard clean. `cargo test -p ak-api pyset urlvalidator`, clippy `-D warnings` clean.
+
+### Exact next action
+More viewset writes on the engine with `quick.sh`: groups (m2m users/roles audited through `m2m_changed`, which `should_log_m2m` logs for `Group`), tokens, brands. Full `tests/api/run.sh` at the end of M8.
+
 ## Batch 31 — 2026-11-01
 
 - **Write engine** (`ak_api::crud`). A viewset is now a `Spec` (model, writable fields in serializer order, unique messages, audited or not) plus a `Resource` (`find`, `render`, `collect`). The engine runs permission/`get_object()`, validation with all field errors, the InitialPermissions check, then `save()` + audit event + m2m `set()` in one transaction, and the collector for deletes.
