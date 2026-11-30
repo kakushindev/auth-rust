@@ -4,8 +4,13 @@ Durable resume point for the authentik → Rust rewrite. Update at the end of ev
 
 ## Batch 40 — 2026-11-30
 
-- **IMPLEMENTED_UNVERIFIED.** A superuser can PATCH another active user's explicit roles. Admission runs before field validation to keep create, self, inactive and other actor cases with Django. The through-table writes follow CPython UUID set order, with Django's audit events before removal and addition. Group edits, PUT and DELETE still use Django.
-- **TESTING.** Candidate `66c5ec50ba0e4229` (PID `940451`, base `22d3f00`) runs all writes and User reads. Baseline `e4d60ce2d9cc635b` produced the six expected missing Rust route failures and corrected one coverage expectation. A denied request is already rejected with 403 by Rust RBAC before it reaches field admission. Batch 40 owns `core_users_write.rs`, the User differential cases and the small `crud.rs` admission hook. See [M8 acceptance](docs/MIGRATION_PLAN.md#milestones) (blob `81b52bfb`).
+- **User role PATCH.** Rust handles a superuser's role changes to another active user. The through-table writes follow CPython UUID set order, with Django's audit events before removal and addition. Create with roles, self, inactive and delegated mutations, filtered mutations and PUT use Django.
+- **VERIFIED.** Candidate `b7f3058f1d475820` passed 1,784 User reads and all write groups (500 equal + 4 reference variations of 504, 457 Rust-served). Build, 32 unit tests, strict Clippy, session and logout state, and all three schema guards passed. The role-filter case returned 404 via Django and persisted the membership removal, matching both references. Baselines `e4d60ce2d9cc635b` and `8c1c703ff14decdb` caught missing coverage and the initial 200/404 disagreement. Reports are in `rust/target/m8-jobs/b7f3058f1d475820/`.
+- The candidate was captured on `22d3f00`. The branch advanced to `ba3e12b` during the run, and every captured source and test input still matches the live checkout byte for byte. Acceptance follows the [M8 plan](docs/MIGRATION_PLAN.md#milestones) (blob `81b52bfb`).
+
+### Exact next action
+
+Continue explicit User `groups` writes in `core_users_write.rs`. Verify the `enable_group_superuser` ancestry check, ordered membership audit and outgoing sync tasks against the pinned Django serializer and signals. User PUT, deactivation and DELETE, wider certificate writes and the M9b-dependent webhook mapping remain open. Run the complete release-image API gate before closing M8.
 
 ## Batch 39 — 2026-11-30
 
@@ -52,7 +57,7 @@ Continue [M8](docs/MIGRATION_PLAN.md#milestones) with group deletes that remove 
 - Evidence: all 12 write groups 439 equal + 3 nondeterministic (Django-served) of 442, 410 Rust-served; users 42/42 equal; clippy clean; `cargo test -p ak-api` 32 passed.
 
 ### Exact next action
-User relations (`groups`/`roles` m2m with sync m2m dispatch, `validate_groups`/`validate_roles`, `PUT`), then the full `tests/api/run.sh` as the M8 gate.
+The plan changed to the production-first order (docs/MIGRATION_PLAN.md, "Production-first order"): P0 is the full `tests/api/run.sh` gate closing M8 at what is ported; user relations and the other admin writes move to P8. Then P1 (page-load reads: `users/me`, `brands/current`, `root/config`, `flows/instances`), with units batched (one fast differential per 3–5 units).
 
 ## Batch 35 — 2026-11-30
 
