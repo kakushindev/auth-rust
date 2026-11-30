@@ -1,0 +1,7 @@
+async:
+  enabled: true
+task:
+  maxConcurrency: 2
+  maxRecursionDepth: 1
+  isolation:
+    apply: false

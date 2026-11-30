@@ -1,0 +1,18 @@
+# Rewrite workflow
+
+[MIGRATION_PLAN.md](MIGRATION_PLAN.md) defines the milestones and acceptance criteria. [CHECKPOINT.md](../CHECKPOINT.md) records the active batch, candidate, result and next action. [TEST_STRATEGY.md](TEST_STRATEGY.md) defines the differential gates.
+
+## Asynchronous validation
+
+- Use one coordinator and at most two child workers. Assign one small, disjoint change to the implementer and give the tester a stable snapshot. Briefs include the plan revision, milestone, contract, relevant paths and acceptance criteria.
+- Continue independent work while tests run. This project adjusts Superpowers' task sequencing. Keep at most two unverified candidates and run one heavy suite at a time.
+- Capture the base commit and source manifest, including relevant staged, unstaged and new inputs. Keep test credentials and logs out of the snapshot. Use one dedicated Compose namespace, port range and report directory for each job. The API harness accepts `API_PROJECT`, `API_PORT_OFFSET`, `API_REFERENCE_DIR`, `API_CACHE_DIR`, `API_REPORT_DIR` and `API_SCHEMA_GUARD`. The reference location is used read-only for the existing fixture input.
+- Keep native test exit codes and raw logs. Prefix machine-readable commands such as `git diff --binary` with `RTK_DISABLED=1` to preserve their output when the OMP extension is active. Match each result to its candidate and environment. A changed input makes the affected result stale. Require the applicable differential, intended Rust coverage, schema guard, review and combined-tree integration before accepting a batch.
+
+## Local setup manifest
+
+- Host account `coder`, OMP default profile at `/home/coder/.omp/agent`. OMP `19.3.0` is installed from `@oh-my-pi/pi-coding-agent` using the existing Bun `1.4.5`. Binary `/home/coder/.bun/bin/omp`.
+- Superpowers `v7.0.2` from `obra/superpowers` commit `22f0b463e7a5e579904dd6211a520321035526f7`. The 15 skill directories are installed under `/home/coder/.omp/agent/skills`. `omp read skill://using-superpowers` resolved the installed file. Start a new OMP session or run `/reload-plugins` after a skill change.
+- RTK OSS `1.2.1` at `/home/coder/.local/bin/rtk`, release archive SHA-256 `44aa460c4827d206d11405c652832c9f7082edccfbc3a9f15a69a851e8a9e8b4`. `rtk init --agent omp --hook-only --no-patch` created `.omp/extensions/rtk.ts`. The project adapter returns rewritten tool input explicitly for OMP 19. The stock generated file is preserved in `rust/target/omp-verification/rtk-stock-v1.2.1.ts`. No corresponding global RTK extension was present. Restart OMP to load changes. A model-free check using the installed OMP extension loader, event runner and shell executor confirmed rewriting, exit code 128 on a failing Git command, and an unchanged raw patch digest. A live OMP task still needs a selected provider/model. Codex workers coordinate the migration in this session.
+- `.omp/config.yml` enables asynchronous work, caps OMP at two workers, prevents nested delegation, and disables automatic application of isolated worker edits. The tester uses the independently captured candidate and local supervisor.
+- No pre-existing files were replaced by these installs. To roll back the project RTK integration, manually remove the adapted `.omp/extensions/rtk.ts` after reviewing local changes. RTK's uninstall dry-run preserves a modified extension. Remove the setup's `.omp/config.yml` to restore default project settings. To roll back user-scope installs, remove only the installed Superpowers skill directories, RTK binary and Bun-installed OMP package. Keep other profile state and credentials.
