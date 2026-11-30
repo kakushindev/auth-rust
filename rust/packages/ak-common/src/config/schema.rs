@@ -193,6 +193,7 @@ mod sealed {
 
     impl Numeric for u16 {}
     impl Numeric for u64 {}
+    impl Numeric for i64 {}
     impl Numeric for f32 {}
     impl Numeric for std::num::NonZeroUsize {}
 }
@@ -318,6 +319,9 @@ pub struct Config {
     // directory (`TEMPLATES[0]["DIRS"]`).
     #[serde(default)]
     pub email: EmailConfig,
+    // authentik-rs: `cache.timeout*`, reported by `/api/v3/root/config/`.
+    #[serde(default)]
+    pub cache: CacheConfig,
 
     // Outpost specific fields
     pub host: Option<String>,
@@ -419,6 +423,31 @@ impl Default for SessionsConfig {
     fn default() -> Self {
         Self {
             unauthenticated_age: "days=1".to_owned(),
+        }
+    }
+}
+
+/// `cache`: the timeouts `ConfigView` reports (`CONFIG.get_int`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheConfig {
+    #[serde(default = "default_cache_timeout", deserialize_with = "deserialize_str_or_num")]
+    pub timeout: i64,
+    #[serde(default = "default_cache_timeout", deserialize_with = "deserialize_str_or_num")]
+    pub timeout_flows: i64,
+    #[serde(default = "default_cache_timeout", deserialize_with = "deserialize_str_or_num")]
+    pub timeout_policies: i64,
+}
+
+const fn default_cache_timeout() -> i64 {
+    300
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            timeout: default_cache_timeout(),
+            timeout_flows: default_cache_timeout(),
+            timeout_policies: default_cache_timeout(),
         }
     }
 }

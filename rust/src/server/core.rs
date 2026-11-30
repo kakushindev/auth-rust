@@ -109,6 +109,97 @@ fn session_settings() -> Option<&'static ak_api::SessionSettings> {
         .as_ref()
 }
 
+/// `os.path.ismount(path)`: an existing path whose device differs from its
+/// parent's, or the filesystem root.
+fn is_mount(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let (Ok(own), Ok(parent)) = (
+        std::fs::symlink_metadata(path),
+        std::fs::symlink_metadata(path.join("..")),
+    ) else {
+        return false;
+    };
+    !own.file_type().is_symlink() && (own.dev() != parent.dev() || own.ino() == parent.ino())
+}
+
+/// `FileManager(usage).manageable`: the configured backend (`file` or
+/// `s3`) can manage files. `None` for a backend name the port does not
+/// know.
+fn storage_manageable(config: &config::schema::Config, usage: &str) -> Option<bool> {
+    let over = match usage {
+        "media" => config.storage.media.as_ref(),
+        _ => config.storage.reports.as_ref(),
+    };
+    let backend = over
+        .and_then(|o| o.backend.clone())
+        .unwrap_or_else(|| config.storage.backend.clone());
+    match backend.as_str() {
+        "s3" => Some(true),
+        "file" => {
+            let base = over
+                .and_then(|o| o.file.as_ref())
+                .and_then(|f| f.path.clone())
+                .unwrap_or_else(|| config.storage.file.path.clone());
+            Some(
+                base.exists() && (is_mount(&base) || is_mount(&base.join(usage))) || config.debug,
+            )
+        }
+        _ => None,
+    }
+}
+
+/// The per-process part of `ConfigView.get_config`, read once. `None` (an
+/// unknown storage backend, an unusable `GeoIP` database) declines
+/// `/api/v3/root/config/`.
+fn root_config() -> Option<&'static ak_api::RootConfig> {
+    static ROOT: std::sync::OnceLock<Option<ak_api::RootConfig>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let config = config::get();
+        let mut before = Vec::new();
+        if storage_manageable(&config, "media")? {
+            before.push("can_save_media");
+        }
+        if storage_manageable(&config, "reports")? {
+            before.push("can_save_reports");
+        }
+        let processors = &config.events.context_processors;
+        let geoip =
+            ak_api::GeoIp::new(processors.asn.as_deref(), processors.geoip.as_deref()).ok()?;
+        if geoip.asn.reader().ok()?.is_some() {
+            before.push("can_asn");
+        }
+        if geoip.city.reader().ok()?.is_some() {
+            before.push("can_geo_ip");
+        }
+        let mut after = Vec::new();
+        if config.debug {
+            after.push("can_debug");
+        }
+        // `authentik.enterprise` is always installed.
+        after.push("is_enterprise");
+        // `float(...)` of the configured value, as its shortest text.
+        let traces_sample_rate = config
+            .error_reporting
+            .sample_rate
+            .to_string()
+            .parse::<f64>()
+            .ok()?;
+        Some(ak_api::RootConfig {
+            error_reporting_enabled: config.error_reporting.enabled,
+            sentry_dsn: config.error_reporting.sentry_dsn.clone(),
+            environment: config.error_reporting.environment.clone(),
+            send_pii: config.error_reporting.send_pii,
+            traces_sample_rate,
+            capabilities_before_tenant: before,
+            capabilities_after_tenant: after,
+            cache_timeout: config.cache.timeout,
+            cache_timeout_flows: config.cache.timeout_flows,
+            cache_timeout_policies: config.cache.timeout_policies,
+        })
+    })
+    .as_ref()
+}
+
 async fn read_api(
     method: &Method,
     path: String,
@@ -124,6 +215,8 @@ async fn read_api(
         now: chrono::Utc::now(),
         sessions: session_settings(),
         template_dir: &config::get().email.template_dir,
+        web_path: &config::get().web.path,
+        root_config: root_config(),
     };
     let req = ak_api::ApiRequest {
         path: &path,

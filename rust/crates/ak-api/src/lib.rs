@@ -18,6 +18,7 @@ mod emailvalidator;
 mod filename;
 pub mod filters;
 pub mod json;
+mod ojson;
 pub mod pagination;
 pub mod py;
 pub mod pyset;
@@ -29,7 +30,7 @@ pub mod views;
 pub mod write;
 
 pub use ak_auth::{binding::GeoIp, python::timedelta_seconds};
-pub use drf::{ApiRequest, Context, SessionSettings};
+pub use drf::{ApiRequest, Context, RootConfig, SessionSettings};
 
 /// A response as Django would send it (the server adds framing).
 #[derive(Debug, Clone)]
@@ -80,6 +81,9 @@ enum Route<'a> {
     NotificationsList,
     NotificationsRetrieve(&'a str),
     NotificationsMarkAllSeen,
+    UsersMe,
+    BrandsCurrent,
+    RootConfig,
     RulesList,
     RulesRetrieve(&'a str),
     AssignedByRolesList,
@@ -181,6 +185,15 @@ fn route(path: &str) -> Option<Route<'_>> {
             Viewset::List => Route::EventsList,
             Viewset::Detail(pk) => Route::EventsRetrieve(pk),
         });
+    }
+    if path == "/api/v3/core/brands/current/" {
+        return Some(Route::BrandsCurrent);
+    }
+    if path == "/api/v3/root/config/" {
+        return Some(Route::RootConfig);
+    }
+    if path == "/api/v3/core/users/me/" {
+        return Some(Route::UsersMe);
     }
     if path == "/api/v3/events/notifications/mark_all_seen/" {
         return Some(Route::NotificationsMarkAllSeen);
@@ -305,7 +318,22 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         session_user: session_state.user.take(),
         ..req.clone()
     };
+    let is_me = matches!(route, Route::UsersMe);
     let (name, result) = match route {
+        Route::UsersMe if req.method == "GET" => (
+            "core_users_me",
+            Box::pin(views::core_users_me::me(ctx, req)).await,
+        ),
+        // `user_me` answers GET only; Django answers the rest.
+        Route::UsersMe => ("core_users_me", Err(Decline("method"))),
+        Route::BrandsCurrent if req.method == "GET" => (
+            "core_brands_current",
+            views::page_load::current_brand(ctx, req).await,
+        ),
+        Route::RootConfig if req.method == "GET" => {
+            ("root_config", views::page_load::root_config(ctx, req).await)
+        }
+        Route::BrandsCurrent | Route::RootConfig => ("page_load", Err(Decline("method"))),
         Route::NotificationsMarkAllSeen => (
             "events_notifications_mark_all_seen",
             views::events_notifications_write::mark_all_seen(ctx, req).await,
@@ -659,6 +687,13 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             views::core_application_entitlements::retrieve(ctx, req, &query, pk).await,
         ),
     };
+    // `user_me` sets `request.session.modified = True`.
+    if is_me
+        && matches!(&result, Ok(answer) if answer.status == 200)
+        && let Err(decline) = session_state.mark_modified()
+    {
+        return Outcome::Decline(decline);
+    }
     match result {
         Ok(mut answer) => match session::finish(ctx, req, session_state, answer.status).await {
             Ok(cookies) => {

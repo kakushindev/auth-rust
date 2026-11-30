@@ -35,6 +35,9 @@ pub(crate) struct State {
     pub cookies: Vec<String>,
     /// A modified session to save after the view.
     save: Option<Save>,
+    /// The save a view's `session.modified = True` asks for, when the
+    /// session is not saved anyway; `Err` when it is not reproduced.
+    if_modified: Option<Result<Save, Decline>>,
     /// The middleware's own response (a logout), answered without the view.
     pub early: Option<Answer>,
 }
@@ -53,6 +56,26 @@ fn now_seconds(ctx: &Context<'_>) -> f64 {
     )]
     let now = ctx.now.timestamp_micros() as f64 / 1e6_f64;
     now
+}
+
+impl State {
+    /// A view's `request.session.modified = True`: the live session is
+    /// saved after the view. Without a session cookie the session is empty
+    /// and nothing is saved.
+    ///
+    /// # Errors
+    ///
+    /// A [`Decline`] when that save is not reproduced.
+    pub(crate) fn mark_modified(&mut self) -> Result<(), Decline> {
+        match self.if_modified.take() {
+            None => Ok(()),
+            Some(Ok(save)) => {
+                self.save = Some(save);
+                Ok(())
+            }
+            Some(Err(decline)) => Err(decline),
+        }
+    }
 }
 
 /// `SessionMiddleware.process_response` for a modified session: the
@@ -207,10 +230,21 @@ pub(crate) async fn middleware(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Resul
     } else {
         Vec::new()
     };
+    // A live session that `set_last_ip` does not save already.
+    let if_modified = match (&save, &resolved.session_key, resolved.save_if_modified) {
+        (Some(_), _, _) | (None, None, _) => None,
+        (None, Some(_), Some(plan)) => Some(Ok(Save {
+            plan,
+            expiry_age: resolved.expiry_age,
+            secure,
+        })),
+        (None, Some(_), None) => Some(Err(Decline("modified session save not reproduced"))),
+    };
     Ok(State {
         user: Some(resolved.user),
         cookies,
         save,
+        if_modified,
         early: None,
     })
 }

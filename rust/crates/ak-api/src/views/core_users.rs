@@ -470,7 +470,7 @@ async fn roles_of(
 }
 
 /// `User.is_superuser`: a superuser group among `all_groups()`.
-async fn is_superuser(conn: &mut PgConnection, id: i32) -> Result<bool, Decline> {
+pub(crate) async fn is_superuser(conn: &mut PgConnection, id: i32) -> Result<bool, Decline> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM authentik_core_group WHERE is_superuser AND group_uuid IN \
          (SELECT group_id FROM authentik_core_user_groups WHERE user_id = $1 UNION SELECT \

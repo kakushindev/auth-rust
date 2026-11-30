@@ -934,7 +934,19 @@ def entitlement_cases():
     return cases
 
 
+def page_load_cases():
+    """P1 page-load reads: the current brand and the root config, with
+    query strings the views ignore."""
+    return [
+        "/api/v3/core/brands/current/",
+        "/api/v3/core/brands/current/?ordering=x",
+        "/api/v3/root/config/",
+        "/api/v3/root/config/?format=json",
+    ]
+
+
 ENDPOINTS = {
+    "page_load": page_load_cases,
     "rbac_roles": role_cases,
     "rbac_permissions": permission_cases,
     "rbac_initial_permissions": initial_permission_cases,

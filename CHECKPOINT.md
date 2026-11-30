@@ -30,6 +30,15 @@ Continue explicit User `groups` writes in `core_users_write.rs`. Verify the `ena
 
 Batch 39 covers name-only PATCH of an unreferenced public RSA certificate. Run a new combined-tree differential after it lands. User membership writes, PUT, deactivation and DELETE remain open. Keep webhook expression validation tied to M9b and run the full release-image API gate before closing M8.
 
+## Batch 38 — 2026-11-30 — P1 part 1 (page-load reads)
+
+- **`GET core/users/me/`** (`views/core_users_me.rs`): `UserSelfSerializer` (groups/roles by name through ancestry, avatar, uid, `system_permissions` from guardian's `get_perms` — inactive none, superuser all, else role model permissions — sorted, as one of Django's per-process orders), `settings` as `deepmerge.always_merger` of brand, groups by name and user attributes (`ojson`: order- and text-preserving JSON). The view's `session.modified = True` saves the session after it (`ak_auth::session::Resolved::save_if_modified`, `State::mark_modified`). Impersonation declines.
+- **`GET core/brands/current/`** and **`GET root/config/`** (`views/page_load.rs`): static/passthrough file URLs with `web.path`, themed URLs, tenant footer links and public flags, `ui_theme`'s raw value, skipped null flows; the config's per-process part (`RootConfig`: error reporting, storage manageability by mount check, GeoIP/ASN readers, debug, enterprise, cache timeouts) comes from the server, `can_impersonate` from the tenant. Uploaded (file/S3 backend) logos decline.
+- Evidence: reads `core_users` + new `page_load` endpoint 1 868/1 868 equal (`users/me` 32 of 33 Rust-served; page_load 65 of 84 — the rest are the usual declines: format override, expired token, invalid CSRF cookie, outpost identity); session and logout state ok; clippy clean.
+
+### Exact next action
+P1 part 2: `flows/instances/` list/retrieve (`FlowViewSet`), then the full `tests/api/run.sh` gate closing P1.
+
 ## Batch 37 — 2026-11-30
 
 - **Group DELETE with parentage.** The collector now records both parentage directions, emits each node's deletion event before the Group event, and removes the collected rows in Django's order. PostgreSQL refreshes ancestry through the existing trigger. Other references still use Django. Baseline `461330c518c52f14` failed the four new Rust route checks as expected.

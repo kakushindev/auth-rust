@@ -25,6 +25,31 @@ pub struct Context<'a> {
     pub sessions: Option<&'a SessionSettings>,
     /// `email.template_dir`: custom email templates (`get_template_choices`).
     pub template_dir: &'a str,
+    /// `web.path`, as configured (with its trailing `/`).
+    pub web_path: &'a str,
+    /// What `/api/v3/root/config/` reports that is fixed per process;
+    /// `None` declines it.
+    pub root_config: Option<&'a RootConfig>,
+}
+
+/// The per-process part of `ConfigView.get_config` (config values, and
+/// capabilities that do not depend on the request).
+#[derive(Debug, Clone)]
+pub struct RootConfig {
+    pub error_reporting_enabled: bool,
+    pub sentry_dsn: Option<String>,
+    pub environment: String,
+    pub send_pii: bool,
+    /// `float(CONFIG.get("error_reporting.sample_rate", 0.4))`.
+    pub traces_sample_rate: f64,
+    /// `can_save_media`, `can_save_reports`, `can_asn`, `can_geo_ip`, in
+    /// order, as they apply (before `can_impersonate`).
+    pub capabilities_before_tenant: Vec<&'static str>,
+    /// `can_debug` and `is_enterprise`, as they apply (after it).
+    pub capabilities_after_tenant: Vec<&'static str>,
+    pub cache_timeout: i64,
+    pub cache_timeout_flows: i64,
+    pub cache_timeout_policies: i64,
 }
 
 /// Settings `SessionMiddleware` and `BoundSessionMiddleware` read.
@@ -362,6 +387,15 @@ pub fn json<T: Serialize + ?Sized>(status: u16, body: &T, allow: &'static str) -
         status,
         headers: headers(allow),
         body: serde_json::to_vec(body).unwrap_or_default(),
+    }
+}
+
+/// A response whose JSON text is already rendered as orjson writes it.
+pub fn raw_json(status: u16, body: String, allow: &'static str) -> Answer {
+    Answer {
+        status,
+        headers: headers(allow),
+        body: body.into_bytes(),
     }
 }
 

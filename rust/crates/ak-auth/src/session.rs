@@ -59,6 +59,10 @@ pub struct Resolved {
     /// With `set_last_ip`: how to save the modified session, `None` when the
     /// save is not reproduced (the caller declines).
     pub save: Option<SessionSave>,
+    /// How to save the session when a view sets `session.modified` (with
+    /// the stored `last_ip` when it is unchanged); `None` when that save is
+    /// not reproduced.
+    pub save_if_modified: Option<SessionSave>,
     /// For [`RequestUser::InactiveLogout`] and [`RequestUser::BindingBroken`]:
     /// the session Django logs out and flushes.
     pub flush: Option<Flush>,
@@ -485,6 +489,7 @@ pub async fn resolve(
         set_last_ip: None,
         expiry_age: None,
         save: None,
+        save_if_modified: None,
         flush: None,
     };
     let Some(key) = session_key(cookie, secret_key, now)? else {
@@ -522,6 +527,7 @@ pub async fn resolve(
         set_last_ip: None,
         expiry_age: None,
         save: None,
+        save_if_modified: None,
         flush: Some(Flush {
             session_key: key.clone(),
             user: user_id.zip(is_active),
@@ -564,7 +570,7 @@ pub async fn resolve(
         return Ok(flushed(RequestUser::InactiveLogout, None));
     }
     let expiry_age = expiry_age(get(SESSION_KEY_EXPIRY).as_ref(), cookie_age, now)?;
-    let save = set_last_ip.as_ref().and_then(|ip| {
+    let plan = |ip: &String| {
         let data = data.as_ref()?;
         let ak_pickle::Value::Dict(items) = data else {
             return None;
@@ -580,13 +586,16 @@ pub async fn resolve(
             last_ip: ip.clone(),
             expires: expiry_date(get(SESSION_KEY_EXPIRY).as_ref(), cookie_age, now)?,
         })
-    });
+    };
+    let save = set_last_ip.as_ref().and_then(plan);
+    let save_if_modified = set_last_ip.as_ref().or(last_ip.as_ref()).and_then(plan);
     let resolved = |user| Resolved {
         user,
         session_key: Some(key.clone()),
         set_last_ip: set_last_ip.clone(),
         expiry_age,
         save: save.clone(),
+        save_if_modified: save_if_modified.clone(),
         flush: None,
     };
     // ImpersonateMiddleware: the pickled User (`model_unpickle`) state's `id`.
