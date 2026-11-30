@@ -77,6 +77,12 @@ impl QueryDict {
     pub fn contains(&self, key: &str) -> bool {
         self.items.iter().any(|(k, _)| k == key)
     }
+
+    pub(crate) fn contains_only(&self, allowed: &[&str]) -> bool {
+        self.items
+            .iter()
+            .all(|(key, _)| allowed.contains(&key.as_str()))
+    }
 }
 
 /// `str.strip()`.

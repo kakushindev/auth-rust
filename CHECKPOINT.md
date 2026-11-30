@@ -41,6 +41,15 @@ Batch 39 covers name-only PATCH of an unreferenced public RSA certificate. Run a
 
 Resume remaining User writes from the actual local User delta. Before adding new paths, verify which create and update hooks are already wired into routing. Continue certificate create/update with the pinned PEM metadata and outpost signal contract, and keep webhook expression validation tied to M9b. Close M8 against the full [read and write API gate](docs/TEST_STRATEGY.md#write-differential-m8).
 
+## Batch 37 — 2026-11-30 — M8 closed (P0)
+
+- **Full gate on the combined tree: reads 15 768/15 768 equal; writes 500 equal + 4 nondeterministic (Django-served) of 504, 457 Rust-served; session state, logout state and schema guard clean.** Clippy `-D warnings` clean on `ak-auth`, `ak-api` and the server; `cargo test -p ak-api` 32 passed.
+- A second parallel Codex session (started after the owner chose a single agent) kept editing this checkout. Its work was partly swept into `ba3e12b` by `git add -A` before it was finished, so that commit's message under-describes it. That work, now complete and verified by this gate: user create and `roles` writes (`core_users_write.rs`), certificate-key-pair writes (`crypto_certificatekeypairs.rs`), group deletes with parentage nodes, and their case groups and coverage assertions in `write_diff.py` (each Rust route a case expects is asserted, not just equality). The first gate run had used a binary built before Codex's last edits and reported 37 coverage failures (no Django difference); rebuilt, they pass.
+- The server logs every decline's reason at `warn` when `AUTHENTIK_RS_API_TRACE` is set (harness only), so a missing Rust route is diagnosable from `docker logs`.
+
+### Exact next action
+P1 (docs/MIGRATION_PLAN.md, "Production-first order"): page-load reads `core/users/me/` (forces a session save; `system_permissions` is set-ordered), `core/brands/current/` (file manager URLs, tenant flags), `root/config/` (capabilities), `flows/instances/`. Batched: one fast differential per 3–5 units.
+
 ## Batch 36 — 2026-11-30
 
 - **User PATCH, part 1.** The local changes on `22d3f00` cover supported updates to a user's own fields while the user stays active. Deactivation, replacing group or role memberships, and the other write methods still use Django. Candidate `acfd06216bf4c3ca` built successfully, passed 32 `ak-api` unit tests and matched all 42 cases in `users` (35 Rust-served). All three schema guards matched. The source manifest and logs are under `rust/target/m8-jobs/acfd06216bf4c3ca/`.

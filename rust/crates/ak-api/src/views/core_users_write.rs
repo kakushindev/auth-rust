@@ -29,8 +29,8 @@ use uuid::Uuid;
 use crate::{
     Answer, Decline, avatar, cache,
     crud::{
-        AdmitData, Collected, Field, Found, Ids, Kind, Name, Pk, PrepareSave, PyDefault, Resource, Row,
-        Session, Spec, Through, Valid, audit_model, delete_ids,
+        AdmitData, Collected, Field, Found, Ids, Kind, Name, Pk, PrepareSave, PyDefault, Resource,
+        Row, Session, Spec, Through, Valid, audit_model, delete_ids,
     },
     drf::{self, Context, User},
     emailvalidator,
@@ -82,7 +82,9 @@ fn email(value: &str) -> Result<Option<String>, Decline> {
 
 /// `make_password(None)`: `"!"` and `get_random_string(40)`.
 fn unusable_password() -> String {
-    use ak_passwords::{UNUSABLE_PASSWORD_PREFIX, UNUSABLE_PASSWORD_SUFFIX_LENGTH, get_random_string};
+    use ak_passwords::{
+        UNUSABLE_PASSWORD_PREFIX, UNUSABLE_PASSWORD_SUFFIX_LENGTH, get_random_string,
+    };
 
     format!(
         "{UNUSABLE_PASSWORD_PREFIX}{}",
@@ -353,7 +355,7 @@ impl Resource for Users {
     const ALLOW_LIST: &'static str = ALLOW_LIST;
     const ALLOW_DETAIL: &'static str = ALLOW_DETAIL;
 
-    const ADMIT_DATA: Option<AdmitData> = Some(|user, data, current| {
+    const ADMIT_DATA: Option<AdmitData> = Some(|user, query, data, current| {
         if data.get("roles").is_none() {
             return Ok(());
         }
@@ -366,6 +368,11 @@ impl Resource for Users {
             || row.get("is_active").and_then(Value::as_bool) != Some(true)
         {
             return Err(Decline("user role write"));
+        }
+        // Django performs the filtered lookup again after saving. A PATCH can
+        // remove the target from the result set while the write persists.
+        if !query.contains_only(&["include_groups", "include_roles"]) {
+            return Err(Decline("filtered user role write"));
         }
         Ok(())
     });
@@ -511,7 +518,9 @@ impl Resource for Users {
                 username: value("username")
                     .and_then(Value::as_str)
                     .ok_or(Decline("username"))?,
-                name: value("name").and_then(Value::as_str).ok_or(Decline("name"))?,
+                name: value("name")
+                    .and_then(Value::as_str)
+                    .ok_or(Decline("name"))?,
                 email: value("email").and_then(Value::as_str).unwrap_or(""),
                 attributes: value("attributes").ok_or(Decline("attributes"))?,
             };
@@ -600,7 +609,9 @@ impl Resource for Users {
                 .await
                 .map_err(|_| Decline("permission raised"))?
         {
-            return Ok(Some("User does not have permission to assign roles.".into()));
+            return Ok(Some(
+                "User does not have permission to assign roles.".into(),
+            ));
         }
         Ok(None)
     }

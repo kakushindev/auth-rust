@@ -1250,29 +1250,37 @@ USER_CREATE_CASES = {
     "user create roles": (201, False),
     "user create null roles": (400, False),
 }
-USER_ROLE_PATCH_CASES = {
+USER_DELEGATED_ROLE_PATCH = "user patch roles with delegated change permission"
+USER_ROLE_WRITE_CASES = {
     "user patch roles add with duplicates": (200, True),
     "user patch roles no-op reordered": (200, True),
     "user patch roles duplicate retained": (200, True),
     "user patch roles replace": (200, True),
+    "user patch roles loses filtered match": (404, False),
     "user patch roles remove": (200, True),
     "user patch roles missing ID": (400, True),
     "user patch roles unsupported mapping": (400, False),
     "user patch roles no permission": (403, True),
     "user patch roles self": (400, False),
     "user patch roles inactive": (200, False),
+    "user put roles": (200, False),
+    USER_DELEGATED_ROLE_PATCH: (200, False),
 }
 
 
-def grant_user_create(db):
-    return psql(db, """
+def grant_user_model_permissions(db, *codenames):
+    names = ", ".join(f"'{codename}'" for codename in codenames)
+    rows = psql(db, f"""
         INSERT INTO guardian_rolemodelpermission (role_id, permission_id, content_type_id)
         SELECT r.uuid, p.id, c.id FROM authentik_rbac_role r
         CROSS JOIN django_content_type c JOIN auth_permission p ON p.content_type_id = c.id
         WHERE r.name = 'm6-dup-b' AND c.app_label = 'authentik_core' AND c.model = 'user'
-          AND p.codename = 'add_user'
+          AND p.codename IN ({names})
         RETURNING id;
     """)
+    grants = [int(value) for value in rows.splitlines()]
+    assert len(grants) == len(codenames), "missing scripted User permission fixture"
+    return grants
 
 
 class UserPasswords:
@@ -1406,12 +1414,17 @@ def user_cases():
          {"roles": [parent, duplicate, child, parent]}, JSON),
         ("user patch roles replace", "PATCH", role_user + "?include_roles=false", ADMIN,
          {"roles": [duplicate, "{role:m6-object}"], "name": "M8 Role User"}, JSON),
+        ("user patch roles loses filtered match", "PATCH", role_user + "?roles_by_pk={role:m6-object}", ADMIN,
+         {"roles": [duplicate]}, JSON),
         ("user patch roles remove", "PATCH", role_user, ADMIN, {"roles": []}, JSON),
         ("user patch roles missing ID", "PATCH", role_user, ADMIN,
          {"roles": ["00000000-0000-4000-8000-000000000000"]}, JSON),
         ("user patch roles unsupported mapping", "PATCH", role_user, ADMIN, {"roles": {"bad-uuid": True}}, JSON),
         ("user patch roles no permission", "PATCH", role_user, "m7-m6-none", {"roles": [parent]}, JSON),
         ("user patch roles self", "PATCH", base + "{user:akadmin}/", ADMIN, {"roles": None}, JSON),
+        ("user put roles", "PUT", role_user, ADMIN,
+         {"username": "m7-user-c", "name": "M8 Role User", "roles": [parent]}, JSON),
+        (USER_DELEGATED_ROLE_PATCH, "PATCH", role_user, "m7-m6-dup", {"roles": []}, JSON),
         ("user put", "PUT", u, ADMIN, {"username": "m7-user-a", "name": "M7 User A"}, JSON),
         ("user create", "POST", base, ADMIN, {"username": "m8-user-new", "name": "New"}, JSON),
         ("user create full", "POST", base + "?include_groups=false&include_roles=false", ADMIN, {
@@ -1636,7 +1649,7 @@ def main():
             normalizer.begin_case(index)
         token_case = path.startswith(TOKEN_PATH)
         user_create = USER_CREATE_CASES.get(name)
-        user_role_patch = USER_ROLE_PATCH_CASES.get(name)
+        user_role_write = USER_ROLE_WRITE_CASES.get(name)
 
         def run(stack):
             base, db = STACKS[stack]
@@ -1658,7 +1671,11 @@ def main():
                 psql(db, """INSERT INTO django_postgres_cache_cacheentry (cache_key, value, expires)
                     VALUES ('public::1:goauthentik.io/policies/app_access/m8-user-create',
                             'gAWJLg==', clock_timestamp() + interval '1 hour');""")
-            grant_id = int(grant_user_create(db)) if name == "user create with add permission" else None
+            grant_ids = []
+            if name == "user create with add permission":
+                grant_ids = grant_user_model_permissions(db, "add_user")
+            elif name == USER_DELEGATED_ROLE_PATCH:
+                grant_ids = grant_user_model_permissions(db, "view_user", "change_user")
             if name == CERTIFICATE_OUTPOST_PATCH:
                 seed_certificate_outpost_reference(db)
             if name == CERTIFICATE_LEGACY_PATCH:
@@ -1671,8 +1688,9 @@ def main():
                 end = token_clock(db) if token_case else None
                 changes = take_changes(db)
             finally:
-                if grant_id is not None:
-                    psql(db, f"DELETE FROM guardian_rolemodelpermission WHERE id = {grant_id};")
+                if grant_ids:
+                    ids = ", ".join(map(str, grant_ids))
+                    psql(db, f"DELETE FROM guardian_rolemodelpermission WHERE id IN ({ids});")
                 if name == CERTIFICATE_OUTPOST_PATCH:
                     psql(db, f"""
                         BEGIN;
@@ -1727,7 +1745,7 @@ def main():
                 result["rust_route"] = trace
             if token_case or name in CERTIFICATE_RUST_CASES:
                 result["rust_route"] = trace
-            if user_create or user_role_patch:
+            if user_create or user_role_write:
                 result["rust_route"] = trace
             if user_errors:
                 result["user_invariants"] = user_errors
@@ -1791,8 +1809,8 @@ def main():
                 diffs.append("unexpected User POST status")
             if diffs:
                 bucket = "different"
-        if user_role_patch:
-            status, rust_patch = user_role_patch
+        if user_role_write:
+            status, rust_patch = user_role_write
             if out["cand"]["rust_route"] != (["core_users_update"] if rust_patch else []):
                 diffs.append("unexpected User roles PATCH route")
             if any(result["response"][0] != status for result in out.values()):

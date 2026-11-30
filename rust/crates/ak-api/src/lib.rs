@@ -378,7 +378,10 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         }
         Route::UsersList if req.method == "POST" => (
             "core_users_create",
-            Box::pin(crud::create::<views::core_users_write::Users>(ctx, req, &query)).await,
+            Box::pin(crud::create::<views::core_users_write::Users>(
+                ctx, req, &query,
+            ))
+            .await,
         ),
         Route::UsersRetrieve(_) if req.method == "PATCH" && views::core_users::agent_auth(req) => {
             ("core_users_update", Err(Decline("agent authentication")))
@@ -568,9 +571,9 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         ),
         Route::CertificateKeyPairsList if req.method == "POST" => (
             "crypto_certificatekeypairs_create",
-            Box::pin(crud::create::<views::crypto_certificatekeypairs::CertificateWrites>(
-                ctx, req, &query,
-            ))
+            Box::pin(crud::create::<
+                views::crypto_certificatekeypairs::CertificateWrites,
+            >(ctx, req, &query))
             .await,
         ),
         Route::CertificateKeyPairsList => (
@@ -586,9 +589,9 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         ),
         Route::CertificateKeyPairsRetrieve(pk) if req.method == "DELETE" => (
             "crypto_certificatekeypairs_destroy",
-            Box::pin(crud::destroy::<views::crypto_certificatekeypairs::CertificateWrites>(
-                ctx, req, &query, pk,
-            ))
+            Box::pin(crud::destroy::<
+                views::crypto_certificatekeypairs::CertificateWrites,
+            >(ctx, req, &query, pk))
             .await,
         ),
         Route::CertificateKeyPairsRetrieve(pk) => (

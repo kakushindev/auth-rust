@@ -26,8 +26,8 @@ use x509_parser::{
 use crate::{
     Answer, Decline,
     crud::{
-        Field as WriteField, Found, Kind as WriteKind, Name, Pk, PrepareSave, PyDefault, Resource, Row,
-        Spec,
+        Field as WriteField, Found, Kind as WriteKind, Name, Pk, PrepareSave, PyDefault, Resource,
+        Row, Spec,
     },
     drf::{self, ApiRequest, Context, User},
     filters::{self, Field, Kind, null_boolean},
@@ -320,7 +320,11 @@ async fn lookup(
         .next()
         .map(|row| (uuid, row))
         .ok_or_else(|| {
-            drf::detail(404, "No CertificateKeyPair matches the given query.", ALLOW_DETAIL)
+            drf::detail(
+                404,
+                "No CertificateKeyPair matches the given query.",
+                ALLOW_DETAIL,
+            )
         }))
 }
 
@@ -473,7 +477,9 @@ pub(crate) async fn partial_update(
         &Value::String(pk.simple().to_string()),
         &name,
     );
-    audit.event(&mut tx, "model_updated", model, Utc::now()).await?;
+    audit
+        .event(&mut tx, "model_updated", model, Utc::now())
+        .await?;
     let answer = drf::json(200, &keypair(&saved)?, ALLOW_DETAIL);
     if tx.commit().await.is_err() {
         // The commit may have succeeded before the connection failed.
@@ -512,13 +518,16 @@ impl PublicCertificate {
                 signature.algorithm.to_id_string().as_str(),
                 "1.2.840.113549.1.1.11" | "1.2.840.113549.1.1.12" | "1.2.840.113549.1.1.13"
             )
-            || signature.parameters.as_ref().is_some_and(|value| {
-                value.tag() != Tag::Null || !value.data.is_empty()
-            })
+            || signature
+                .parameters
+                .as_ref()
+                .is_some_and(|value| value.tag() != Tag::Null || !value.data.is_empty())
             || public.algorithm.algorithm.to_id_string() != "1.2.840.113549.1.1.1"
-            || public.algorithm.parameters.as_ref().is_some_and(|value| {
-                value.tag() != Tag::Null || !value.data.is_empty()
-            })
+            || public
+                .algorithm
+                .parameters
+                .as_ref()
+                .is_some_and(|value| value.tag() != Tag::Null || !value.data.is_empty())
             || public.subject_public_key.unused_bits != 0
         {
             return None;
@@ -550,7 +559,9 @@ impl PublicCertificate {
                 let value = attribute.as_str().ok()?;
                 if value.is_empty()
                     || value.trim() != value
-                    || !value.bytes().all(|b| b.is_ascii_alphanumeric() || b" -_.".contains(&b))
+                    || !value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b" -_.".contains(&b))
                 {
                     return None;
                 }
@@ -577,7 +588,9 @@ impl PublicCertificate {
 
 fn der_sequence_len(der: &[u8]) -> Option<usize> {
     let (remaining, parsed) = parse_der_sequence(der).ok()?;
-    remaining.is_empty().then_some(parsed.as_sequence().ok()?.len())
+    remaining
+        .is_empty()
+        .then_some(parsed.as_sequence().ok()?.len())
 }
 
 fn fingerprint(digest: &[u8]) -> String {
@@ -679,7 +692,8 @@ impl Resource for CertificateWrites {
             .and_then(|id| Uuid::parse_str(id).ok())
             .ok_or(Decline("certificate pk"))?;
         let saved = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "SELECT {SELECT} FROM {FROM} WHERE {} = $1", col!("kp_uuid")
+            "SELECT {SELECT} FROM {FROM} WHERE {} = $1",
+            col!("kp_uuid")
         )))
         .bind(pk)
         .fetch_one(conn)

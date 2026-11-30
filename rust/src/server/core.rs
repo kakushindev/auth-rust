@@ -140,10 +140,21 @@ async fn read_api(
     let (route, answer) = match outcome {
         ak_api::Outcome::Serve { route, answer } => (route, answer),
         ak_api::Outcome::Decline(reason) => {
-            trace!(
-                reason = reason.0,
-                path, "read API declined, forwarding to Django"
-            );
+            // The differential harness (trace mode) reads the reasons from
+            // the candidate's log.
+            if std::env::var_os("AUTHENTIK_RS_API_TRACE").is_some_and(|v| !v.is_empty()) {
+                warn!(
+                    reason = reason.0,
+                    method = method.as_str(),
+                    path,
+                    "read API declined, forwarding to Django"
+                );
+            } else {
+                trace!(
+                    reason = reason.0,
+                    path, "read API declined, forwarding to Django"
+                );
+            }
             return None;
         }
     };

@@ -233,7 +233,7 @@ impl From<Vec<i32>> for DeleteIds {
     }
 }
 
-pub(crate) type AdmitData = fn(&User, &Data, Option<&Row>) -> Result<(), Decline>;
+pub(crate) type AdmitData = fn(&User, &QueryDict, &Data, Option<&Row>) -> Result<(), Decline>;
 
 pub(crate) type PrepareSave =
     for<'a> fn(
@@ -1464,12 +1464,17 @@ async fn get_object<R: Resource>(
         .ok_or(Decline("row gone"))
 }
 
-fn admit_data<R: Resource>(user: &User, data: &Data, current: Option<&Row>) -> Result<(), Decline> {
+fn admit_data<R: Resource>(
+    user: &User,
+    query: &QueryDict,
+    data: &Data,
+    current: Option<&Row>,
+) -> Result<(), Decline> {
     if R::SPEC.decline_keys.iter().any(|k| data.get(k).is_some()) {
         return Err(Decline("field write not reproduced"));
     }
     if let Some(admit) = R::ADMIT_DATA {
-        admit(user, data, current)?;
+        admit(user, query, data, current)?;
     }
     Ok(())
 }
@@ -1495,7 +1500,7 @@ pub(crate) async fn create<R: Resource>(
         return Ok(drf::permission_denied(&user, R::ALLOW_LIST));
     }
     let data = json_body(req)?;
-    admit_data::<R>(&user, &data, None)?;
+    admit_data::<R>(&user, query, &data, None)?;
     let mut valid = match validate::<R>(ctx, &user, &data, false, None).await? {
         Ok(valid) => valid,
         Err(errors) => return Ok(field_errors(&errors, R::ALLOW_LIST)),
@@ -1579,7 +1584,7 @@ pub(crate) async fn update<R: Resource>(
     };
     let key = current.get(spec.model.pk_column).ok_or(Decline("pk"))?;
     let data = json_body(req)?;
-    admit_data::<R>(&user, &data, Some(&current))?;
+    admit_data::<R>(&user, query, &data, Some(&current))?;
     let partial = req.method == "PATCH";
     let mut valid = match validate::<R>(ctx, &user, &data, partial, Some(&current)).await? {
         Ok(valid) => valid,
