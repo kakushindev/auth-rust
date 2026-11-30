@@ -448,6 +448,8 @@ Served from Rust on the write engine: `core/application_entitlements`, `events/r
 
 ## Not verified / open
 
+- **Proxy 502 under load (M2)**: one Django-served read (`core/groups/<pk>/used_by/`) got the candidate's 502 during the P1 full gate (12 concurrent jobs, 2 gunicorn workers); two re-runs of that endpoint were equal. Go's transport replays idempotent requests on closed pooled connections, which the port reproduces; this case needs a reproduction under load before production.
+
 - **Brand TLS polling (M2)**: 2026.2.7's Go server and embedded outpost refresh brand TLS through the brands API over IPC. Our server reads the database instead. Responses are unaffected, but when that API fails (as for this harness's `1e20` brand attribute), Django records a `system_exception` event per poll on the reference and none on the candidate. This must be reproduced, or explicitly accepted, before M17.
 
 - Every row of `FEATURE_MATRIX.md` other than the one above.

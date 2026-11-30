@@ -19,6 +19,15 @@ Continue explicit User `groups` writes in `core_users_write.rs`. Verify the `ena
 - The stricter RSA signature check and stored invalid PEM, stored key and LDAP outpost fallbacks passed all 35 certificate cases on targeted `d69847c79530c9ed`. Build, 32 unit tests and strict Clippy passed on the same Rust bytes in `944bb61502ff2020`. Earlier candidate `7f75139a4afbf3e2` matched 488 writes and is stale after review found the parser mismatch.
 - **VERIFIED.** Combined snapshot `bdaee96750732433-r2` (base `22d3f00`) passed all 15,768 reads and all write groups (486 equal + 4 reference variations of 490, 447 Rust-served). Build, 32 unit tests, strict Clippy, session and logout state, and all three schema guards passed. Rust served name changes and metadata repair. Django handled the stored key, invalid signature metadata, Brand and LDAP references. The LDAP case emitted `authentik.outposts.tasks.outpost_send_update`. Results are in `rust/target/m8-jobs/bdaee96750732433-r2/`. The live tree has Batch 40 source/test changes that are outside this evidence. See [M8 acceptance](docs/MIGRATION_PLAN.md#milestones) (blob `81b52bfb`).
 
+## Batch 39 — 2026-11-30 — P1 closed
+
+- **`GET flows/instances/`** list and retrieve by slug (`views/flows_instances.rs`): `FlowSerializer` with `background_url`/themed URLs, `cache_count` (planner cache keys), `export_url`, and the prefetched `stages`/`policies` in Django's row order — the policy prefetch is Django's captured SQL (`views/sql/policy_prefetch.sql`, `InheritanceAutoManager` joins every policy subclass). m2m orderings decline.
+- **Full gate closing P1**: reads 16 925 equal + 3 nondeterministic (flow `export`, Django-served) + **1 different** of 16 929; writes 500 equal + 4 nondeterministic of 504; session, logout and schema clean. The one difference was a **502 from the candidate's proxy to gunicorn** on a Django-served path (`core/groups/<pk>/used_by/`) under the gate's load (12 jobs, 2 gunicorn workers); `core_groups` re-run twice: 1 010/1 010 equal. Open item: reproduce and fix proxy 502s under load (M2 forwarding), since production could see them.
+- Rust now serves the page-load reads of every interface page: `users/me` (32/33 cases), `brands/current`, `root/config`, `flows/instances` (1 024 of 1 161 cases; the rest CSRF-invalid cookies, m2m orderings, and Django-only actions).
+
+### Exact next action
+P2 (OAuth2/OIDC non-interactive): discovery (`.well-known/openid-configuration`, which evaluates every scope mapping with the anonymous user: managed default mappings natively, custom ones decline), JWKS (`x509-parser` is in the workspace), then `userinfo`, `token`, introspection and revocation. Also: chase the proxy 502 under load.
+
 ## Batch 38 — 2026-11-30
 
 - **User POST.** Rust creates supported active users when `groups` and `roles` are omitted. Both saves, the unusable password, audit events, policy cache invalidation and outgoing sync tasks share the write transaction. The response reflects the second save. Django handles inactive users and explicit membership writes.

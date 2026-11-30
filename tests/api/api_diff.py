@@ -934,6 +934,59 @@ def entitlement_cases():
     return cases
 
 
+def flow_cases():
+    """P1: `FlowViewSet` list and retrieve (lookup by slug), with the
+    prefetched stages and policies."""
+    base = "/api/v3/flows/instances/"
+    rows = all_pages(base)
+    lists = [
+        "",
+        q(page_size=2),
+        q(page_size=3, page=2),
+        q(page="last", page_size=4),
+        q(page=0),
+        q(ordering="-slug"),
+        q(ordering="name"),
+        q(ordering="-designation,slug"),
+        q(ordering="title,-pk"),
+        q(ordering="policy_engine_mode,slug"),
+        q(ordering="-compatibility_mode,layout,slug"),
+        q(ordering="authentication,denied_action,background,slug"),
+        q(ordering="policybindingmodel_ptr_id"),
+        q(ordering="stages"),
+        q(ordering="cache_count"),
+        q(ordering="export_url,slug"),
+        q(search="default"),
+        q(search="authentication"),
+        q(search="Welcome"),
+        q(search="message_continue"),
+        q(search="\u00e9"),
+        q(search="a\x00b"),
+        q(designation="authentication"),
+        q(designation="recovery"),
+        q(designation="bogus"),
+        q(designation=""),
+        q(denied_action="message_continue"),
+        q(denied_action="x"),
+        q(slug="default-authentication-flow"),
+        q(slug=" default-authentication-flow "),
+        q(name="nope"),
+        q(flow_uuid=rows[0]["pk"]),
+        q(flow_uuid="nope"),
+        q(flow_uuid=""),
+    ]
+    cases = [base + suffix for suffix in lists]
+    cases += [f"{base}{r['slug']}/" for r in rows]
+    cases += [
+        f"{base}{rows[0]['slug']}/{q(search='zzz')}",
+        f"{base}{rows[0]['slug']}/{q(designation='bogus')}",
+        f"{base}does-not-exist/",
+        f"{base}cache_info/",
+        f"{base}{rows[0]['slug']}/export/",
+    ]
+    return cases
+
+
 def page_load_cases():
     """P1 page-load reads: the current brand and the root config, with
     query strings the views ignore."""
@@ -947,6 +1000,7 @@ def page_load_cases():
 
 ENDPOINTS = {
     "page_load": page_load_cases,
+    "flows_instances": flow_cases,
     "rbac_roles": role_cases,
     "rbac_permissions": permission_cases,
     "rbac_initial_permissions": initial_permission_cases,

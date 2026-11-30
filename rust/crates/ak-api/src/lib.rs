@@ -82,6 +82,8 @@ enum Route<'a> {
     NotificationsRetrieve(&'a str),
     NotificationsMarkAllSeen,
     UsersMe,
+    FlowsList,
+    FlowsRetrieve(&'a str),
     BrandsCurrent,
     RootConfig,
     RulesList,
@@ -184,6 +186,16 @@ fn route(path: &str) -> Option<Route<'_>> {
         return Some(match v {
             Viewset::List => Route::EventsList,
             Viewset::Detail(pk) => Route::EventsRetrieve(pk),
+        });
+    }
+    if let Some(v) = viewset(
+        path,
+        "/api/v3/flows/instances/",
+        &["cache_info", "cache_clear", "import"],
+    ) {
+        return Some(match v {
+            Viewset::List => Route::FlowsList,
+            Viewset::Detail(slug) => Route::FlowsRetrieve(slug),
         });
     }
     if path == "/api/v3/core/brands/current/" {
@@ -334,6 +346,16 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             ("root_config", views::page_load::root_config(ctx, req).await)
         }
         Route::BrandsCurrent | Route::RootConfig => ("page_load", Err(Decline("method"))),
+        Route::FlowsList if req.method == "GET" => (
+            "flows_instances",
+            views::flows_instances::list(ctx, req, &query).await,
+        ),
+        Route::FlowsRetrieve(slug) if req.method == "GET" => (
+            "flows_instances",
+            views::flows_instances::retrieve(ctx, req, &query, slug).await,
+        ),
+        // Flow writes stay with Django.
+        Route::FlowsList | Route::FlowsRetrieve(_) => ("flows_instances", Err(Decline("method"))),
         Route::NotificationsMarkAllSeen => (
             "events_notifications_mark_all_seen",
             views::events_notifications_write::mark_all_seen(ctx, req).await,
