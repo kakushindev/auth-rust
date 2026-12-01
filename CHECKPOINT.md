@@ -12,6 +12,16 @@ Durable resume point for the authentik → Rust rewrite. Update at the end of ev
 
 Continue explicit User `groups` writes in `core_users_write.rs`. Verify the `enable_group_superuser` ancestry check, ordered membership audit and outgoing sync tasks against the pinned Django serializer and signals. User PUT, deactivation and DELETE, wider certificate writes and the M9b-dependent webhook mapping remain open. Run the complete release-image API gate before closing M8.
 
+## Batch 40 — 2026-12-01 — P2 part 1 (OIDC discovery, JWKS)
+
+- **Discovery** (`views/oauth2_discovery.rs`): both URL forms; issuer per mode, absolute URLs from scheme/`Host`, signing algorithm from the loaded key (`keys.rs`: PKCS#8/PKCS#1/SEC1 through aws-lc; RSA 2048–8192, P-256/384/521), `scopes_supported` in Django's query order, `claims_supported` from the managed default scope mappings (matched by the SHA-256 of their expression; keys as the reference evaluates them for the anonymous user), encryption fields, CORS for redirect-URI origins, `json.dumps(indent=2)` (`pyjson.rs`). Custom mappings, unloadable/Ed25519 keys and 404 pages decline.
+- **JWKS** (`views/oauth2_jwks.rs`): sig/enc JWKs for RSA and EC (aws-lc public numbers), `x5c`/`x5t`/`x5t#S256`, plain `json.dumps`, `Access-Control-Allow-Origin: *`.
+- Fixture (`tests/api/populate.py`): five OIDC providers — RSA, ECDSA signing + RSA encryption with the global issuer, HS256, a custom mapping, Ed25519.
+- Evidence: reads `oauth2_discovery` (discovery + JWKS) 538/538 equal, 236 Rust-served; clippy clean.
+
+### Exact next action
+P2 part 2, `userinfo` (`UserInfoView`, GET and POST): `protected_resource_view` (`extract_access_token`; `AccessToken.objects.filter(token=…)`; expired → 401 `invalid_token`; revoked → `SUSPICIOUS_REQUEST` event (decline at first); missing `openid` → `insufficient_scope`; `WWW-Authenticate: error="…", error_description="…"`), claims `{"sub": id_token.sub}` then each requested scope's mapping in `scope_name` order merged with `always_merger` (`ojson`), `nonce` if set; `TokenResponse` (plain `json.dumps`, `Cache-Control: no-store`, `Pragma: no-cache`), CORS for the token's provider. Managed mappings evaluated natively: openid/offline_access/authentik_api `{}`, email `{"email", "email_verified": False}`, profile (`name`, `given_name`, `preferred_username`, `nickname`, `groups` = `user.groups.all()` in DB order); entitlements and the proxy mapping decline at first. Needs fixture `AccessToken` rows (fixed token strings, scopes, `_id_token` with `sub`/`nonce`, expired and revoked variants) and api_diff cases that send the bearer token (the harness sends the case token as `Authorization: Bearer`, so the access-token strings can be used as case tokens). Then `token`, introspection, revocation; also the proxy 502 under load.
+
 ## Batch 39 — 2026-11-30
 
 - **Certificate PATCH.** Name-only PATCH for an existing, unreferenced public RSA pair. Rust reuses the filtered lookup and checks object permissions, then locks the row, checks reverse references, recomputes the metadata and writes the audit event. Other key/PEM/PUT and referenced paths use Django.
