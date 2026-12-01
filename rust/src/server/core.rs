@@ -316,13 +316,30 @@ fn is_replayable(request: &Request) -> bool {
 }
 
 /// The connection died before a response arrived (closed idle connection).
+///
+/// Besides hyper's own closed/incomplete states, that is a reset, broken
+/// pipe or abort from the backend: gunicorn closes an idle keep-alive
+/// connection after 2s, and a request already written to it gets the
+/// peer's RST. Go's transport replays those (`transportReadFromServerError`
+/// / `nothingWrittenError` on a reused connection); without this they were
+/// 502s under load.
 fn is_stale_connection(err: &hyper_util::client::legacy::Error) -> bool {
     let mut source = std::error::Error::source(err);
     while let Some(inner) = source {
-        if let Some(hyper_err) = inner.downcast_ref::<hyper::Error>() {
-            return hyper_err.is_incomplete_message()
-                || hyper_err.is_canceled()
-                || hyper_err.is_closed();
+        if let Some(io_err) = inner.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionAborted
+            )
+        {
+            return true;
+        }
+        if let Some(hyper_err) = inner.downcast_ref::<hyper::Error>()
+            && (hyper_err.is_incomplete_message() || hyper_err.is_canceled() || hyper_err.is_closed())
+        {
+            return true;
         }
         source = inner.source();
     }

@@ -1,0 +1,263 @@
+//! `UserInfoView` (P2): `GET /application/o/userinfo/`.
+//!
+//! `protected_resource_view(["openid"])`: the access token from
+//! `Authorization: Bearer …` (`^[Bb]earer\s{1}.+$`, then `split()[1]`) or
+//! the `access_token` query parameter; unknown or expired tokens are 401
+//! `invalid_token`, a token without `openid` is 403 `insufficient_scope`,
+//! each an empty `HttpResponse` with `WWW-Authenticate`. A revoked token
+//! writes a `suspicious_request` event, not reproduced: it declines.
+//!
+//! The claims: `sub` from the stored ID token, then each requested scope's
+//! mapping in `scope_name` order merged with `always_merger`, then a
+//! non-empty `nonce`. The managed default mappings are evaluated natively
+//! (matched by their expression's SHA-256); any other mapping declines.
+//! `TokenResponse` (plain `json.dumps`, `no-store`), then `cors_allow` for
+//! the token's provider.
+
+use http::header;
+use sha2::{Digest as _, Sha256};
+use sqlx::Row as _;
+
+use crate::{
+    Answer, Decline,
+    drf::{ApiRequest, Context},
+    py::QueryDict,
+    pyjson::PyJson,
+    views::oauth2_discovery::cors_headers,
+};
+
+const OPENID: &str = "38e58da331cc5378d4f269389242aecb80adf30093c405524dc1ab5aab9d452f";
+const EMAIL: &str = "d1200eabeffc3b7f379e9c1636367b69befb0b1ac2b5d82b7be20e78667f2b94";
+const PROFILE: &str = "f3d059e99c7e015f406eb045a67f4ecaa927f8e29231e3ce3f7ddc62b876a750";
+const OFFLINE_ACCESS: &str = "b7d94d281ced74b8a2568410a18f4f25d4184d0e489eb3c025450fc2486dbd83";
+const AUTHENTIK_API: &str = "1f5c817af8c6d2d0d95f5f0b9580ea28da033786febe6a6e36792c0a125df69e";
+
+const MAPPINGS_SQL: &str = "SELECT \"authentik_core_propertymapping\".\"expression\" FROM \
+                            \"authentik_providers_oauth2_scopemapping\" INNER JOIN \
+                            \"authentik_core_propertymapping\" ON \
+                            (\"authentik_providers_oauth2_scopemapping\".\"propertymapping_ptr_id\" \
+                            = \"authentik_core_propertymapping\".\"pm_uuid\") INNER JOIN \
+                            \"authentik_core_provider_property_mappings\" ON \
+                            (\"authentik_core_propertymapping\".\"pm_uuid\" = \
+                            \"authentik_core_provider_property_mappings\".\"propertymapping_id\") \
+                            WHERE (\"authentik_core_provider_property_mappings\".\"provider_id\" = \
+                            $1 AND \"authentik_providers_oauth2_scopemapping\".\"scope_name\" = \
+                            ANY($2)) ORDER BY \
+                            \"authentik_providers_oauth2_scopemapping\".\"scope_name\" ASC";
+
+fn db(_: sqlx::Error) -> Decline {
+    Decline("database error")
+}
+
+/// `BearerTokenError(code)` as the decorator answers it.
+fn bearer_error(code: &str) -> Answer {
+    let (description, status) = match code {
+        "invalid_token" => (
+            "The access token provided is expired, revoked, malformed, or invalid for other \
+             reasons",
+            401,
+        ),
+        _ => (
+            "The request requires higher privileges than provided by the access token",
+            403,
+        ),
+    };
+    let mut headers = crate::drf::view_headers();
+    for (name, value) in &mut headers {
+        if *name == "content-type" {
+            "text/html; charset=utf-8".clone_into(value);
+        }
+    }
+    headers.push((
+        "www-authenticate",
+        format!("error=\"{code}\", error_description=\"{description}\""),
+    ));
+    Answer {
+        status,
+        headers,
+        body: Vec::new(),
+    }
+}
+
+/// `extract_access_token(request)` for a GET.
+fn access_token(req: &ApiRequest<'_>, query: &QueryDict) -> Result<Option<String>, Decline> {
+    if let Some(value) = req.headers.get(header::AUTHORIZATION) {
+        // `request.META` decodes the header as latin-1; only ASCII is
+        // reproduced.
+        let value = value.to_str().map_err(|_| Decline("authorization bytes"))?;
+        let mut chars = value.chars();
+        let bearer = matches!(chars.next(), Some('B' | 'b')) && chars.as_str().starts_with("earer");
+        let after = value.get(6..).unwrap_or("");
+        let mut rest = after.chars();
+        if bearer
+            && rest.next().is_some_and(char::is_whitespace)
+            && !rest.as_str().is_empty()
+            && !rest.as_str().contains(['\n', '\r'])
+        {
+            // `auth_header.split()[1]`; fewer parts raise (Django's 500).
+            return value
+                .split_whitespace()
+                .nth(1)
+                .map(|t| Some(t.to_owned()))
+                .ok_or(Decline("bearer split"));
+        }
+    }
+    Ok(query.get("access_token").map(str::to_owned))
+}
+
+/// A managed mapping's value for the user, or `None` (it declines).
+fn mapping_value(
+    digest: &str,
+    user: &(String, String, String),
+    groups: &[String],
+) -> Option<Vec<(String, PyJson)>> {
+    let (username, name, email) = user;
+    match digest {
+        OPENID | OFFLINE_ACCESS | AUTHENTIK_API => Some(Vec::new()),
+        EMAIL => Some(vec![
+            ("email".to_owned(), PyJson::str(email)),
+            ("email_verified".to_owned(), PyJson::Bool(false)),
+        ]),
+        PROFILE => Some(vec![
+            ("name".to_owned(), PyJson::str(name)),
+            ("given_name".to_owned(), PyJson::str(name)),
+            ("preferred_username".to_owned(), PyJson::str(username)),
+            ("nickname".to_owned(), PyJson::str(username)),
+            (
+                "groups".to_owned(),
+                PyJson::List(groups.iter().map(|g| PyJson::str(g)).collect()),
+            ),
+        ]),
+        _ => None,
+    }
+}
+
+/// `always_merger.merge(base, value)` for the flat values above.
+fn merge(base: &mut Vec<(String, PyJson)>, value: Vec<(String, PyJson)>) {
+    for (key, item) in value {
+        match base.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, PyJson::List(old))) if matches!(item, PyJson::List(_)) => {
+                if let PyJson::List(new) = item {
+                    old.extend(new);
+                }
+            }
+            Some((_, old)) => *old = item,
+            None => base.push((key, item)),
+        }
+    }
+}
+
+/// `GET /application/o/userinfo/`.
+///
+/// # Errors
+///
+/// A [`Decline`] for what is not reproduced.
+pub async fn userinfo(
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    query: &QueryDict,
+) -> Result<Answer, Decline> {
+    let Some(token) = access_token(req, query)?.filter(|t| !t.is_empty()) else {
+        return Ok(bearer_error("invalid_token"));
+    };
+    if token.contains('\0') {
+        return Err(Decline("NUL in token"));
+    }
+    // `.first()`: by primary key.
+    let row = sqlx::query(
+        "SELECT t.expires, t.expiring, t.revoked, t._scope, t._id_token, t.provider_id, \
+         u.username, u.name, u.email, u.id, p._redirect_uris::text FROM \
+         authentik_providers_oauth2_accesstoken t JOIN authentik_core_user u ON u.id = t.user_id \
+         JOIN authentik_providers_oauth2_oauth2provider p ON p.provider_ptr_id = t.provider_id \
+         WHERE t.token = $1 ORDER BY t.id ASC LIMIT 1",
+    )
+    .bind(&token)
+    .fetch_optional(ctx.pool)
+    .await
+    .map_err(db)?;
+    let Some(row) = row else {
+        return Ok(bearer_error("invalid_token"));
+    };
+    let expires: Option<chrono::DateTime<chrono::Utc>> = row.try_get(0).map_err(db)?;
+    let expiring: bool = row.try_get(1).map_err(db)?;
+    if expiring {
+        let expires = expires.ok_or(Decline("expiring token without expiry"))?;
+        if chrono::Utc::now() > expires {
+            return Ok(bearer_error("invalid_token"));
+        }
+    }
+    if row.try_get::<bool, _>(2).map_err(db)? {
+        return Err(Decline("revoked token event"));
+    }
+    let scope: String = row.try_get(3).map_err(db)?;
+    let scopes: Vec<String> = scope.split_whitespace().map(str::to_owned).collect();
+    if !scopes.iter().any(|s| s == "openid") {
+        return Ok(bearer_error("insufficient_scope"));
+    }
+    let id_token: serde_json::Value =
+        serde_json::from_str(&row.try_get::<String, _>(4).map_err(db)?)
+            .map_err(|_| Decline("id token JSON"))?;
+    let provider: i32 = row.try_get(5).map_err(db)?;
+    let user = (
+        row.try_get::<String, _>(6).map_err(db)?,
+        row.try_get::<String, _>(7).map_err(db)?,
+        row.try_get::<String, _>(8).map_err(db)?,
+    );
+    let user_id: i32 = row.try_get(9).map_err(db)?;
+    let redirect_uris: String = row.try_get(10).map_err(db)?;
+    let expressions: Vec<String> = sqlx::query_scalar(MAPPINGS_SQL)
+        .bind(provider)
+        .bind(&scopes)
+        .fetch_all(ctx.pool)
+        .await
+        .map_err(db)?;
+    // `request.user.groups.all()`, in the relation's row order.
+    let groups: Vec<String> = sqlx::query_scalar(
+        "SELECT \"authentik_core_group\".\"name\" FROM \"authentik_core_group\" INNER JOIN \
+         \"authentik_core_user_groups\" ON (\"authentik_core_group\".\"group_uuid\" = \
+         \"authentik_core_user_groups\".\"group_id\") WHERE \
+         \"authentik_core_user_groups\".\"user_id\" = $1",
+    )
+    .bind(user_id)
+    .fetch_all(ctx.pool)
+    .await
+    .map_err(db)?;
+    let mut final_claims = Vec::new();
+    for expression in &expressions {
+        let digest = hex::encode(Sha256::digest(expression.as_bytes()));
+        let value = mapping_value(&digest, &user, &groups)
+            .ok_or(Decline("scope mapping not reproduced"))?;
+        merge(&mut final_claims, value);
+    }
+    let text = |key: &str| -> Result<PyJson, Decline> {
+        match id_token.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(PyJson::Null),
+            Some(serde_json::Value::String(s)) => Ok(PyJson::str(s)),
+            Some(_) => Err(Decline("id token value")),
+        }
+    };
+    let mut claims = vec![("sub".to_owned(), text("sub")?)];
+    for (key, value) in final_claims {
+        match claims.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, old)) => *old = value,
+            None => claims.push((key, value)),
+        }
+    }
+    if let PyJson::Str(nonce) = text("nonce")?
+        && !nonce.is_empty()
+    {
+        match claims.iter_mut().find(|(k, _)| k == "nonce") {
+            Some((_, old)) => *old = PyJson::Str(nonce),
+            None => claims.push(("nonce".to_owned(), PyJson::Str(nonce))),
+        }
+    }
+    let mut headers = crate::drf::view_headers();
+    headers.push(("cache-control", "no-store".to_owned()));
+    headers.push(("pragma", "no-cache".to_owned()));
+    cors_headers(req, &redirect_uris, &mut headers)?;
+    Ok(Answer {
+        status: 200,
+        headers,
+        body: PyJson::Object(claims).dumps().into_bytes(),
+    })
+}

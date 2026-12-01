@@ -6,6 +6,7 @@ use std::fmt::Write as _;
 /// A JSON value with Python's key order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PyJson {
+    Null,
     Bool(bool),
     Str(String),
     List(Vec<Self>),
@@ -43,6 +44,7 @@ fn write(value: &PyJson, depth: usize, out: &mut String) {
         out.push_str(&"  ".repeat(depth));
     };
     match value {
+        PyJson::Null => out.push_str("null"),
         PyJson::Bool(true) => out.push_str("true"),
         PyJson::Bool(false) => out.push_str("false"),
         PyJson::Str(s) => string(s, out),
@@ -79,6 +81,7 @@ fn write(value: &PyJson, depth: usize, out: &mut String) {
 
 fn write_compact(value: &PyJson, out: &mut String) {
     match value {
+        PyJson::Null => out.push_str("null"),
         PyJson::Bool(true) => out.push_str("true"),
         PyJson::Bool(false) => out.push_str("false"),
         PyJson::Str(s) => string(s, out),

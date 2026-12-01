@@ -987,6 +987,27 @@ def flow_cases():
     return cases
 
 
+def oauth2_userinfo_cases():
+    """P2: `UserInfoView` by GET and POST, and the access token given as a
+    query parameter. The fixture's access tokens run as extra bearer
+    tokens (ENDPOINT_TOKENS)."""
+    return [
+        "/application/o/userinfo/",
+        "/application/o/userinfo/?x=1",
+        "/application/o/userinfo/?access_token=m8-at-full",
+        "/application/o/userinfo/?access_token=nope",
+    ]
+
+
+ENDPOINT_TOKENS = {
+    "oauth2_userinfo": [
+        "m8-at-full", "m8-at-noprofile", "m8-at-noopenid", "m8-at-expired", "m8-at-notexpiring",
+        "m8-at-revoked", "m8-at-empty", "m8-at-custom", "m8-at-entitlements", "m8-at-unicode",
+        "Bearer", "bearer  m8-at-full",
+    ],
+}
+
+
 def oauth2_discovery_cases():
     """P2: the OIDC discovery document (both URL forms) for every OAuth2
     fixture application, plus applications without an OAuth2 provider and
@@ -1016,6 +1037,7 @@ def page_load_cases():
 ENDPOINTS = {
     "page_load": page_load_cases,
     "oauth2_discovery": oauth2_discovery_cases,
+    "oauth2_userinfo": oauth2_userinfo_cases,
     "flows_instances": flow_cases,
     "rbac_roles": role_cases,
     "rbac_permissions": permission_cases,
@@ -1146,6 +1168,11 @@ def main():
         sampled += mine[::5]
     sampled.sort()
     plan = [(t, indexed) for t in tokens] + [(v, sampled) for v in VARIANTS]
+    # Bearer tokens that only one endpoint reads (OAuth2 access tokens).
+    for name, extra in ENDPOINT_TOKENS.items():
+        mine = [c for c in indexed if c[1] == name]
+        if mine:
+            plan += [(token, mine) for token in extra]
     done = {}
     for t, (token, cases) in enumerate(plan):
         for index, case in run_token(token, cases[:1]):

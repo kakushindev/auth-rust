@@ -86,6 +86,7 @@ enum Route<'a> {
     UsersMe,
     OidcDiscovery(&'a str),
     OidcJwks(&'a str),
+    OidcUserinfo,
     FlowsList,
     FlowsRetrieve(&'a str),
     BrandsCurrent,
@@ -201,6 +202,9 @@ fn route(path: &str) -> Option<Route<'_>> {
             Viewset::List => Route::FlowsList,
             Viewset::Detail(slug) => Route::FlowsRetrieve(slug),
         });
+    }
+    if path == "/application/o/userinfo/" {
+        return Some(Route::OidcUserinfo);
     }
     if let Some(slug) = views::oauth2_jwks::slug_of(path) {
         return Some(Route::OidcJwks(slug));
@@ -366,6 +370,12 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             views::oauth2_jwks::jwks(ctx, req, slug).await,
         ),
         Route::OidcJwks(_) => ("oauth2_jwks", Err(Decline("method"))),
+        Route::OidcUserinfo if req.method == "GET" => (
+            "oauth2_userinfo",
+            views::oauth2_userinfo::userinfo(ctx, req, &query).await,
+        ),
+        // POST reads a form body, OPTIONS answers CORS preflight: Django's.
+        Route::OidcUserinfo => ("oauth2_userinfo", Err(Decline("method"))),
         Route::FlowsList if req.method == "GET" => (
             "flows_instances",
             views::flows_instances::list(ctx, req, &query).await,

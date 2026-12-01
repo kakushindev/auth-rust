@@ -246,6 +246,31 @@ for slug, key, enc, issuer, scope_names, uris in [
     provider.save()
     provider.property_mappings.set(ScopeMapping.objects.filter(scope_name__in=scope_names))
     Application.objects.create(name=f"m8-oidc-{slug}", slug=f"m8-oidc-{slug}", provider=provider)
+# P2 userinfo: access tokens (their strings are the cases' bearer tokens)
+# for each branch of `protected_resource_view` and the claims.
+import json as _json  # noqa: E402
+
+from authentik.providers.oauth2.models import AccessToken  # noqa: E402
+
+oidc = {p.name.removeprefix("m8-oidc-"): p for p in OAuth2Provider.objects.filter(name__startswith="m8-oidc-")}
+future, past = now() + timedelta(days=3650), now() - timedelta(days=1)
+for token, slug, username, scope, extra, id_token in [
+    ("m8-at-full", "rsa", "m6-super", "openid email profile", {}, {"sub": "sub-full", "nonce": "n-1"}),
+    ("m8-at-noprofile", "rsa", "m6-none", "openid email", {}, {"sub": "sub-np"}),
+    ("m8-at-noopenid", "rsa", "m6-none", "email profile", {}, {"sub": "sub-no"}),
+    ("m8-at-expired", "rsa", "m6-none", "openid", {"expires": past}, {"sub": "sub-exp"}),
+    ("m8-at-notexpiring", "rsa", "m6-none", "openid profile", {"expires": past, "expiring": False}, {"sub": "sub-ne", "nonce": ""}),
+    ("m8-at-revoked", "rsa", "m6-none", "openid", {"revoked": True}, {"sub": "sub-rev"}),
+    ("m8-at-empty", "ec", "m6-direct", "openid goauthentik.io/api offline_access", {}, {"sub": None, "nonce": "n-2"}),
+    ("m8-at-custom", "custom", "m6-none", "openid m4", {}, {"sub": "sub-c"}),
+    ("m8-at-entitlements", "ec", "m6-none", "openid entitlements", {}, {"sub": "sub-e"}),
+    ("m8-at-unicode", "rsa", "m4-user-0-ü", "openid profile email", {}, {"sub": "sub-ü", "nonce": "é"}),
+]:
+    AccessToken.objects.create(
+        provider=oidc[slug], user=User.objects.get(username=username), token=token, _scope=scope,
+        auth_time=now(), expires=extra.get("expires", future), expiring=extra.get("expiring", True),
+        revoked=extra.get("revoked", False), _id_token=_json.dumps(id_token),
+    )
 transaction.commit()
 print(f"[populate] tokens for {len(subjects)} subjects")
 print("[populate] ok")

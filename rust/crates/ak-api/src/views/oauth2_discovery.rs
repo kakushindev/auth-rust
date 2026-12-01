@@ -143,6 +143,47 @@ fn origin_parts(url: &str) -> Result<(String, Option<String>, Option<u16>), Decl
     Ok((parts.scheme, host, port))
 }
 
+/// `cors_allow(request, response, *[x.url for x in redirect_uris])` on a
+/// GET: an `Origin` matching a redirect URI's scheme, host and port is
+/// allowed, with credentials.
+///
+/// # Errors
+///
+/// A [`Decline`] where `urlparse(...).port` raises.
+pub(crate) fn cors_headers(
+    req: &ApiRequest<'_>,
+    redirect_uris: &str,
+    headers: &mut Vec<(&'static str, String)>,
+) -> Result<(), Decline> {
+    let Some(origin) = req.headers.get("origin") else {
+        return Ok(());
+    };
+    let origin = origin.to_str().map_err(|_| Decline("origin bytes"))?;
+    let received = origin_parts(origin)?;
+    let uris: Vec<serde_json::Value> =
+        serde_json::from_str(redirect_uris).map_err(|_| Decline("redirect uris"))?;
+    let mut allowed = false;
+    for uri in &uris {
+        let url = uri
+            .get("url")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(Decline("redirect uri"))?;
+        if origin_parts(url)? == received {
+            allowed = true;
+        }
+    }
+    if allowed {
+        headers.push(("access-control-allow-origin", origin.to_owned()));
+        for (name, value) in headers.iter_mut() {
+            if *name == "vary" {
+                *value = format!("Origin, {value}");
+            }
+        }
+        headers.push(("access-control-allow-credentials", "true".to_owned()));
+    }
+    Ok(())
+}
+
 /// `GET` of the discovery document.
 ///
 /// # Errors
@@ -322,35 +363,6 @@ pub async fn provider_info(
         headers: crate::drf::view_headers(),
         body: body.into_bytes(),
     };
-    // `cors_allow(request, response, *[x.url for x in redirect_uris])`.
-    if let Some(origin) = req.headers.get("origin") {
-        let origin = origin.to_str().map_err(|_| Decline("origin bytes"))?;
-        let received = origin_parts(origin)?;
-        let uris: Vec<serde_json::Value> =
-            serde_json::from_str(&redirect_uris).map_err(|_| Decline("redirect uris"))?;
-        let mut allowed = false;
-        for uri in &uris {
-            let url = uri
-                .get("url")
-                .and_then(serde_json::Value::as_str)
-                .ok_or(Decline("redirect uri"))?;
-            if origin_parts(url)? == received {
-                allowed = true;
-            }
-        }
-        if allowed {
-            answer
-                .headers
-                .push(("access-control-allow-origin", origin.to_owned()));
-            for (name, value) in &mut answer.headers {
-                if *name == "vary" {
-                    *value = format!("Origin, {value}");
-                }
-            }
-            answer
-                .headers
-                .push(("access-control-allow-credentials", "true".to_owned()));
-        }
-    }
+    cors_headers(req, &redirect_uris, &mut answer.headers)?;
     Ok(answer)
 }
