@@ -77,7 +77,44 @@ fn write(value: &PyJson, depth: usize, out: &mut String) {
     }
 }
 
+fn write_compact(value: &PyJson, out: &mut String) {
+    match value {
+        PyJson::Bool(true) => out.push_str("true"),
+        PyJson::Bool(false) => out.push_str("false"),
+        PyJson::Str(s) => string(s, out),
+        PyJson::List(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_compact(item, out);
+            }
+            out.push(']');
+        }
+        PyJson::Object(items) => {
+            out.push('{');
+            for (i, (key, item)) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                string(key, out);
+                out.push_str(": ");
+                write_compact(item, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
 impl PyJson {
+    /// `json.dumps(self)`: separators `", "` and `": "`.
+    pub(crate) fn dumps(&self) -> String {
+        let mut out = String::new();
+        write_compact(self, &mut out);
+        out
+    }
+
     /// `json.dumps(self, indent=2)`.
     pub(crate) fn dumps_indent2(&self) -> String {
         let mut out = String::new();

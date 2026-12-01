@@ -85,6 +85,7 @@ enum Route<'a> {
     NotificationsMarkAllSeen,
     UsersMe,
     OidcDiscovery(&'a str),
+    OidcJwks(&'a str),
     FlowsList,
     FlowsRetrieve(&'a str),
     BrandsCurrent,
@@ -200,6 +201,9 @@ fn route(path: &str) -> Option<Route<'_>> {
             Viewset::List => Route::FlowsList,
             Viewset::Detail(slug) => Route::FlowsRetrieve(slug),
         });
+    }
+    if let Some(slug) = views::oauth2_jwks::slug_of(path) {
+        return Some(Route::OidcJwks(slug));
     }
     if let Some(slug) = views::oauth2_discovery::slug_of(path) {
         return Some(Route::OidcDiscovery(slug));
@@ -357,6 +361,11 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             views::oauth2_discovery::provider_info(ctx, req, slug).await,
         ),
         Route::OidcDiscovery(_) => ("oauth2_provider_info", Err(Decline("method"))),
+        Route::OidcJwks(slug) if req.method == "GET" => (
+            "oauth2_jwks",
+            views::oauth2_jwks::jwks(ctx, req, slug).await,
+        ),
+        Route::OidcJwks(_) => ("oauth2_jwks", Err(Decline("method"))),
         Route::FlowsList if req.method == "GET" => (
             "flows_instances",
             views::flows_instances::list(ctx, req, &query).await,

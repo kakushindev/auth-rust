@@ -998,6 +998,7 @@ def oauth2_discovery_cases():
         cases.append(f"/.well-known/oauth-authorization-server/application/o/{slug}/")
     cases.append("/application/o/m8-oidc-rsa/.well-known/openid-configuration?x=1")
     cases.append("/application/o/bad%20slug/.well-known/openid-configuration")
+    cases += [f"/application/o/{slug}/jwks/" for slug in slugs]
     return cases
 
 

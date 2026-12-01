@@ -26,16 +26,62 @@ pub(crate) enum Curve {
 }
 
 /// A loaded private key.
-#[expect(
-    dead_code,
-    reason = "JWKS and token signing (P2) read the key material"
-)]
 pub(crate) enum PrivateKey {
     Rsa(RsaKeyPair),
     Ec(Curve, EcdsaKeyPair),
 }
 
+/// A public key's JWK members.
+pub(crate) enum PublicNumbers<'a> {
+    /// `n` and `e`, big-endian without leading zeros.
+    Rsa { n: &'a [u8], e: &'a [u8] },
+    /// The fixed-length coordinates of the uncompressed point.
+    Ec {
+        curve: Curve,
+        x: &'a [u8],
+        y: &'a [u8],
+    },
+}
+
+impl Curve {
+    /// `ec_crv_map`.
+    pub(crate) const fn jwk_name(self) -> &'static str {
+        match self {
+            Self::P256 => "P-256",
+            Self::P384 => "P-384",
+            Self::P521 => "P-521",
+        }
+    }
+}
+
 impl PrivateKey {
+    /// `private_key.public_key().public_numbers()`.
+    pub(crate) fn public_numbers(&self) -> Option<PublicNumbers<'_>> {
+        use aws_lc_rs::signature::KeyPair as _;
+        match self {
+            Self::Rsa(key) => {
+                let public = key.public_key();
+                Some(PublicNumbers::Rsa {
+                    n: public.modulus().big_endian_without_leading_zero(),
+                    e: public.exponent().big_endian_without_leading_zero(),
+                })
+            }
+            Self::Ec(curve, key) => {
+                let point = key.public_key().as_ref();
+                let rest = point.strip_prefix(&[4_u8])?;
+                if rest.len() % 2 != 0 {
+                    return None;
+                }
+                let (x, y) = rest.split_at(rest.len() / 2);
+                Some(PublicNumbers::Ec {
+                    curve: *curve,
+                    x,
+                    y,
+                })
+            }
+        }
+    }
+
     /// `JWTAlgorithms.from_private_key(key)`.
     pub(crate) const fn jwt_algorithm(&self) -> &'static str {
         match self {
@@ -54,7 +100,7 @@ const CURVES: &[(Curve, &EcdsaSigningAlgorithm)] = &[
 ];
 
 /// The PEM block's label and DER bytes, for a single block.
-fn pem(text: &str) -> Option<(String, Vec<u8>)> {
+pub(crate) fn pem(text: &str) -> Option<(String, Vec<u8>)> {
     let lines: Vec<&str> = text.split('\n').map(str::trim).collect();
     let begin = lines.iter().position(|l| l.starts_with("-----BEGIN "))?;
     let label = lines[begin]
