@@ -987,6 +987,20 @@ def flow_cases():
     return cases
 
 
+def oauth2_discovery_cases():
+    """P2: the OIDC discovery document (both URL forms) for every OAuth2
+    fixture application, plus applications without an OAuth2 provider and
+    unknown slugs (Django's 404 page, declined)."""
+    slugs = ["m4-app-0", "m8-oidc-rsa", "m8-oidc-ec", "m8-oidc-hs", "m8-oidc-custom", "m8-oidc-ed", "m4-app-1", "nope"]
+    cases = []
+    for slug in slugs:
+        cases.append(f"/application/o/{slug}/.well-known/openid-configuration")
+        cases.append(f"/.well-known/oauth-authorization-server/application/o/{slug}/")
+    cases.append("/application/o/m8-oidc-rsa/.well-known/openid-configuration?x=1")
+    cases.append("/application/o/bad%20slug/.well-known/openid-configuration")
+    return cases
+
+
 def page_load_cases():
     """P1 page-load reads: the current brand and the root config, with
     query strings the views ignore."""
@@ -1000,6 +1014,7 @@ def page_load_cases():
 
 ENDPOINTS = {
     "page_load": page_load_cases,
+    "oauth2_discovery": oauth2_discovery_cases,
     "flows_instances": flow_cases,
     "rbac_roles": role_cases,
     "rbac_permissions": permission_cases,

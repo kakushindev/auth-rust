@@ -18,9 +18,11 @@ mod emailvalidator;
 mod filename;
 pub mod filters;
 pub mod json;
+mod keys;
 mod ojson;
 pub mod pagination;
 pub mod py;
+mod pyjson;
 pub mod pyset;
 mod registry;
 mod session;
@@ -82,6 +84,7 @@ enum Route<'a> {
     NotificationsRetrieve(&'a str),
     NotificationsMarkAllSeen,
     UsersMe,
+    OidcDiscovery(&'a str),
     FlowsList,
     FlowsRetrieve(&'a str),
     BrandsCurrent,
@@ -197,6 +200,9 @@ fn route(path: &str) -> Option<Route<'_>> {
             Viewset::List => Route::FlowsList,
             Viewset::Detail(slug) => Route::FlowsRetrieve(slug),
         });
+    }
+    if let Some(slug) = views::oauth2_discovery::slug_of(path) {
+        return Some(Route::OidcDiscovery(slug));
     }
     if path == "/api/v3/core/brands/current/" {
         return Some(Route::BrandsCurrent);
@@ -346,6 +352,11 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             ("root_config", views::page_load::root_config(ctx, req).await)
         }
         Route::BrandsCurrent | Route::RootConfig => ("page_load", Err(Decline("method"))),
+        Route::OidcDiscovery(slug) if req.method == "GET" => (
+            "oauth2_provider_info",
+            views::oauth2_discovery::provider_info(ctx, req, slug).await,
+        ),
+        Route::OidcDiscovery(_) => ("oauth2_provider_info", Err(Decline("method"))),
         Route::FlowsList if req.method == "GET" => (
             "flows_instances",
             views::flows_instances::list(ctx, req, &query).await,

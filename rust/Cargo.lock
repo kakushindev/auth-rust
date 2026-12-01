@@ -35,6 +35,7 @@ dependencies = [
  "ak-passwords",
  "ak-pickle",
  "ak-rbac",
+ "aws-lc-rs",
  "base64 0.23.0",
  "chrono",
  "hex",

@@ -20,7 +20,7 @@ use crate::{
 
 /// `HttpRequest.is_secure()` under `SECURE_PROXY_SSL_HEADER =
 /// ("HTTP_X_FORWARDED_PROTO", "https")`: the first listed value.
-fn request_is_secure(req: &ApiRequest<'_>) -> bool {
+pub(crate) fn request_is_secure(req: &ApiRequest<'_>) -> bool {
     req.headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())

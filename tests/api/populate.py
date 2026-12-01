@@ -212,6 +212,40 @@ for username, group in [("m8-sess-plain", None), ("m8-sess-super", "m6-g-super")
     u.save()
     if group:
         u.groups.add(Group.objects.get(name=group))
+# P2 OIDC providers: an RSA signing key with the per-provider issuer; an
+# ECDSA key with an RSA encryption key and the global issuer; HS256 with no
+# key; a custom scope mapping (Rust declines it); an Ed25519 key, which
+# Django's `from_private_key` refuses.
+from authentik.core.models import Application  # noqa: E402
+from authentik.flows.models import Flow, FlowDesignation  # noqa: E402
+from authentik.providers.oauth2.models import (  # noqa: E402
+    IssuerMode,
+    OAuth2Provider,
+    RedirectURI,
+    RedirectURIMatchingMode,
+    ScopeMapping,
+)
+
+authz_flow = Flow.objects.filter(designation=FlowDesignation.AUTHORIZATION).order_by("slug").first()
+inval_flow = Flow.objects.filter(designation=FlowDesignation.INVALIDATION).order_by("slug").first()
+for slug, key, enc, issuer, scope_names, uris in [
+    ("rsa", generated[PrivateKeyAlg.RSA], None, IssuerMode.PER_PROVIDER,
+     ["openid", "email", "profile", "offline_access"], ["https://rp.example.test/cb"]),
+    ("ec", generated[PrivateKeyAlg.ECDSA], generated[PrivateKeyAlg.RSA], IssuerMode.GLOBAL,
+     ["openid", "entitlements", "ak_proxy", "goauthentik.io/api"], ["https://rp-ec.example.test:8443/cb", "http://localhost:3000/"]),
+    ("hs", None, None, IssuerMode.PER_PROVIDER, ["email"], []),
+    ("custom", generated[PrivateKeyAlg.RSA], None, IssuerMode.PER_PROVIDER, ["openid", "m4"], []),
+    ("ed", generated[PrivateKeyAlg.ED25519], None, IssuerMode.PER_PROVIDER, ["openid"], []),
+]:
+    provider = OAuth2Provider.objects.create(
+        name=f"m8-oidc-{slug}", authorization_flow=authz_flow, invalidation_flow=inval_flow,
+        client_id=f"m8-oidc-{slug}", client_secret=f"m8-secret-{slug}",
+        signing_key=key, encryption_key=enc, issuer_mode=issuer,
+    )
+    provider.redirect_uris = [RedirectURI(RedirectURIMatchingMode.STRICT, u) for u in uris]
+    provider.save()
+    provider.property_mappings.set(ScopeMapping.objects.filter(scope_name__in=scope_names))
+    Application.objects.create(name=f"m8-oidc-{slug}", slug=f"m8-oidc-{slug}", provider=provider)
 transaction.commit()
 print(f"[populate] tokens for {len(subjects)} subjects")
 print("[populate] ok")

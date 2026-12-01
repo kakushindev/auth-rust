@@ -22,6 +22,7 @@ pub mod events_notification_transports_write;
 pub mod events_notifications;
 pub mod events_notifications_write;
 pub mod flows_instances;
+pub mod oauth2_discovery;
 pub mod page_load;
 pub mod rbac_assigned_by_roles;
 pub mod rbac_initial_permissions;

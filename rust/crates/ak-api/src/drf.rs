@@ -381,6 +381,13 @@ fn headers(allow: &'static str) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// The headers of a plain Django view's JSON response (no DRF `Allow`).
+pub fn view_headers() -> Vec<(&'static str, String)> {
+    let mut headers = headers("");
+    headers.retain(|(name, _)| *name != "allow");
+    headers
+}
+
 /// A rendered response (`ORJSONRenderer`: compact JSON).
 pub fn json<T: Serialize + ?Sized>(status: u16, body: &T, allow: &'static str) -> Answer {
     Answer {
