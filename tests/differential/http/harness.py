@@ -189,9 +189,9 @@ OPENER = urllib.request.build_opener(NoRedirect)
 HOST = "authentik.test"
 
 
-def fetch(base, path, token, method="GET", extra=None):
+def fetch(base, path, token, method="GET", extra=None, data=None):
     headers = {"Accept": "application/json, text/html;q=0.9", "Host": HOST, **(extra or {})}
-    req = urllib.request.Request(base + path, headers=headers, method=method)
+    req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:

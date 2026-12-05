@@ -13,6 +13,7 @@ counted, so a silent fall-back to Django cannot pass as coverage.
 """
 
 import argparse
+import base64
 import concurrent.futures
 import json
 import os
@@ -988,15 +989,89 @@ def flow_cases():
 
 
 def oauth2_userinfo_cases():
-    """P2: `UserInfoView` by GET and POST, and the access token given as a
-    query parameter. The fixture's access tokens run as extra bearer
-    tokens (ENDPOINT_TOKENS)."""
+    """P2: GET with query and bearer tokens (see ENDPOINT_TOKENS)."""
     return [
         "/application/o/userinfo/",
         "/application/o/userinfo/?x=1",
         "/application/o/userinfo/?access_token=m8-at-full",
         "/application/o/userinfo/?access_token=nope",
     ]
+
+
+def userinfo_form_results():
+    path = "/application/o/userinfo/"
+    query = path + "?access_token=m8-at-full"
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    origin = {"Origin": "https://rp.example.test"}
+
+    def post(label, body, status, *, url=path, token=None, headers=form, rust=True):
+        return run_case("oauth2_userinfo", url, token, method="POST", data=body, extra=headers,
+                        expected=(status, rust), label=label)
+
+    return [
+        post("valid form token", b"access_token=m8-at-full", 200),
+        post("percent-encoded form token", b"access_token=m8%2Dat%2Dfull", 200),
+        post("UTF-8 form charset", b"access_token=m8-at-full", 200,
+             headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}),
+        post("duplicate form tokens use last", b"access_token=nope&access_token=m8-at-full", 200),
+        post("bearer takes precedence", b"access_token=nope", 200, token="m8-at-full"),
+        post("form takes precedence over query", b"access_token=nope", 401, url=query),
+        post("blank form takes precedence over query", b"access_token=", 401, url=query),
+        post("query when form token absent", b"ignored=1", 200, url=query),
+        post("expired token", b"access_token=m8-at-expired", 401),
+        post("openid scope missing", b"access_token=m8-at-noopenid", 403),
+        post("revoked token uses Django", b"access_token=m8-at-revoked", 401, rust=False),
+        post("unsupported mapping uses Django", b"access_token=m8-at-custom", 200, rust=False),
+        post("JSON body uses Django", b'{"access_token":"m8-at-full"}', 401,
+             headers={"Content-Type": "application/json"}, rust=False),
+        post("form and Origin", b"access_token=m8-at-full", 200, headers={**form, **origin}),
+        run_case("oauth2_userinfo", path, "m8-at-full", extra=origin, expected=(200, True),
+                 label="bearer and Origin"),
+        run_case("oauth2_userinfo", path, None, method="OPTIONS", expected=(200, False),
+                 extra={**origin, "Access-Control-Request-Method": "POST",
+                        "Access-Control-Request-Headers": "Authorization, Content-Type"},
+                 label="CORS preflight uses Django"),
+    ]
+
+
+def oauth2_token_form_results():
+    path = "/application/o/token/"
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    fixture_client = b"client_id=m8-oidc-rsa&client_secret=m8-secret-rsa&"
+    refresh = b"grant_type=refresh_token&refresh_token="
+    cases = [
+        ("client missing", b"grant_type=authorization_code", True),
+        ("client unknown", b"client_id=not-a-fixture&grant_type=authorization_code", True),
+        ("confidential code client secret invalid", b"client_id=m8-oidc-rsa&grant_type=authorization_code", True),
+        ("confidential refresh client secret invalid", b"client_id=m8-oidc-rsa&grant_type=refresh_token", True),
+        ("authorization code missing", fixture_client + b"grant_type=authorization_code", True),
+        ("refresh token missing", fixture_client + b"grant_type=refresh_token", True),
+        ("grant type unknown", fixture_client + b"grant_type=unknown", True),
+        ("authorization code lookup uses Django", fixture_client + b"grant_type=authorization_code&code=not-a-code", False),
+        ("unknown refresh token", fixture_client + refresh + b"not-a-token", True),
+        ("expired refresh token", fixture_client + refresh + b"p2-fixture-refresh-expired", True),
+        ("expired refresh token for another provider",
+         b"client_id=m8-oidc-ec&client_secret=m8-secret-ec&" + refresh + b"p2-fixture-refresh-expired", True),
+        ("revoked refresh token uses Django audit", fixture_client + refresh + b"p2-fixture-refresh-revoked", False),
+        ("client credentials grant uses Django", fixture_client + b"grant_type=client_credentials&username=not-a-user", False),
+    ]
+    results = [run_case("oauth2_token", path, None, method="POST", data=body, extra=form,
+                        expected=(400, rust), label=label) for label, body, rust in cases]
+    results.append(run_case(
+        "oauth2_token", path, None, method="POST", data=fixture_client + b"grant_type=refresh_token",
+        extra={**form, "Authorization": "Basic not-base64"}, expected=(400, False),
+        label="malformed Basic client authentication uses Django",
+    ))
+    for label, credentials, body in [
+        ("Basic client takes precedence over form", b"m8%2Doidc%2Drsa:m8-secret-rsa",
+         b"client_id=not-a-fixture&grant_type=refresh_token"),
+        ("invalid Basic secret takes precedence over form", b"m8-oidc-rsa:m8+secret-rsa",
+         fixture_client + b"grant_type=refresh_token"),
+    ]:
+        auth = "Basic " + base64.b64encode(credentials).decode("ascii")
+        results.append(run_case("oauth2_token", path, None, method="POST", data=body,
+                                extra={**form, "Authorization": auth}, expected=(400, True), label=label))
+    return results
 
 
 ENDPOINT_TOKENS = {
@@ -1084,11 +1159,11 @@ VARIANTS = {
 }
 
 
-def fetch(base, path, token):
+def fetch(base, path, token, method="GET", data=None, extra=None):
     if token in VARIANTS:
-        bearer, cookie = VARIANTS[token]
-        return harness.fetch(base, path, bearer, extra={"Cookie": cookie})
-    return harness.fetch(base, path, token)
+        token, cookie = VARIANTS[token]
+        extra = {**(extra or {}), "Cookie": cookie}
+    return harness.fetch(base, path, token, method=method, data=data, extra=extra)
 
 
 # The three stacks are asked at once. Each stack still receives every
@@ -1099,12 +1174,13 @@ def fetch(base, path, token):
 FETCHERS = concurrent.futures.ThreadPoolExecutor(max_workers=64)
 
 
-def run_case(name, path, token):
+def run_case(name, path, token, *, method="GET", data=None, extra=None, expected=None, label=None):
     """One case: the same request to the three stacks, then the buckets."""
     if os.environ.get("API_CASE_SERIAL"):
-        ref, ref2, cand = (fetch(base, path, token) for base in (REF, REF2, CAND))
+        ref, ref2, cand = (fetch(base, path, token, method, data, extra) for base in (REF, REF2, CAND))
     else:
-        ref, ref2, cand = (f.result() for f in [FETCHERS.submit(fetch, base, path, token) for base in (REF, REF2, CAND)])
+        futures = [FETCHERS.submit(fetch, base, path, token, method, data, extra) for base in (REF, REF2, CAND)]
+        ref, ref2, cand = (future.result() for future in futures)
     rust = TRACE in cand[1]
     cand = strip_trace(cand)
     diffs = harness.compare(ref, cand)
@@ -1115,8 +1191,16 @@ def run_case(name, path, token):
         bucket = "nondeterministic"
     else:
         bucket = "different"
+    if expected is not None:
+        status, rust_expected = expected
+        if any(response[0] != status for response in (ref, ref2, cand)):
+            diffs.append(f"expected {method} status {status}")
+            bucket = "different"
+        if rust != rust_expected:
+            diffs.append(f"expected {method} {'Rust' if rust_expected else 'Django'} route")
+            bucket = "different"
     if bucket == "different":
-        print(f"DIFF {token} {path}: " + "; ".join(diffs)[:600], flush=True)
+        print(f"DIFF {label or token} {method} {path}: " + "; ".join(diffs)[:600], flush=True)
     return {
         "endpoint": name,
         "path": path,
@@ -1125,6 +1209,7 @@ def run_case(name, path, token):
         "rust": rust,
         "bucket": bucket,
         "diffs": diffs,
+        **({"method": method, "case": label} if label else {}),
     }
 
 
@@ -1184,6 +1269,10 @@ def main():
             for index, case in future.result():
                 done[(index, t)] = case
     results = [done[key] for key in sorted(done)]
+    form_results = {"oauth2_userinfo": userinfo_form_results, "oauth2_token": oauth2_token_form_results}
+    for name, cases in form_results.items():
+        if not args.only or name in args.only.split(","):
+            results.extend(cases())
 
     served, buckets, statuses = {}, {}, {}
     for r in results:

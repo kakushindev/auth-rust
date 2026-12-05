@@ -86,6 +86,7 @@ enum Route<'a> {
     UsersMe,
     OidcDiscovery(&'a str),
     OidcJwks(&'a str),
+    OidcToken,
     OidcUserinfo,
     FlowsList,
     FlowsRetrieve(&'a str),
@@ -206,6 +207,9 @@ fn route(path: &str) -> Option<Route<'_>> {
     if path == "/application/o/userinfo/" {
         return Some(Route::OidcUserinfo);
     }
+    if path == "/application/o/token/" {
+        return Some(Route::OidcToken);
+    }
     if let Some(slug) = views::oauth2_jwks::slug_of(path) {
         return Some(Route::OidcJwks(slug));
     }
@@ -257,7 +261,7 @@ fn route(path: &str) -> Option<Route<'_>> {
 pub fn handles(method: &str, path: &str) -> bool {
     match (method, route(path)) {
         // A POST-only action: Django answers the 405.
-        (_, Some(Route::NotificationsMarkAllSeen)) => method == "POST",
+        (_, Some(Route::NotificationsMarkAllSeen | Route::OidcToken)) => method == "POST",
         // Writes ported so far (M8).
         ("GET", Some(_))
         | (
@@ -272,7 +276,8 @@ pub fn handles(method: &str, path: &str) -> bool {
                 | Route::GroupsList
                 | Route::UsersList
                 | Route::TokensList
-                | Route::CertificateKeyPairsList,
+                | Route::CertificateKeyPairsList
+                | Route::OidcUserinfo,
             ),
         )
         | (
@@ -330,6 +335,13 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
     if let Err(decline) = drf::admit(req, &query) {
         return Outcome::Decline(decline);
     }
+    if matches!(
+        route,
+        Route::OidcDiscovery(_) | Route::OidcJwks(_) | Route::OidcToken | Route::OidcUserinfo
+    ) && let Err(decline) = drf::tenant(ctx, req).await
+    {
+        return Outcome::Decline(decline);
+    }
     let mut session_state = match session::middleware(ctx, req).await {
         Ok(state) => state,
         Err(decline) => return Outcome::Decline(decline),
@@ -370,11 +382,12 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             views::oauth2_jwks::jwks(ctx, req, slug).await,
         ),
         Route::OidcJwks(_) => ("oauth2_jwks", Err(Decline("method"))),
-        Route::OidcUserinfo if req.method == "GET" => (
+        Route::OidcToken => ("oauth2_token", views::oauth2_token::token(ctx, req).await),
+        Route::OidcUserinfo if matches!(req.method, "GET" | "POST") => (
             "oauth2_userinfo",
             views::oauth2_userinfo::userinfo(ctx, req, &query).await,
         ),
-        // POST reads a form body, OPTIONS answers CORS preflight: Django's.
+        // OPTIONS answers CORS preflight in Django.
         Route::OidcUserinfo => ("oauth2_userinfo", Err(Decline("method"))),
         Route::FlowsList if req.method == "GET" => (
             "flows_instances",
@@ -791,6 +804,14 @@ mod tests {
     }
 
     #[test]
+    fn oauth2_token_admits_only_post() {
+        let path = "/application/o/token/";
+        assert!(handles("POST", path));
+        assert!(!handles("GET", path));
+        assert!(!handles("OPTIONS", path));
+    }
+
+    #[test]
     fn routes_match_drf_router() {
         assert!(matches!(
             route("/api/v3/rbac/roles/"),
@@ -804,7 +825,12 @@ mod tests {
         assert!(route("/api/v3/rbac/roles/a.b/").is_none());
         assert!(route("/api/v3/rbac/roles/abc/used_by/").is_none());
         assert!(route("/api/v3/rbac/roles").is_none());
-        assert!(route("/api/v3/core/brands/current/").is_none());
+        assert!(matches!(
+            route("/api/v3/core/brands/current/"),
+            Some(Route::BrandsCurrent)
+        ));
+        assert!(handles("GET", "/api/v3/core/brands/current/"));
+        assert!(!handles("POST", "/api/v3/core/brands/current/"));
         assert!(route("/api/v3/rbac/permissions/roles/").is_none());
         assert!(matches!(
             route("/api/v3/rbac/permissions/assigned_by_roles/"),

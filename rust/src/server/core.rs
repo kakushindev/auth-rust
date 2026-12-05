@@ -1,4 +1,7 @@
-use std::sync::{Arc, LazyLock, atomic::Ordering};
+use std::{
+    path::PathBuf,
+    sync::{Arc, LazyLock, atomic::Ordering},
+};
 
 use ak_axum::{
     accept::tls::TlsState,
@@ -9,7 +12,7 @@ use ak_axum::{
 use ak_common::{config, db};
 use axum::{
     Extension, Router,
-    body::Body,
+    body::{Body, HttpBody as _},
     extract::{OriginalUri, Request, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri,
@@ -24,7 +27,8 @@ use axum::{
 };
 use http_body_util::BodyExt as _;
 use hyper::{body::Incoming, upgrade::OnUpgrade};
-use hyper_util::rt::TokioIo;
+use hyper_unix_socket::UnixSocketConnector;
+use hyper_util::{client::legacy::Client, rt::TokioIo};
 use serde_json::json;
 use tracing::{debug, trace, warn};
 
@@ -140,9 +144,7 @@ fn storage_manageable(config: &config::schema::Config, usage: &str) -> Option<bo
                 .and_then(|o| o.file.as_ref())
                 .and_then(|f| f.path.clone())
                 .unwrap_or_else(|| config.storage.file.path.clone());
-            Some(
-                base.exists() && (is_mount(&base) || is_mount(&base.join(usage))) || config.debug,
-            )
+            Some(base.exists() && (is_mount(&base) || is_mount(&base.join(usage))) || config.debug)
         }
         _ => None,
     }
@@ -287,7 +289,8 @@ async fn buffered_body(request: &mut Request) -> Option<Result<axum::body::Bytes
     }
     let length: usize = match headers.get(CONTENT_LENGTH) {
         Some(value) => value.to_str().ok()?.parse().ok()?,
-        None => 0,
+        None if request.body().is_end_stream() => 0,
+        None => return None,
     };
     if length > ak_api::write::MAX_BODY {
         return None;
@@ -300,19 +303,20 @@ async fn buffered_body(request: &mut Request) -> Option<Result<axum::body::Bytes
     )
 }
 
-/// authentik-rs: net/http `isReplayable`.
+/// Only replay requests with no body and an HTTP safe method.
 fn is_replayable(request: &Request) -> bool {
     let headers = request.headers();
     let empty_body = headers
         .get(CONTENT_LENGTH)
         .is_none_or(|v| v.as_bytes() == b"0")
-        && !headers.contains_key(TRANSFER_ENCODING);
-    let idempotent = matches!(
-        request.method().as_str(),
-        "GET" | "HEAD" | "OPTIONS" | "TRACE"
-    ) || headers.contains_key("idempotency-key")
-        || headers.contains_key("x-idempotency-key");
-    empty_body && idempotent
+        && !headers.contains_key(TRANSFER_ENCODING)
+        && request.body().is_end_stream();
+    // Django handlers do not necessarily deduplicate requests by header.
+    empty_body
+        && matches!(
+            request.method().as_str(),
+            "GET" | "HEAD" | "OPTIONS" | "TRACE"
+        )
 }
 
 /// The connection died before a response arrived (closed idle connection).
@@ -337,13 +341,41 @@ fn is_stale_connection(err: &hyper_util::client::legacy::Error) -> bool {
             return true;
         }
         if let Some(hyper_err) = inner.downcast_ref::<hyper::Error>()
-            && (hyper_err.is_incomplete_message() || hyper_err.is_canceled() || hyper_err.is_closed())
+            && (hyper_err.is_incomplete_message()
+                || hyper_err.is_canceled()
+                || hyper_err.is_closed())
         {
             return true;
         }
         source = inner.source();
     }
     false
+}
+
+/// Replay a safe, bodyless request once if the backend disconnected.
+async fn proxy_request(
+    client: &Client<UnixSocketConnector<PathBuf>, Body>,
+    request: Request,
+) -> std::result::Result<Response<Incoming>, hyper_util::client::legacy::Error> {
+    let replay = is_replayable(&request).then(|| {
+        let mut retry = Request::builder()
+            .method(request.method().clone())
+            .uri(request.uri().clone())
+            .version(request.version());
+        if let Some(headers) = retry.headers_mut() {
+            headers.clone_from(request.headers());
+        }
+        retry
+    });
+    let result = client.request(request).await;
+    if let (Err(err), Some(retry)) = (&result, replay)
+        && is_stale_connection(err)
+        && let Ok(retry) = retry.body(Body::empty())
+    {
+        warn!(?err, "retrying request on a fresh backend connection");
+        return client.request(retry).await;
+    }
+    result
 }
 
 /// authentik-rs: `proxyErrorHandler` for a failed upstream request. Callers
@@ -550,30 +582,7 @@ async fn proxy_to_backend(
         }
     }
 
-    // authentik-rs: Go's transport replays a request whose pooled connection
-    // was closed under it (gunicorn's 2s keep-alive vs. our idle pool) when
-    // the request is replayable: idempotent method or idempotency key, and
-    // no body (`isReplayable` in net/http).
-    let replay = is_replayable(&request).then(|| {
-        let mut retry = Request::builder()
-            .method(request.method().clone())
-            .uri(request.uri().clone())
-            .version(request.version());
-        if let Some(headers) = retry.headers_mut() {
-            headers.clone_from(request.headers());
-        }
-        retry
-    });
-    let mut result = server.client.request(request).await;
-    if let (Err(err), Some(retry)) = (&result, replay)
-        && is_stale_connection(err)
-        && let Ok(retry) = retry.body(Body::empty())
-    {
-        warn!(?err, "retrying request on a fresh backend connection");
-        result = server.client.request(retry).await;
-    }
-
-    match result {
+    match proxy_request(&server.client, request).await {
         Ok(res) if res.status() == StatusCode::SWITCHING_PROTOCOLS => Ok(upgrade_response(
             res,
             &upgrade,
@@ -724,9 +733,23 @@ pub(super) fn build_router(server: &Arc<Server>) -> eyre::Result<Router> {
 
 #[cfg(test)]
 mod tests {
-    use axum::http::Method;
+    use std::time::Duration;
 
-    use super::is_django_http_method;
+    use axum::{
+        body::Body,
+        extract::Request,
+        http::{Method, StatusCode},
+    };
+    use http_body_util::BodyExt as _;
+    use hyper_unix_socket::UnixSocketConnector;
+    use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+    use tokio::{
+        io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufStream},
+        net::{UnixListener, UnixStream},
+        time::timeout,
+    };
+
+    use super::{buffered_body, is_django_http_method, is_replayable, proxy_request};
 
     #[test]
     fn django_http_methods_are_allowed() {
@@ -750,6 +773,124 @@ mod tests {
         assert!(!is_django_http_method(
             &Method::from_bytes(b"PROPFIND").expect("method")
         ));
+    }
+
+    #[tokio::test]
+    async fn requests_with_a_body_and_no_content_length_are_not_replayable() {
+        let mut request = Request::builder()
+            .method(Method::GET)
+            .body(Body::from("test"))
+            .expect("request");
+        assert!(!is_replayable(&request));
+        *request.method_mut() = Method::POST;
+        assert!(buffered_body(&mut request).await.is_none());
+        let body = request.into_body().collect().await.expect("original body");
+        assert_eq!(body.to_bytes().as_ref(), b"test");
+    }
+
+    async fn request_line(socket: &mut BufStream<UnixStream>) -> String {
+        let mut request = String::new();
+        assert_ne!(
+            socket.read_line(&mut request).await.expect("request line"),
+            0
+        );
+        let mut line = String::new();
+        loop {
+            assert_ne!(socket.read_line(&mut line).await.expect("header line"), 0);
+            if line == "\r\n" {
+                break;
+            }
+            line.clear();
+        }
+        request
+    }
+
+    #[tokio::test]
+    async fn retries_a_get_when_a_pooled_backend_connection_closes() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("backend.sock");
+        let listener = UnixListener::bind(&path).expect("test backend");
+        let client = Client::builder(TokioExecutor::new()).build(UnixSocketConnector::new(path));
+        let backend = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("first connection");
+            let mut socket = BufStream::new(socket);
+            assert_eq!(request_line(&mut socket).await, "GET /warm HTTP/1.1\r\n");
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .expect("warm response");
+            socket.flush().await.expect("warm flush");
+            assert_eq!(request_line(&mut socket).await, "GET /read HTTP/1.1\r\n");
+            drop(socket);
+
+            let (socket, _) = listener.accept().await.expect("retry connection");
+            let mut socket = BufStream::new(socket);
+            assert_eq!(request_line(&mut socket).await, "GET /read HTTP/1.1\r\n");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("retry response");
+            socket.flush().await.expect("retry flush");
+        });
+        timeout(Duration::from_secs(5), async {
+            for (path, status) in [("warm", StatusCode::NO_CONTENT), ("read", StatusCode::OK)] {
+                let request = Request::builder()
+                    .uri(format!("http://localhost/{path}"))
+                    .body(Body::empty())
+                    .expect("request");
+                let response = proxy_request(&client, request).await.expect("response");
+                assert_eq!(response.status(), status);
+            }
+            backend.await.expect("backend task");
+        })
+        .await
+        .expect("request deadline");
+    }
+
+    async fn assert_post_not_retried(payload: &'static str, with_key: bool) {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("backend.sock");
+        let listener = UnixListener::bind(&path).expect("test backend");
+        let client = Client::builder(TokioExecutor::new()).build(UnixSocketConnector::new(path));
+        let backend = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("connection");
+            let mut socket = BufStream::new(socket);
+            assert_eq!(request_line(&mut socket).await, "POST /write HTTP/1.1\r\n");
+            let mut body = vec![0; payload.len()];
+            socket.read_exact(&mut body).await.expect("body");
+            assert_eq!(body, payload.as_bytes());
+            listener
+        });
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/write")
+            .header("content-length", payload.len());
+        if with_key {
+            request = request.header("idempotency-key", "fixture-key");
+        }
+        let request = request.body(Body::from(payload)).expect("request");
+        assert!(!is_replayable(&request));
+        timeout(Duration::from_secs(5), async {
+            proxy_request(&client, request)
+                .await
+                .expect_err("the backend closed without a response");
+            let listener = backend.await.expect("backend task");
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .expect_err("no retry connection");
+        })
+        .await
+        .expect("request deadline");
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_a_post_with_a_body() {
+        assert_post_not_retried("test", false).await;
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_an_empty_post_with_an_idempotency_key() {
+        assert_post_not_retried("", true).await;
     }
 }
 

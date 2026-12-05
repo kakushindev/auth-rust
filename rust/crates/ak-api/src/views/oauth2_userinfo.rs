@@ -1,8 +1,8 @@
-//! `UserInfoView` (P2): `GET /application/o/userinfo/`.
+//! `UserInfoView` (P2): `GET` and `POST /application/o/userinfo/`.
 //!
 //! `protected_resource_view(["openid"])`: the access token from
-//! `Authorization: Bearer …` (`^[Bb]earer\s{1}.+$`, then `split()[1]`) or
-//! the `access_token` query parameter; unknown or expired tokens are 401
+//! `Authorization: Bearer …` (`^[Bb]earer\s{1}.+$`, then `split()[1]`), the
+//! `access_token` form field, or the query parameter. Unknown or expired tokens are 401
 //! `invalid_token`, a token without `openid` is 403 `insufficient_scope`,
 //! each an empty `HttpResponse` with `WWW-Authenticate`. A revoked token
 //! writes a `suspicious_request` event, not reproduced: it declines.
@@ -20,10 +20,11 @@ use sqlx::Row as _;
 
 use crate::{
     Answer, Decline,
-    drf::{ApiRequest, Context},
+    drf::{ApiRequest, Context, single_header},
     py::QueryDict,
     pyjson::PyJson,
-    views::oauth2_discovery::cors_headers,
+    views::oauth2_token::token_response,
+    write::form_body,
 };
 
 const OPENID: &str = "38e58da331cc5378d4f269389242aecb80adf30093c405524dc1ab5aab9d452f";
@@ -79,9 +80,9 @@ fn bearer_error(code: &str) -> Answer {
     }
 }
 
-/// `extract_access_token(request)` for a GET.
+/// `extract_access_token(request)`: bearer header, form token, then query.
 fn access_token(req: &ApiRequest<'_>, query: &QueryDict) -> Result<Option<String>, Decline> {
-    if let Some(value) = req.headers.get(header::AUTHORIZATION) {
+    if let Some(value) = single_header(req.headers, header::AUTHORIZATION)? {
         // `request.META` decodes the header as latin-1; only ASCII is
         // reproduced.
         let value = value.to_str().map_err(|_| Decline("authorization bytes"))?;
@@ -101,6 +102,11 @@ fn access_token(req: &ApiRequest<'_>, query: &QueryDict) -> Result<Option<String
                 .map(|t| Some(t.to_owned()))
                 .ok_or(Decline("bearer split"));
         }
+    }
+    if req.method == "POST"
+        && let Some(token) = form_body(req)?.get("access_token")
+    {
+        return Ok(Some(token.to_owned()));
     }
     Ok(query.get("access_token").map(str::to_owned))
 }
@@ -147,7 +153,7 @@ fn merge(base: &mut Vec<(String, PyJson)>, value: Vec<(String, PyJson)>) {
     }
 }
 
-/// `GET /application/o/userinfo/`.
+/// `GET` or `POST /application/o/userinfo/`.
 ///
 /// # Errors
 ///
@@ -251,13 +257,5 @@ pub async fn userinfo(
             None => claims.push(("nonce".to_owned(), PyJson::Str(nonce))),
         }
     }
-    let mut headers = crate::drf::view_headers();
-    headers.push(("cache-control", "no-store".to_owned()));
-    headers.push(("pragma", "no-cache".to_owned()));
-    cors_headers(req, &redirect_uris, &mut headers)?;
-    Ok(Answer {
-        status: 200,
-        headers,
-        body: PyJson::Object(claims).dumps().into_bytes(),
-    })
+    token_response(req, &redirect_uris, 200, claims)
 }

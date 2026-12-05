@@ -52,7 +52,11 @@ fn py_isspace(c: char) -> bool {
 }
 
 /// `hmac.compare_digest` on two `str`s.
-fn compare_digest(a: &str, b: &str) -> Result<bool, Error> {
+///
+/// # Errors
+///
+/// [`Error::Python`] for non-ASCII values, as in `CPython`.
+pub fn compare_digest(a: &str, b: &str) -> Result<bool, Error> {
     if !a.is_ascii() || !b.is_ascii() {
         return Err(Error::Python("TypeError"));
     }

@@ -191,14 +191,16 @@ def take_changes(container):
     return kept
 
 
-def request(base, method, path, token, body, content_type):
+def request(base, method, path, token, body, content_type, *, authorization=None):
     data = None
     headers = {"Accept": "application/json", "Host": HOST}
     if body is not None:
         data = body if isinstance(body, bytes) else json.dumps(body).encode()
         headers["Content-Type"] = content_type
     req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
-    if token:
+    if authorization:
+        req.add_header("Authorization", authorization)
+    elif token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
         resp = urllib.request.urlopen(req, timeout=60)
@@ -511,6 +513,7 @@ def groups():
         "tokens": token_cases(),
         "users": user_cases(),
         "certificates": certificate_cases(),
+        "oauth2_codes": oauth2_code_cases(),
     }
 
 
@@ -1586,12 +1589,274 @@ def token_cases():
     ]
 
 
+OAUTH_CODE_PATH = "/application/o/token/"
+OAUTH_CODE_TABLE = "authentik_providers_oauth2_authorizationcode"
+OAUTH_ACCESS_TABLE = "authentik_providers_oauth2_accesstoken"
+OAUTH_CLIENT = "p2-code-s256"
+OAUTH_OTHER_CLIENT = "p2-code-other"
+OAUTH_KEY_PREFIX = "batch42-fixture-only-hs256-"
+OAUTH_KEY = OAUTH_KEY_PREFIX + OAUTH_CLIENT
+OAUTH_BASIC_VALUE = base64.b64encode(f"{OAUTH_CLIENT}:{OAUTH_KEY}".encode("ascii")).decode("ascii")
+OAUTH_BASIC_CASE = "oauth2 code Basic plain exchange"
+OAUTH_CODE = "p2-fixture-authorization-code-s256"
+OAUTH_EXPIRED_CODE = "p2-fixture-authorization-code-expired"
+OAUTH_PLAIN_CODE = "p2-fixture-authorization-code-plain"
+OAUTH_REDIRECT = "https://p2-rp.example.test/cb"
+OAUTH_BAD_REDIRECT = "https://p2-rp.example.test/wrong"
+OAUTH_VERIFIER = "p2-fixture-s256-verifier-abcdefghijklmnopqrstuvwxyz"
+OAUTH_PLAIN_VERIFIER = "p2-fixture-plain-verifier-abcdefghijklmnopqrstuvwxyz"
+OAUTH_SCOPE = "openid email"
+OAUTH_NONCE = "p2-fixture-nonce"
+OAUTH_AUTH_TIME = datetime.datetime(2025, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc)
+OAUTH_LIFETIME = datetime.timedelta(hours=1)
+OAUTH_CODE_CASES = {
+    "oauth2 code S256 mismatch": ("invalid_grant", {"code_verifier": "x" + OAUTH_VERIFIER[1:]}),
+    "oauth2 code S256 verifier missing": ("invalid_grant", {"code_verifier": None}),
+    "oauth2 code expired": ("invalid_grant", {"code": OAUTH_EXPIRED_CODE}),
+    "oauth2 code wrong provider": ("invalid_grant", {"client_id": OAUTH_OTHER_CLIENT}),
+    "oauth2 code strict redirect mismatch": ("invalid_client", {"redirect_uri": OAUTH_BAD_REDIRECT}),
+    "oauth2 code S256 exchange": (None, {}),
+    "oauth2 code replay": ("invalid_grant", {}),
+    OAUTH_BASIC_CASE: (None, {"code": OAUTH_PLAIN_CODE, "code_verifier": OAUTH_PLAIN_VERIFIER}),
+}
+OAUTH_CODE_ERRORS = {
+    "invalid_grant": (
+        "The provided authorization grant or refresh token is invalid, expired, revoked, "
+        "does not match the redirection URI used in the authorization request, or was issued to another client"
+    ),
+    "invalid_client": (
+        "Client authentication failed (e.g., unknown client, no client authentication "
+        "included, or unsupported authentication method)"
+    ),
+}
+
+
+def oauth2_code_cases():
+    cases = []
+    for name, (_, overrides) in OAUTH_CODE_CASES.items():
+        form = {
+            "grant_type": "authorization_code", "client_id": OAUTH_CLIENT,
+            "redirect_uri": OAUTH_REDIRECT, "code": OAUTH_CODE, "code_verifier": OAUTH_VERIFIER,
+            **overrides,
+        }
+        if name == OAUTH_BASIC_CASE:
+            del form["client_id"]
+        else:
+            form["client_secret"] = OAUTH_KEY_PREFIX + form["client_id"]
+        body = urllib.parse.urlencode({k: v for k, v in form.items() if v is not None}).encode("ascii")
+        cases.append((name, "POST", OAUTH_CODE_PATH, None, body, "application/x-www-form-urlencoded"))
+    return cases
+
+
+def oauth_b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def oauth_code_fixture(db):
+    # Check the disposable key by equality without selecting its value.
+    providers = json.loads(psql(db, f"""
+        SELECT coalesce(json_object_agg(p.client_id, p.provider_ptr_id), '{{}}'::json)
+        FROM authentik_providers_oauth2_oauth2provider p
+        JOIN authentik_core_application a ON a.provider_id = p.provider_ptr_id
+        WHERE p.client_id IN ('{OAUTH_CLIENT}', '{OAUTH_OTHER_CLIENT}') AND a.slug = p.client_id
+          AND p.client_secret = '{OAUTH_KEY_PREFIX}' || p.client_id AND p.client_type = 'confidential'
+          AND p.issuer_mode = 'per_provider' AND p.sub_mode = 'user_id'
+          AND NOT p.include_claims_in_id_token AND p.access_token_validity = 'hours=1'
+          AND p.signing_key_id IS NULL AND p.encryption_key_id IS NULL
+          AND p._redirect_uris = '[{{"matching_mode":"strict","url":"{OAUTH_REDIRECT}"}}]'::jsonb;
+    """))
+    assert set(providers) == {OAUTH_CLIENT, OAUTH_OTHER_CLIENT}, f"{db}: missing or ineligible Batch 42 providers"
+    codes = json.loads(psql(db, f"""
+        SELECT coalesce(json_object_agg(c.code, to_jsonb(c)), '{{}}'::json) FROM {OAUTH_CODE_TABLE} c
+        JOIN authentik_core_user u ON u.id = c.user_id
+        WHERE c.code IN ('{OAUTH_CODE}', '{OAUTH_EXPIRED_CODE}', '{OAUTH_PLAIN_CODE}')
+          AND c.provider_id = {providers[OAUTH_CLIENT]}
+          AND u.username = 'm6-none' AND u.is_active AND c.session_id IS NULL AND c.expiring AND NOT c.revoked
+          AND CASE WHEN c.code = '{OAUTH_EXPIRED_CODE}' THEN c.expires < clock_timestamp()
+                   ELSE c.expires > clock_timestamp() END;
+    """))
+    s256_challenge = oauth_b64url(hashlib.sha256(OAUTH_VERIFIER.encode("ascii")).digest())
+    expected_challenges = {
+        OAUTH_CODE: ("S256", s256_challenge),
+        OAUTH_EXPIRED_CODE: ("S256", s256_challenge),
+        OAUTH_PLAIN_CODE: ("plain", OAUTH_PLAIN_VERIFIER),
+    }
+    assert codes.keys() == expected_challenges.keys(), f"{db}: missing or ineligible Batch 42 codes"
+    for key, (method, challenge) in expected_challenges.items():
+        code = codes[key]
+        assert (code["_scope"], code["nonce"], code["code_challenge_method"], code["code_challenge"],
+                datetime.datetime.fromisoformat(code["auth_time"])) == (
+            OAUTH_SCOPE, OAUTH_NONCE, method, challenge, OAUTH_AUTH_TIME,
+        ), f"{db}: unexpected Batch 42 authorization code data"
+    return codes
+
+
+OAUTH_JWT_RE = re.compile(r"[\w-]+\.[\w-]+\.[\w-]+", re.ASCII)
+
+
+def oauth_hs256_claims(token):
+    def decode(part):
+        return json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+
+    if not isinstance(token, str) or not OAUTH_JWT_RE.fullmatch(token):
+        raise ValueError("expected compact JWT")
+    header, payload, signature = token.split(".")
+    expected = hmac.digest(OAUTH_KEY.encode("ascii"), f"{header}.{payload}".encode("ascii"), "sha256")
+    if not hmac.compare_digest(signature, oauth_b64url(expected)):
+        raise ValueError("invalid HS256 signature")
+    claims = decode(payload)
+    if decode(header) != {"alg": "HS256", "typ": "JWT"} or not isinstance(claims, dict):
+        raise ValueError("unexpected JWT header or claims")
+    return claims
+
+
+def oauth_redirect_audit_errors(changes, request_id, provider_id):
+    tables = ("authentik_events_event", "authentik_tasks_task", "authentik_tasks_tasklog")
+    if ([(c["tbl"], c["op"]) for c in changes] != [(table, "INSERT") for table in tables]
+            or any(c["old"] is not None or c["new"] is None for c in changes)):
+        return ["expected only the redirect audit INSERT, dispatch task INSERT and task log INSERT"]
+    event, task, log = (c["new"] for c in changes)
+    context = event["context"]
+    http = context.get("http_request", {})
+    provider = {"app": "authentik_providers_oauth2", "model_name": "oauth2provider",
+                "pk": provider_id, "name": OAUTH_CLIENT}
+    errors = []
+    if (event["action"] != "configuration_error"
+            or context.get("message") != "Invalid redirect URI used by provider"
+            or context.get("provider") != provider or context.get("redirect_uri") != OAUTH_BAD_REDIRECT
+            or context.get("expected") != [{"matching_mode": "strict", "url": OAUTH_REDIRECT}]
+            or (http.get("method"), http.get("path"), http.get("request_id")) != ("POST", OAUTH_CODE_PATH, request_id)):
+        errors.append("wrong strict redirect audit event")
+    event_arg = f"uuid:{uuid.UUID(event['event_uuid'])}"
+    if (task["actor_name"] != "authentik.events.tasks.event_trigger_dispatch"
+            or not any(isinstance(op, list) and op[1] == event_arg for op in task["message"] or [])):
+        errors.append("redirect audit dispatch does not reference its event")
+    if (log["task_id"], log["event"], log["log_level"]) != (task["message_id"], "Task has been queued", "info"):
+        errors.append("wrong redirect audit task log")
+    return errors
+
+
+def oauth_code_outcome(response, changes, expected_error, code, start, end):
+    actual_status, headers, payload = response
+    errors = []
+
+    def check(ok, message):
+        if not ok:
+            errors.append(message)
+
+    check(actual_status == (400 if expected_error else 200), "unexpected OAuth status")
+    check(isinstance(payload, dict), "expected OAuth JSON object")
+    payload = payload if isinstance(payload, dict) else {}
+    fields = {"access_token", "id_token", "refresh_token", "token", "_id_token"}
+    rows = [payload] + [row for change in changes for row in (change["old"], change["new"]) if row]
+    credentials = {row[k] for row in rows for k in fields if isinstance(row.get(k), str) and row[k]}
+    credentials.update((OAUTH_KEY, OAUTH_KEY_PREFIX + OAUTH_OTHER_CLIENT, OAUTH_BASIC_VALUE,
+                        OAUTH_PLAIN_CODE, OAUTH_PLAIN_VERIFIER))
+
+    def redact(value):
+        if isinstance(value, dict):
+            return {redact(k): "<redacted>" if k in fields else redact(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [redact(v) for v in value]
+        if isinstance(value, str):
+            for credential in credentials:
+                if value == credential or len(credential) >= 16:
+                    value = value.replace(credential, "<redacted>")
+            return value
+        return value
+
+    safe_payload, safe_changes = redact(payload), redact(changes)
+    safe_response = [actual_status, redact(headers), safe_payload]
+    if expected_error:
+        check(set(payload) == {"error", "error_description", "request_id"}
+              and payload.get("error") == expected_error
+              and payload.get("error_description") == OAUTH_CODE_ERRORS[expected_error],
+              f"expected exact {expected_error} response")
+        request_id = payload.get("request_id")
+        valid_id = isinstance(request_id, str) and re.fullmatch(r"[0-9a-f]{32}", request_id)
+        check(valid_id, "invalid OAuth request_id")
+        if valid_id:
+            safe_payload["request_id"] = "<request id>"
+        if expected_error == "invalid_client":
+            errors.extend(oauth_redirect_audit_errors(changes, request_id, code["provider_id"]))
+        else:
+            check(not changes, "OAuth rejection wrote rows")
+        return safe_response, safe_changes, errors
+
+    check(set(payload) == {"access_token", "id_token", "scope", "token_type", "expires_in"}
+          and payload.get("scope") == OAUTH_SCOPE and payload.get("token_type") == "Bearer"
+          and type(payload.get("expires_in")) is int and payload["expires_in"] == 3600,
+          "unexpected OAuth success response fields")
+    claims = {}
+    for field in ("access_token", "id_token"):
+        try:
+            claims[field] = oauth_hs256_claims(payload.get(field))
+        except ValueError:
+            errors.append(f"invalid HS256 {field}")
+    expected_ops = [(OAUTH_ACCESS_TABLE, "INSERT"), (OAUTH_CODE_TABLE, "DELETE")]
+    if [(c["tbl"], c["op"]) for c in changes] != expected_ops:
+        errors.append("expected only AccessToken INSERT then AuthorizationCode DELETE")
+        return safe_response, safe_changes, errors
+    row = changes[0]["new"]
+    check(changes[0]["old"] is None and changes[1]["old"] == code and changes[1]["new"] is None,
+          "wrong authorization code deleted")
+    check(row.get("token") == payload.get("access_token") and bool(row.get("token")),
+          "stored access token differs from response")
+    check(all(row.get(k) == code[k] for k in ("provider_id", "user_id", "auth_time", "_scope", "session_id"))
+          and row.get("expiring") is True and row.get("revoked") is False,
+          "wrong persisted access token grant fields")
+    try:
+        expiry = datetime.datetime.fromisoformat(row["expires"])
+        valid_expiry = start <= expiry - OAUTH_LIFETIME <= end
+        exp = int(expiry.timestamp())
+    except (KeyError, TypeError, ValueError):
+        valid_expiry, exp = False, None
+    check(valid_expiry, "stored access token expiry outside request time plus one hour")
+    if valid_expiry:
+        safe_changes[0]["new"]["expires"] = "<issued + 1h>"
+    if len(claims) != 2:
+        return safe_response, safe_changes, errors
+
+    id_claims, access_claims = claims["id_token"], claims["access_token"]
+    iat, jti, uid = id_claims.get("iat"), id_claims.get("jti"), access_claims.get("uid")
+    check(type(iat) is int and int(start.timestamp()) <= iat <= int(end.timestamp()), "invalid JWT iat")
+    check(all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9]{40}", v) for v in (jti, uid))
+          and jti != uid, "invalid JWT jti or uid")
+    shared = {
+        "iss": f"http://{HOST}/application/o/{OAUTH_CLIENT}/", "sub": str(code["user_id"]),
+        "aud": OAUTH_CLIENT, "exp": exp, "iat": iat, "auth_time": int(OAUTH_AUTH_TIME.timestamp()),
+        "acr": "goauthentik.io/providers/oauth2/default", "nonce": OAUTH_NONCE, "jti": jti,
+    }
+    check(id_claims == shared and type(id_claims.get("exp")) is int, "wrong ID token claims")
+    check(access_claims == {**shared, "azp": OAUTH_CLIENT, "uid": uid, "scope": OAUTH_SCOPE}
+          and type(access_claims.get("exp")) is int and type(access_claims.get("iat")) is int,
+          "wrong access token claims")
+    stored_expected = {**shared, "amr": None, "c_hash": None, "at_hash": None, "sid": None, "claims": {}}
+    try:
+        stored = json.loads(row["_id_token"])
+    except (KeyError, TypeError, ValueError):
+        stored = None
+    check(stored == stored_expected and type(stored["exp"]) is int and type(stored["iat"]) is int,
+          "wrong stored _id_token claims")
+    if not errors:
+        normalized = {**shared, "iat": "<issued at>", "exp": "<issued + 1h>", "jti": "<generated jti>"}
+        safe_payload["id_token"] = normalized
+        safe_payload["access_token"] = {**normalized, "azp": OAUTH_CLIENT, "uid": "<generated uid>", "scope": OAUTH_SCOPE}
+        safe_changes[0]["new"]["_id_token"] = {**stored_expected, **normalized}
+    return safe_response, safe_changes, errors
+
+
 def self_test(results):
     """A seeded difference in a case's response or changes must be found;
     otherwise the comparison proves nothing and the run is void."""
     probe = next((r for r in results if r["bucket"] == "equal" and len(r["cand"]["changes"]) >= 2), None) or next(
         (r for r in results if r["bucket"] == "equal" and r["cand"]["changes"]), None
     )
+    if probe is None:
+        # The coverage RED can have matching data even though Rust declined.
+        probe = next((r for r in results if r["case"] in OAUTH_CODE_CASES and r["cand"]["changes"]
+                      and r["cand"]["changes"] == r["ref"]["changes"]
+                      and r["cand"]["response"] == r["ref"]["response"]), None)
     if probe is None:
         sys.exit("write differential self-test: no case with changes to seed")
     cand = probe["cand"]
@@ -1642,12 +1907,16 @@ def main():
         fixture_hashes = pool.map(token_fixture_hashes, (db for _, db in STACKS.values()))
         token_norm = {name: TokenNormalizer(norm[name], length, duration, hashes, report_secret)
                       for name, hashes in zip(STACKS, fixture_hashes)}
+    oauth_codes = dict(zip(STACKS, pool.map(oauth_code_fixture, (db for _, db in STACKS.values())))) \
+        if "oauth2_codes" in chosen else {}
     results, buckets, served = [], {}, 0
     cases = (case for group in chosen for case in all_groups[group])
     for index, (name, method, path, token, body, ctype) in enumerate(cases, start=1):
         for normalizer in norm.values():
             normalizer.begin_case(index)
         token_case = path.startswith(TOKEN_PATH)
+        oauth_code_case = OAUTH_CODE_CASES.get(name)
+        oauth_django = oauth_code_case is not None and oauth_code_case[0] == "invalid_client"
         user_create = USER_CREATE_CASES.get(name)
         user_role_write = USER_ROLE_WRITE_CASES.get(name)
 
@@ -1682,10 +1951,13 @@ def main():
                 seed_certificate_legacy(db)
             take_changes(db)
             since = time.time() - 2
-            start = token_clock(db) if token_case else None
+            start = token_clock(db) if token_case or oauth_code_case else None
             try:
-                status, headers, payload = request(base, method, resolved, token, resolved_body, ctype)
-                end = token_clock(db) if token_case else None
+                authorization = f"Basic {OAUTH_BASIC_VALUE}" if name == OAUTH_BASIC_CASE else None
+                status, headers, payload = request(
+                    base, method, resolved, token, resolved_body, ctype, authorization=authorization,
+                )
+                end = token_clock(db) if token_case or oauth_code_case else None
                 changes = take_changes(db)
             finally:
                 if grant_ids:
@@ -1731,9 +2003,18 @@ def main():
             response = [status, headers, payload]
             if path.startswith(CERTIFICATE_PATH):
                 normalize_certificate_outcome(payload, changes, certificate_times[stack], since, report_secret)
+            oauth_errors = []
             if token_case:
                 identifier = body.get("identifier") if method == "POST" else path[len(TOKEN_PATH):].rstrip("/")
                 response, changes = token_norm[stack].outcome(method, identifier, response, changes, start, end, since)
+            elif oauth_code_case:
+                expected_error, overrides = oauth_code_case
+                expected_code = oauth_codes[stack][overrides.get("code", OAUTH_CODE)]
+                response, changes, oauth_errors = oauth_code_outcome(
+                    response, changes, expected_error, expected_code, start, end,
+                )
+                if oauth_django:
+                    changes = norm[stack].walk(changes, since)
             else:
                 response, changes = norm[stack].walk(response, since), norm[stack].walk(changes, since)
             result = {"rust": rust, "response": response, "changes": changes}
@@ -1749,6 +2030,10 @@ def main():
                 result["rust_route"] = trace
             if user_errors:
                 result["user_invariants"] = user_errors
+            if oauth_code_case:
+                result["rust_route"] = trace
+                if oauth_errors:
+                    result["oauth_code_invariants"] = oauth_errors
             return result
 
         # The stacks run each case at once; each still sees every case in
@@ -1820,6 +2105,21 @@ def main():
         if any("user_invariants" in result for result in out.values()):
             diffs.append("User write invariant")
             bucket = "different"
+        if oauth_code_case:
+            if oauth_code_case[0] is None:
+                expected_trace, route_error = [], "expected Django token issuance"
+            elif oauth_django:
+                expected_trace, route_error = [], "expected Django redirect fallback"
+            else:
+                expected_trace, route_error = ["oauth2_token"], "expected X-Authentik-Rs: oauth2_token"
+            if out["cand"]["rust_route"] != expected_trace:
+                diffs.append(route_error)
+            if any("oauth_code_invariants" in result for result in out.values()):
+                diffs.append("OAuth authorization code invariant")
+            if noise:
+                diffs.append("Django references differ after OAuth normalization")
+            if diffs:
+                bucket = "different"
         buckets[bucket] = buckets.get(bucket, 0) + 1
         served += out["cand"]["rust"]
         results.append({"case": name, "bucket": bucket, "diffs": diffs, "rust": out["cand"]["rust"], **out})

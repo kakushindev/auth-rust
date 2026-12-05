@@ -15,11 +15,43 @@ use sqlx::PgConnection;
 
 use crate::{
     Answer, Decline,
-    drf::{ApiRequest, Context, Tenant, User},
+    drf::{ApiRequest, Context, Tenant, User, single_header},
+    py::QueryDict,
 };
 
 /// `DATA_UPLOAD_MAX_MEMORY_SIZE`: bodies above it stay with Django.
 pub const MAX_BODY: usize = 2_621_440;
+
+/// Django's UTF-8 URL-encoded `request.POST`. Other formats stay on Django.
+pub(crate) fn form_body(req: &ApiRequest<'_>) -> Result<QueryDict, Decline> {
+    if let Some(content_type) = single_header(req.headers, header::CONTENT_TYPE)? {
+        let mut parts = content_type
+            .to_str()
+            .map_err(|_| Decline("form content type bytes"))?
+            .split(';');
+        if !parts.next().is_some_and(|part| {
+            part.trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        }) {
+            return Err(Decline("form content type"));
+        }
+        for part in parts {
+            let Some((name, value)) = part.split_once('=') else {
+                return Err(Decline("form content type parameter"));
+            };
+            let value = value.trim();
+            if !name.trim().eq_ignore_ascii_case("charset")
+                || !(value.eq_ignore_ascii_case("utf-8") || value.eq_ignore_ascii_case("\"utf-8\""))
+            {
+                return Err(Decline("form content type parameter"));
+            }
+        }
+    } else if !req.body.is_empty() {
+        return Err(Decline("form content type"));
+    }
+    let body = std::str::from_utf8(req.body).map_err(|_| Decline("form encoding"))?;
+    QueryDict::parse(body).map_err(|_| Decline("too many form fields"))
+}
 
 fn db(_: sqlx::Error) -> Decline {
     Decline("database error")

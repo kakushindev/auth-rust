@@ -2,6 +2,38 @@
 
 Durable resume point for the authentik → Rust rewrite. Update at the end of every batch.
 
+## Active priority — 2026-12-01
+
+Resume here on `m8-writes` at `75b8eb8`. The [production-first order](docs/MIGRATION_PLAN.md#production-first-order-decided-2026-11-30) (blob `5f34bd0`) supersedes the next actions in the historical entries below.
+
+### Batch 43 — Refresh-token validation
+
+- Rust rejects refresh tokens that are unknown for the requesting provider or already expired. Still-live tokens go to Django for rotation or revocation audit. OAuth parsing also leaves duplicate Authorization and Content-Type headers to Django.
+- **VERIFIED.** Candidate `370a388866e34a1f` matched all 702 API cases and passed all 512 write cases (508 equal + four reference variations), 38 API unit tests, strict Clippy, session, logout and all three schema guards. All 444 captured inputs match the live checkout. Red baseline `6fd39be9815cec0b` failed the three expected refresh coverage checks, and `559c3900ef3297a6` failed both duplicate-header assertions. The final run verified both Django-issued successful exchanges, native PKCE, expiry, provider and replay rejections, and the strict-redirect audit fallback. Reports and manifests are in `rust/target/m8-jobs/370a388866e34a1f/`.
+
+### Batch 42 — Authorization-code validation
+
+- Rust accepts canonical Basic OAuth client credentials and URL-encoded form credentials. It validates codes for matching strict HTTPS redirects, including expiration, provider matching and PKCE. Redirect mismatches and unsupported forms go through Django so the existing audit behavior is preserved. Django remains the sole issuer for successful exchanges.
+- Baselines `72949e94c14d0a38` and `4404a04344cb3f07` confirmed the expected missing Basic and authorization-code Rust routes. Issuance prototype `bcdac21c05e4017b` passed differential checks and was removed from the active code after review. A Rust row lock cannot coordinate with Django's unlocked read of the same code, so mixed Rust/Django issuance can consume a grant twice. The candidate image keeps its Django backend identical to the pinned reference.
+- **VERIFIED.** `1707642f5d523187` passed 699 OIDC cases, 512 write cases (508 equal + four reference variations), 36 API unit tests and strict Clippy. Its authorization-code cases verify native failures, both successful Django exchanges, HS256 signatures, persisted token data, sequential replay rejection and the redirect-mismatch audit. Reports are in `rust/target/m8-jobs/`.
+
+### Batch 41 — UserInfo POST and proxy replay
+
+- **VERIFIED TARGETED.** Candidate `ea5e4181ac066916` restored the `brands/current` route assertion (35 unit tests passed) and matched 686 OIDC cases, including the new UserInfo form POST and preflight cases. Baseline `8c344105725db660` had the 11 expected Rust POST coverage failures. The new POST observes bearer → form → query precedence. It leaves OPTIONS, session-cookie writes, unsupported forms, revoked-token audit and custom mappings to Django.
+- **VERIFIED FULL GATE.** Candidate `7304cbd50f0b9151` passed at 12 jobs and two Gunicorn workers. Reads had 17,612 equal and three reference variations of 17,615. Writes had 500 equal and four reference variations of 504. Session, logout and all three schema checks passed. The proxy logged one backend retry with zero 502s in the differential. Four server tests passed, including replay of a GET after the pooled Unix socket closes and no replay of a POST with a body. This full candidate predates the review corrections and TokenView changes below.
+- **REVIEW CORRECTIONS.** Rust OIDC routes check the request's tenant before using the public-schema pool. The proxy keeps requests with a body and no `Content-Length` on Django with their body intact. Replay is restricted to bodyless safe methods. Django handlers do not necessarily deduplicate `Idempotency-Key`. Red baselines `4978b63d07da1837` and `f34f92a0275a8d81` confirm the two body/replay defects.
+- **TOKEN ADMISSION.** Rust handles early errors for form-based requests. Successful grants and Basic authentication still use Django. Baseline `6576b6f84b6d68ed` confirmed exactly seven expected Rust route failures with identical HTTP responses. Candidate `b6ea7ee4a9320a4e` passed all 697 targeted OIDC cases (including 11 token cases), 36 API unit tests, strict Clippy and the User write regression (66 equal + one reference variation of 67).
+- **VERIFIED.** Final combined gate `b6ea7ee4a9320a4e-r2` reused the exact tested binary at 12 concurrent jobs. All 1,707 affected API cases matched. All write groups passed (500 equal + four reference variations out of 504), as did session, logout and three schema checks. The previous snapshot `111b53cc4b42c8ef` passed six server tests and observed a standalone event-dispatch task and task-log insert only on the first Django reference in a 400 validation case. The repeat used the same write assertions. The two Rust files changed since that socket-test snapshot differ only by a documentation backtick and a private error method taking its unit enum by value. All 443 inputs match the live checkout. Job manifests and raw logs are in `rust/target/m8-jobs/`.
+
+- **P0 / M8 closed.** Commit `daafe5d` records the full gate for the ported writes. Remaining admin CRUD, including explicit User `groups`, PUT, deactivation and DELETE, belongs to P8.
+- **P1 page-load reads landed.** Commit `813a538` records 16,925 equal reads and three reference variations out of 16,929, plus the original 502 on a Django-served request. See the follow-up evidence above and [proxy compatibility](docs/COMPATIBILITY_REPORT.md#not-verified--open).
+- **P2 is active.** `userinfo` GET landed in `75b8eb8`. Batch 41 adds form POST. OPTIONS and unsupported OAuth inputs stay on Django. Introspection and revocation still use Django.
+
+### Next action
+
+1. Establish one shared consumption mechanism between Rust and Django before enabling native authorization-code issuance. Verify it on the candidate with concurrent calls, then include session-backed grants and managed claim mappings in the successful-exchange differential.
+2. Port refresh and client-credentials issuance, then introspection and revocation. Keep custom mappings under the P2 fallback until M9b and run the full P2 gate before P3 interactive login. The production delivery order remains governed by R5 and the open R6 decision.
+
 ## Batch 40 — 2026-11-30
 
 - **User role PATCH.** Rust handles a superuser's role changes to another active user. The through-table writes follow CPython UUID set order, with Django's audit events before removal and addition. Create with roles, self, inactive and delegated mutations, filtered mutations and PUT use Django.

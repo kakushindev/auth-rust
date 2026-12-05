@@ -250,7 +250,8 @@ for slug, key, enc, issuer, scope_names, uris in [
 # for each branch of `protected_resource_view` and the claims.
 import json as _json  # noqa: E402
 
-from authentik.providers.oauth2.models import AccessToken  # noqa: E402
+from authentik.providers.oauth2.id_token import IDToken  # noqa: E402
+from authentik.providers.oauth2.models import AccessToken, RefreshToken  # noqa: E402
 
 oidc = {p.name.removeprefix("m8-oidc-"): p for p in OAuth2Provider.objects.filter(name__startswith="m8-oidc-")}
 future, past = now() + timedelta(days=3650), now() - timedelta(days=1)
@@ -270,6 +271,63 @@ for token, slug, username, scope, extra, id_token in [
         provider=oidc[slug], user=User.objects.get(username=username), token=token, _scope=scope,
         auth_time=now(), expires=extra.get("expires", future), expiring=extra.get("expiring", True),
         revoked=extra.get("revoked", False), _id_token=_json.dumps(id_token),
+    )
+
+# Batch 43: rejected refresh grants. Revocation is checked only after expiry.
+refresh_provider = oidc["rsa"]
+refresh_user = User.objects.get(username="m6-none")
+refresh_auth_time = past - timedelta(days=1)
+for suffix, expiry, revoked in (("expired", past, False), ("revoked", future, True)):
+    refresh_token = RefreshToken(
+        token=f"p2-fixture-refresh-{suffix}", provider=refresh_provider, user=refresh_user,
+        _scope="openid offline_access", auth_time=refresh_auth_time, session=None,
+        expires=expiry, expiring=True, revoked=revoked,
+    )
+    refresh_token.id_token = IDToken(
+        iss="http://authentik.test/application/o/m8-oidc-rsa/", sub=refresh_user.uid,
+        aud=refresh_provider.client_id, exp=int(expiry.timestamp()),
+        iat=int(refresh_auth_time.timestamp()), auth_time=int(refresh_auth_time.timestamp()),
+    )
+    refresh_token.save()
+
+# Batch 42: disposable confidential clients and sessionless S256/plain codes.
+from datetime import UTC, datetime  # noqa: E402
+
+from authentik.common.oauth.constants import SubModes  # noqa: E402
+from authentik.providers.oauth2.models import AuthorizationCode, ClientTypes  # noqa: E402
+from authentik.providers.oauth2.utils import pkce_s256_challenge  # noqa: E402
+
+code_mappings = [
+    ScopeMapping.objects.get(managed=f"goauthentik.io/providers/oauth2/scope-{scope}")
+    for scope in ("openid", "email")
+]
+code_providers = {}
+for code_client in ("p2-code-s256", "p2-code-other"):
+    code_provider = OAuth2Provider(
+        name=code_client, client_id=code_client,
+        client_secret=f"batch42-fixture-only-hs256-{code_client}",
+        client_type=ClientTypes.CONFIDENTIAL, authorization_flow=authz_flow, invalidation_flow=inval_flow,
+        issuer_mode=IssuerMode.PER_PROVIDER, sub_mode=SubModes.USER_ID,
+        include_claims_in_id_token=False, access_token_validity="hours=1",
+        signing_key=None, encryption_key=None,
+    )
+    code_provider.redirect_uris = [RedirectURI(RedirectURIMatchingMode.STRICT, "https://p2-rp.example.test/cb")]
+    code_provider.save()
+    code_provider.property_mappings.set(code_mappings)
+    Application.objects.create(name=code_client, slug=code_client, provider=code_provider)
+    code_providers[code_client] = code_provider
+code_user = User.objects.get(username="m6-none")
+s256_challenge = pkce_s256_challenge("p2-fixture-s256-verifier-abcdefghijklmnopqrstuvwxyz")
+for suffix, expiry, method, challenge in (
+    ("s256", future, "S256", s256_challenge),
+    ("expired", past, "S256", s256_challenge),
+    ("plain", future, "plain", "p2-fixture-plain-verifier-abcdefghijklmnopqrstuvwxyz"),
+):
+    AuthorizationCode.objects.create(
+        code=f"p2-fixture-authorization-code-{suffix}", provider=code_providers["p2-code-s256"],
+        user=code_user, session=None, _scope="openid email",
+        nonce="p2-fixture-nonce", auth_time=datetime(2025, 1, 2, 3, 4, 5, tzinfo=UTC),
+        expires=expiry, code_challenge_method=method, code_challenge=challenge,
     )
 transaction.commit()
 print(f"[populate] tokens for {len(subjects)} subjects")

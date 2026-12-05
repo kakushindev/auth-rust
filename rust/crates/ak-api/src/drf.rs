@@ -89,6 +89,20 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &header::HeaderName) -> Option<&
     headers.get(name)?.to_str().ok()
 }
 
+/// Leave ambiguous headers to the backend's own HTTP parsing rules.
+pub(crate) fn single_header(
+    headers: &HeaderMap,
+    name: header::HeaderName,
+) -> Result<Option<&http::HeaderValue>, Decline> {
+    let values = headers.get_all(name);
+    let mut values = values.iter();
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(Decline("duplicate request header"));
+    }
+    Ok(first)
+}
+
 /// Whether the request carries `authentik_session`.
 pub(crate) fn has_session_cookie(headers: &HeaderMap) -> bool {
     has_cookie(headers, ak_auth::session::SESSION_COOKIE_NAME)
