@@ -6,6 +6,16 @@ Durable resume point for the authentik → Rust rewrite. Update at the end of ev
 
 Resume here on `m8-writes` (pushed to `main`). The [production-first order](docs/MIGRATION_PLAN.md#production-first-order-decided-2026-11-30) (blob `5f34bd0`) supersedes the next actions in the historical entries below.
 
+### Batch 45 — P2 gate and OIDC preflight
+
+- `TokenView` and `UserInfoView` answer their own `OPTIONS` in Rust: `TokenResponse({})`, then `cors_allow`, which admits any origin on a preflight, echoes `Access-Control-Request-Headers` and allows `GET, POST, OPTIONS`.
+- **VERIFIED FULL GATE** with binary `531a738`, at 12 jobs:
+  - Reads: 17,645 equal + 3 nondeterministic of 17,648, 0 different.
+  - Writes: 521 equal + 5 nondeterministic of 526. The fifth is `user delete`: creation timestamps of a user an earlier case created differ between the two Django references as well.
+  - Session, logout and the three schema guards passed.
+- The preflight change came after the gate. The OIDC read differential ran with it: 723/723 equal (userinfo 134 and token 14 served by Rust).
+- **P2 is closed except `client_credentials`/`password`.** Those grants need the policy engine, `update_or_create` of the service user and a LOGIN event, so they move to P3 with the engine.
+
 ### Batch 44 — Native token issuance, introspection and revocation
 
 - Rust now issues tokens itself. The shared code is in `views/oauth2_issue.rs`: HS256/RS256/ES* signing, `IDToken.new` with every `sub_mode`, managed-mapping claims, session `sid` and login-event `amr`.
@@ -46,7 +56,8 @@ Resume here on `m8-writes` (pushed to `main`). The [production-first order](docs
 ### Next action
 
 1. Done in batch 44: native code and refresh issuance with row-locked consumption.
-2. Done in batch 44: introspection and revocation. Next: run the full P2 gate (`tests/api/run.sh` with no `API_SUITES`), then client_credentials/password (policy engine, M9) and userinfo OPTIONS. After that, P3 interactive login. Keep custom mappings under the P2 fallback until M9b and run the full P2 gate before P3 interactive login. The production delivery order remains governed by R5 and the open R6 decision.
+2. Done in batches 44 and 45: introspection, revocation, preflight and the full P2 gate.
+3. Next: P3 interactive login. The flow executor's `FlowPlan` is pickled into the session and the flow cache, so Rust must read and write Django-compatible model pickles (see `ak-pickle` write support). Start with the policy engine (non-expression policies), then `client_credentials`/`password`, then the default authentication flow's stages. Keep custom mappings under the P2 fallback until M9b and run the full P2 gate before P3 interactive login. The production delivery order remains governed by R5 and the open R6 decision.
 
 ## Batch 40 — 2026-11-30
 

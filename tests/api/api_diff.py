@@ -1027,10 +1027,15 @@ def userinfo_form_results():
         post("form and Origin", b"access_token=m8-at-full", 200, headers={**form, **origin}),
         run_case("oauth2_userinfo", path, "m8-at-full", extra=origin, expected=(200, True),
                  label="bearer and Origin"),
-        run_case("oauth2_userinfo", path, None, method="OPTIONS", expected=(200, False),
+        run_case("oauth2_userinfo", path, None, method="OPTIONS", expected=(200, True),
                  extra={**origin, "Access-Control-Request-Method": "POST",
                         "Access-Control-Request-Headers": "Authorization, Content-Type"},
-                 label="CORS preflight uses Django"),
+                 label="CORS preflight"),
+        run_case("oauth2_userinfo", path, None, method="OPTIONS", expected=(200, True),
+                 extra={"Origin": "https://unlisted.example.test:8443"},
+                 label="CORS preflight from any origin, no requested headers"),
+        run_case("oauth2_userinfo", path, None, method="OPTIONS", expected=(200, True),
+                 label="OPTIONS without Origin"),
     ]
 
 
@@ -1100,6 +1105,14 @@ def oauth2_introspect_form_results():
     results = [run_case("oauth2_introspect", path, None, method="POST", data=body, extra=form,
                         expected=(200, True), label=f"introspect {label}") for label, body in cases]
     auth = "Basic " + base64.b64encode(b"m8-oidc-rsa:m8-secret-rsa").decode("ascii")
+    token_path = "/application/o/token/"
+    for label, extra in [
+        ("token preflight", {"Origin": "https://rp.example.test", "Access-Control-Request-Method": "POST",
+                             "Access-Control-Request-Headers": "content-type"}),
+        ("token OPTIONS without Origin", {}),
+    ]:
+        results.append(run_case("oauth2_token", token_path, None, method="OPTIONS", extra=extra,
+                                expected=(200, True), label=label))
     results.append(run_case("oauth2_introspect", path, None, method="POST", data=b"token=m8-at-full",
                             extra={**form, "Authorization": auth}, expected=(200, True),
                             label="introspect Basic client"))

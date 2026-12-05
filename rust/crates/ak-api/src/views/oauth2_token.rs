@@ -70,6 +70,43 @@ pub(crate) fn token_response(
     })
 }
 
+/// `options()` of `TokenView` and `UserInfoView`: `TokenResponse({})`, then
+/// `cors_allow`, which admits any origin on a preflight.
+pub(crate) fn preflight(req: &ApiRequest<'_>) -> Result<Answer, Decline> {
+    let mut headers = drf::view_headers();
+    headers.push(("cache-control", "no-store".to_owned()));
+    headers.push(("pragma", "no-cache".to_owned()));
+    if let Some(origin) = drf::single_header(req.headers, header::ORIGIN)? {
+        let origin = origin.to_str().map_err(|_| Decline("origin bytes"))?;
+        // `urlparse(origin)` runs (and may raise) before the check.
+        crate::views::oauth2_discovery::origin_parts(origin)?;
+        headers.push(("access-control-allow-origin", origin.to_owned()));
+        for (name, value) in &mut headers {
+            if *name == "vary" {
+                *value = format!("Origin, {value}");
+            }
+        }
+        headers.push(("access-control-allow-credentials", "true".to_owned()));
+        if let Some(requested) =
+            drf::single_header(req.headers, header::ACCESS_CONTROL_REQUEST_HEADERS)?
+        {
+            let requested = requested
+                .to_str()
+                .map_err(|_| Decline("requested headers bytes"))?;
+            headers.push(("access-control-allow-headers", requested.to_owned()));
+        }
+        headers.push((
+            "access-control-allow-methods",
+            "GET, POST, OPTIONS".to_owned(),
+        ));
+    }
+    Ok(Answer {
+        status: 200,
+        headers,
+        body: b"{}".to_vec(),
+    })
+}
+
 fn error_response(
     req: &ApiRequest<'_>,
     redirect_uris: &str,

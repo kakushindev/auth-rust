@@ -116,7 +116,7 @@ pub(crate) fn slug_of(path: &str) -> Option<&str> {
 
 /// `urlparse(url)`'s `(scheme, hostname, port)`; `Err` where `.port`
 /// raises (Django's 500, declined).
-fn origin_parts(url: &str) -> Result<(String, Option<String>, Option<u16>), Decline> {
+pub(crate) fn origin_parts(url: &str) -> Result<(String, Option<String>, Option<u16>), Decline> {
     let parts = ak_auth::url::urlsplit(url).map_err(|_| Decline("urlparse raised"))?;
     let hostinfo = parts
         .netloc

@@ -269,17 +269,14 @@ fn route(path: &str) -> Option<Route<'_>> {
 pub fn handles(method: &str, path: &str) -> bool {
     match (method, route(path)) {
         // A POST-only action: Django answers the 405.
-        (
-            _,
-            Some(
-                Route::NotificationsMarkAllSeen
-                | Route::OidcToken
-                | Route::OidcIntrospect
-                | Route::OidcRevoke,
-            ),
-        ) => method == "POST",
+        (_, Some(Route::NotificationsMarkAllSeen | Route::OidcIntrospect | Route::OidcRevoke)) => {
+            method == "POST"
+        }
+        // `TokenView` and `UserInfoView` answer their own preflight.
+        (_, Some(Route::OidcToken)) => matches!(method, "POST" | "OPTIONS"),
         // Writes ported so far (M8).
         ("GET", Some(_))
+        | ("OPTIONS", Some(Route::OidcUserinfo))
         | (
             "POST",
             Some(
@@ -403,6 +400,9 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             views::oauth2_jwks::jwks(ctx, req, slug).await,
         ),
         Route::OidcJwks(_) => ("oauth2_jwks", Err(Decline("method"))),
+        Route::OidcToken if req.method == "OPTIONS" => {
+            ("oauth2_token", views::oauth2_token::preflight(req))
+        }
         Route::OidcToken => (
             "oauth2_token",
             Box::pin(views::oauth2_token::token(ctx, req)).await,
@@ -419,7 +419,9 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             "oauth2_userinfo",
             views::oauth2_userinfo::userinfo(ctx, req, &query).await,
         ),
-        // OPTIONS answers CORS preflight in Django.
+        Route::OidcUserinfo if req.method == "OPTIONS" => {
+            ("oauth2_userinfo", views::oauth2_token::preflight(req))
+        }
         Route::OidcUserinfo => ("oauth2_userinfo", Err(Decline("method"))),
         Route::FlowsList if req.method == "GET" => (
             "flows_instances",
@@ -840,7 +842,7 @@ mod tests {
         let path = "/application/o/token/";
         assert!(handles("POST", path));
         assert!(!handles("GET", path));
-        assert!(!handles("OPTIONS", path));
+        assert!(handles("OPTIONS", path));
     }
 
     #[test]
