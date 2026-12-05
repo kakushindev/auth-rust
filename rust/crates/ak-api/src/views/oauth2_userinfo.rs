@@ -153,6 +153,47 @@ fn merge(base: &mut Vec<(String, PyJson)>, value: Vec<(String, PyJson)>) {
     }
 }
 
+/// `UserInfoView.get_claims(provider, token)` with the managed mappings
+/// evaluated natively; any other mapping declines.
+///
+/// `user` is `(username, name, email)` of `user_id`.
+pub(super) async fn scope_claims(
+    conn: &mut sqlx::PgConnection,
+    provider: i32,
+    scopes: &[String],
+    user_id: i32,
+    user: &(String, String, String),
+) -> Result<Vec<(String, PyJson)>, Decline> {
+    let expressions: Vec<String> = sqlx::query_scalar(MAPPINGS_SQL)
+        .bind(provider)
+        .bind(scopes)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(db)?;
+    if expressions.is_empty() {
+        return Ok(Vec::new());
+    }
+    // `request.user.groups.all()`, in the relation's row order.
+    let groups: Vec<String> = sqlx::query_scalar(
+        "SELECT \"authentik_core_group\".\"name\" FROM \"authentik_core_group\" INNER JOIN \
+         \"authentik_core_user_groups\" ON (\"authentik_core_group\".\"group_uuid\" = \
+         \"authentik_core_user_groups\".\"group_id\") WHERE \
+         \"authentik_core_user_groups\".\"user_id\" = $1",
+    )
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await
+    .map_err(db)?;
+    let mut final_claims = Vec::new();
+    for expression in &expressions {
+        let digest = hex::encode(Sha256::digest(expression.as_bytes()));
+        let value =
+            mapping_value(&digest, user, &groups).ok_or(Decline("scope mapping not reproduced"))?;
+        merge(&mut final_claims, value);
+    }
+    Ok(final_claims)
+}
+
 /// `GET` or `POST /application/o/userinfo/`.
 ///
 /// # Errors
@@ -211,30 +252,9 @@ pub async fn userinfo(
     );
     let user_id: i32 = row.try_get(9).map_err(db)?;
     let redirect_uris: String = row.try_get(10).map_err(db)?;
-    let expressions: Vec<String> = sqlx::query_scalar(MAPPINGS_SQL)
-        .bind(provider)
-        .bind(&scopes)
-        .fetch_all(ctx.pool)
-        .await
-        .map_err(db)?;
-    // `request.user.groups.all()`, in the relation's row order.
-    let groups: Vec<String> = sqlx::query_scalar(
-        "SELECT \"authentik_core_group\".\"name\" FROM \"authentik_core_group\" INNER JOIN \
-         \"authentik_core_user_groups\" ON (\"authentik_core_group\".\"group_uuid\" = \
-         \"authentik_core_user_groups\".\"group_id\") WHERE \
-         \"authentik_core_user_groups\".\"user_id\" = $1",
-    )
-    .bind(user_id)
-    .fetch_all(ctx.pool)
-    .await
-    .map_err(db)?;
-    let mut final_claims = Vec::new();
-    for expression in &expressions {
-        let digest = hex::encode(Sha256::digest(expression.as_bytes()));
-        let value = mapping_value(&digest, &user, &groups)
-            .ok_or(Decline("scope mapping not reproduced"))?;
-        merge(&mut final_claims, value);
-    }
+    let mut conn = ctx.pool.acquire().await.map_err(db)?;
+    let final_claims = scope_claims(&mut conn, provider, &scopes, user_id, &user).await?;
+    drop(conn);
     let text = |key: &str| -> Result<PyJson, Decline> {
         match id_token.get(key) {
             None | Some(serde_json::Value::Null) => Ok(PyJson::Null),

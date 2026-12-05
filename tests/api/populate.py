@@ -329,6 +329,75 @@ for suffix, expiry, method, challenge in (
         nonce="p2-fixture-nonce", auth_time=datetime(2025, 1, 2, 3, 4, 5, tzinfo=UTC),
         expires=expiry, code_challenge_method=method, code_challenge=challenge,
     )
+
+# P2 native issuance: production-shaped codes. RS256 with claims in the ID
+# token, a hashed subject, a session whose login event used a password and
+# MFA, and offline_access; ES256 with a UPN subject, Unicode claims and PKCE.
+from authentik.core.models import AuthenticatedSession, Session  # noqa: E402
+from authentik.core.sessions import SessionStore  # noqa: E402
+from authentik.events.models import Event, EventAction  # noqa: E402
+from authentik.events.signals import SESSION_LOGIN_EVENT  # noqa: E402
+
+prod_user = User.objects.get(username="m6-super")
+prod_store = SessionStore(last_ip="10.0.0.1")
+prod_store[SESSION_LOGIN_EVENT] = Event(
+    action=EventAction.LOGIN, user={"pk": prod_user.pk, "username": prod_user.username},
+    context={"auth_method": "password", "auth_method_args": {"mfa_devices": []}},
+)
+prod_store.set_expiry(future)
+prod_store.create()
+prod_session = AuthenticatedSession.objects.create(
+    session=Session.objects.get(session_key=prod_store.session_key), user=prod_user,
+)
+prod_ec = OAuth2Provider(
+    name="p2-prod-ec", client_id="p2-prod-ec", client_secret="p2-prod-secret-ec",
+    client_type=ClientTypes.CONFIDENTIAL, authorization_flow=authz_flow, invalidation_flow=inval_flow,
+    issuer_mode=IssuerMode.GLOBAL, sub_mode=SubModes.USER_UPN, include_claims_in_id_token=True,
+    access_token_validity="minutes=5", refresh_token_threshold="days=1",
+    signing_key=generated[PrivateKeyAlg.ECDSA],
+)
+prod_ec.redirect_uris = [RedirectURI(RedirectURIMatchingMode.STRICT, "https://p2-prod.example.test/cb")]
+prod_ec.save()
+prod_ec.property_mappings.set(
+    ScopeMapping.objects.filter(scope_name__in=["openid", "email", "profile", "offline_access"]))
+Application.objects.create(name="p2-prod-ec", slug="p2-prod-ec", provider=prod_ec)
+AuthorizationCode.objects.create(
+    code="p2-prod-code-rsa", provider=oidc["rsa"], user=prod_user, session=prod_session,
+    _scope="openid email profile offline_access", nonce="p2-prod-nonce",
+    auth_time=datetime(2025, 2, 3, 4, 5, 6, 789000, tzinfo=UTC), expires=future,
+)
+AuthorizationCode.objects.create(
+    code="p2-prod-code-ec", provider=prod_ec, user=User.objects.get(username="m4-user-0-ü"),
+    session=None, _scope="openid  profile email", nonce=None,
+    auth_time=datetime(2025, 2, 3, 4, 5, 6, tzinfo=UTC), expires=future,
+    code_challenge_method="S256", code_challenge=s256_challenge,
+)
+# Live refresh tokens: rotation (RS256, session), a scope request without
+# offline_access, and a threshold that keeps the token (ES256).
+for token, provider, user, session, scope, nonce in (
+    ("p2-prod-refresh-rotate", oidc["rsa"], prod_user, prod_session,
+     "openid email profile offline_access", "p2-prod-refresh-nonce"),
+    ("p2-prod-refresh-scope", oidc["rsa"], prod_user, None, "openid offline_access", None),
+    ("p2-prod-refresh-keep", prod_ec, User.objects.get(username="m4-user-0-ü"), None,
+     "openid profile offline_access", None),
+):
+    live_refresh = RefreshToken(
+        token=token, provider=provider, user=user, _scope=scope, session=session,
+        auth_time=datetime(2025, 3, 4, 5, 6, 7, tzinfo=UTC), expires=future, expiring=True,
+    )
+    live_refresh.id_token = IDToken(iss="http://authentik.test/", sub="fixture", aud=provider.client_id,
+                                    exp=int(future.timestamp()), iat=0, auth_time=0, nonce=nonce)
+    live_refresh.save()
+# Introspection and revocation: the RSA provider federates the ES256 client,
+# and disposable tokens to revoke.
+oidc["rsa"].jwt_federation_providers.add(prod_ec)
+for token, model in (("p2-revoke-access", AccessToken), ("p2-revoke-federated", AccessToken),
+                     ("p2-revoke-refresh", RefreshToken)):
+    model.objects.create(
+        provider=oidc["rsa"], user=prod_user, token=token, _scope="openid offline_access",
+        auth_time=datetime(2025, 3, 4, 5, 6, 7, tzinfo=UTC), expires=future,
+        _id_token=_json.dumps({"sub": "revoke"}),
+    )
 transaction.commit()
 print(f"[populate] tokens for {len(subjects)} subjects")
 print("[populate] ok")

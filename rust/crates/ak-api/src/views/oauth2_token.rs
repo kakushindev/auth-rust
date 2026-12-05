@@ -10,13 +10,18 @@ use crate::{
     drf::{self, ApiRequest, Context},
     py::QueryDict,
     pyjson::PyJson,
-    views::{oauth2_code, oauth2_discovery::cors_headers},
+    views::{
+        oauth2_code::{self, Exchange},
+        oauth2_discovery::cors_headers,
+        oauth2_refresh,
+    },
     write::form_body,
 };
 
 enum TokenError {
     InvalidClient,
     InvalidGrant,
+    InvalidScope,
     UnsupportedGrantType,
 }
 
@@ -33,6 +38,11 @@ impl TokenError {
                 "The provided authorization grant or refresh token is invalid, expired, revoked, \
                  does not match the redirection URI used in the authorization request, \
                  or was issued to another client",
+            ),
+            Self::InvalidScope => (
+                "invalid_scope",
+                "The requested scope is invalid, unknown, malformed, or exceeds the scope \
+                 granted by the resource owner",
             ),
             Self::UnsupportedGrantType => (
                 "unsupported_grant_type",
@@ -78,7 +88,10 @@ fn error_response(
     )
 }
 
-fn client_credentials(req: &ApiRequest<'_>, form: &QueryDict) -> Result<(String, String), Decline> {
+pub(super) fn client_credentials(
+    req: &ApiRequest<'_>,
+    form: &QueryDict,
+) -> Result<(String, String), Decline> {
     let Some(header) = drf::single_header(req.headers, header::AUTHORIZATION)? else {
         return Ok((
             form.get("client_id").unwrap_or_default().to_owned(),
@@ -112,30 +125,6 @@ pub(super) fn grant_expired(
     expiring: bool,
 ) -> Result<bool, Decline> {
     Ok(expiring && Utc::now() > expires.ok_or(Decline("OAuth grant expiry"))?)
-}
-
-async fn refresh_can_continue(
-    ctx: &Context<'_>,
-    provider_id: i32,
-    token: &str,
-) -> Result<bool, Decline> {
-    if token.contains('\0') {
-        return Err(Decline("refresh token input"));
-    }
-    let row: Option<(Option<DateTime<Utc>>, bool)> = sqlx::query_as(
-        "SELECT expires, expiring FROM authentik_providers_oauth2_refreshtoken \
-         WHERE token = $1 AND provider_id = $2 ORDER BY id LIMIT 1",
-    )
-    .bind(token)
-    .bind(provider_id)
-    .fetch_optional(ctx.pool)
-    .await
-    .map_err(|_| Decline("refresh token lookup"))?;
-    let Some((expires, expiring)) = row else {
-        return Ok(false);
-    };
-    // Django handles rotation and the audit event for live revoked tokens.
-    Ok(!grant_expired(expires, expiring)?)
 }
 
 pub(crate) async fn token(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answer, Decline> {
@@ -175,15 +164,34 @@ pub(crate) async fn token(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Ans
     let Some(grant) = form.get(grant_field).filter(|value| !value.is_empty()) else {
         return error_response(req, &redirect_uris, TokenError::InvalidGrant);
     };
-    let can_continue = if grant_field == "code" {
-        oauth2_code::valid(ctx, &form, provider_id, &redirect_uris, grant).await?
+    let exchange = if grant_field == "code" {
+        oauth2_code::exchange(
+            ctx,
+            req,
+            &form,
+            provider_id,
+            &client_id,
+            &redirect_uris,
+            grant,
+        )
+        .await?
     } else {
-        refresh_can_continue(ctx, provider_id, grant).await?
+        oauth2_refresh::exchange(
+            ctx,
+            req,
+            &form,
+            provider_id,
+            &client_id,
+            &redirect_uris,
+            grant,
+        )
+        .await?
     };
-    if !can_continue {
-        return error_response(req, &redirect_uris, TokenError::InvalidGrant);
+    match exchange {
+        Exchange::Issued(answer) => Ok(answer),
+        Exchange::Rejected => error_response(req, &redirect_uris, TokenError::InvalidGrant),
+        Exchange::InvalidScope => error_response(req, &redirect_uris, TokenError::InvalidScope),
     }
-    Err(Decline("token exchange"))
 }
 
 #[cfg(test)]

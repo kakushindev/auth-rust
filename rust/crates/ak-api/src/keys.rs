@@ -82,6 +82,35 @@ impl PrivateKey {
         }
     }
 
+    /// The signature `PyJWT`'s `encode` appends for [`Self::jwt_algorithm`]:
+    /// PKCS#1 v1.5 with SHA-256 for RSA, the fixed-length `r || s` for EC
+    /// (`der_to_raw_signature`). `None` if signing fails.
+    pub(crate) fn sign_jwt(&self, message: &[u8]) -> Option<Vec<u8>> {
+        let rng = aws_lc_rs::rand::SystemRandom::new();
+        match self {
+            Self::Rsa(key) => {
+                let mut signature = vec![0; key.public_modulus_len()];
+                key.sign(
+                    &aws_lc_rs::signature::RSA_PKCS1_SHA256,
+                    &rng,
+                    message,
+                    &mut signature,
+                )
+                .ok()?;
+                Some(signature)
+            }
+            Self::Ec(curve, key) => {
+                let der = key.sign(&rng, message).ok()?;
+                let size = match curve {
+                    Curve::P256 => 32,
+                    Curve::P384 => 48,
+                    Curve::P521 => 66,
+                };
+                der_to_raw(der.as_ref(), size)
+            }
+        }
+    }
+
     /// `JWTAlgorithms.from_private_key(key)`.
     pub(crate) const fn jwt_algorithm(&self) -> &'static str {
         match self {
@@ -91,6 +120,48 @@ impl PrivateKey {
             Self::Ec(Curve::P521, _) => "ES512",
         }
     }
+}
+
+/// One DER `INTEGER` from the front of `der`, and the rest.
+fn der_integer(der: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (&tag, rest) = der.split_first()?;
+    let (&len, rest) = rest.split_first()?;
+    if tag != 0x02 || len >= 0x80 || rest.len() < usize::from(len) {
+        return None;
+    }
+    Some(rest.split_at(usize::from(len)))
+}
+
+/// An ECDSA `SEQUENCE { r, s }` as `r || s`, each left-padded to `size`.
+fn der_to_raw(der: &[u8], size: usize) -> Option<Vec<u8>> {
+    let (&tag, rest) = der.split_first()?;
+    if tag != 0x30 {
+        return None;
+    }
+    // P-521 signatures exceed 127 bytes: a one-byte long form length.
+    let body = match rest.split_first()? {
+        (&0x81, rest) => {
+            let (&len, rest) = rest.split_first()?;
+            (usize::from(len) == rest.len()).then_some(rest)?
+        }
+        (&len, rest) if len < 0x80 && usize::from(len) == rest.len() => rest,
+        _ => return None,
+    };
+    let (r, rest) = der_integer(body)?;
+    let (s, rest) = der_integer(rest)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(size * 2);
+    for part in [r, s] {
+        let part = part.strip_prefix(&[0]).unwrap_or(part);
+        if part.len() > size {
+            return None;
+        }
+        out.resize(out.len() + size - part.len(), 0);
+        out.extend_from_slice(part);
+    }
+    Some(out)
 }
 
 const CURVES: &[(Curve, &EcdsaSigningAlgorithm)] = &[
@@ -145,5 +216,54 @@ pub(crate) fn load(key_data: &str) -> Option<PrivateKey> {
         "RSA PRIVATE KEY" => RsaKeyPair::from_der(&der).ok().map(PrivateKey::Rsa),
         "EC PRIVATE KEY" => ec(&der),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aws_lc_rs::{
+        rand::SystemRandom,
+        signature::{
+            self, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED,
+            ECDSA_P521_SHA512_ASN1_SIGNING, ECDSA_P521_SHA512_FIXED, EcdsaKeyPair, KeyPair as _,
+        },
+    };
+
+    use super::{Curve, PrivateKey};
+
+    #[test]
+    fn ec_jwt_signatures_are_fixed_length_r_s() {
+        let cases: [(
+            Curve,
+            &'static signature::EcdsaSigningAlgorithm,
+            &'static signature::EcdsaVerificationAlgorithm,
+            usize,
+        ); 2] = [
+            (
+                Curve::P256,
+                &ECDSA_P256_SHA256_ASN1_SIGNING,
+                &ECDSA_P256_SHA256_FIXED,
+                64,
+            ),
+            (
+                Curve::P521,
+                &ECDSA_P521_SHA512_ASN1_SIGNING,
+                &ECDSA_P521_SHA512_FIXED,
+                132,
+            ),
+        ];
+        for (curve, signing, verifying, length) in cases {
+            let pkcs8 = EcdsaKeyPair::generate_pkcs8(signing, &SystemRandom::new()).expect("key");
+            let pair = EcdsaKeyPair::from_pkcs8(signing, pkcs8.as_ref()).expect("parsed");
+            let public = pair.public_key().as_ref().to_vec();
+            let key = PrivateKey::Ec(curve, pair);
+            for _ in 0_u8..32 {
+                let raw = key.sign_jwt(b"header.payload").expect("signature");
+                assert_eq!(raw.len(), length);
+                signature::UnparsedPublicKey::new(verifying, &public)
+                    .verify(b"header.payload", &raw)
+                    .expect("verifies as r || s");
+            }
+        }
     }
 }

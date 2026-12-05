@@ -2,9 +2,23 @@
 
 Durable resume point for the authentik → Rust rewrite. Update at the end of every batch.
 
-## Active priority — 2026-12-01
+## Active priority — 2026-12-05
 
-Resume here on `m8-writes` at `75b8eb8`. The [production-first order](docs/MIGRATION_PLAN.md#production-first-order-decided-2026-11-30) (blob `5f34bd0`) supersedes the next actions in the historical entries below.
+Resume here on `m8-writes` (pushed to `main`). The [production-first order](docs/MIGRATION_PLAN.md#production-first-order-decided-2026-11-30) (blob `5f34bd0`) supersedes the next actions in the historical entries below.
+
+### Batch 44 — Native token issuance, introspection and revocation
+
+- Rust now issues tokens itself. The shared code is in `views/oauth2_issue.rs`: HS256/RS256/ES* signing, `IDToken.new` with every `sub_mode`, managed-mapping claims, session `sid` and login-event `amr`.
+  - `oauth2_code.rs` handles code exchange, including the refresh token for `offline_access`.
+  - `oauth2_refresh.rs` handles rotation, `refresh_token_threshold`, `__check_scopes` and `invalid_scope`. A revoked token still goes to Django for the audit event.
+  - `oauth2_introspect.rs` handles RFC 7662 introspection and RFC 7009 revocation, including `jwt_federation_providers`. Public-client revocation is declined.
+- Grants are validated before the provider signer is loaded, as Django does. Every read uses the row-locked transaction's connection. A first version read through the pool while holding the lock and deadlocked under 20 concurrent requests.
+- **VERIFIED.**
+  - Tests and lint: 40 ak-api unit tests passed, including byte equality with PyJWT 2.11 HS256 and verification of EC `r || s`. Strict Clippy passed on ak-api and the server.
+  - Write differential: all groups 522 equal + 4 nondeterministic of 526. `oauth2_codes` alone is 22/22, 20 served by Rust. It uses production-shaped fixtures: RS256 with session, MFA amr and offline_access; ES256 with UPN, Unicode and PKCE; refresh rotation, threshold and invalid_scope; rotated replay to Django audit; and revocation of access, refresh and federated tokens. Each JWT is checked against the stack's certificate.
+  - Read differential for OIDC (`oauth2_discovery,oauth2_userinfo,oauth2_token,oauth2_introspect`): 719/719 equal.
+  - Race of 20 concurrent requests per grant: Rust issues once per code and once per refresh token. Django issued 20 of 20 in 25 and 15 rounds. This is a deliberate deviation, see `docs/COMPATIBILITY_REPORT.md`.
+  - The full read gate has not run since batch 41.
 
 ### Batch 43 — Refresh-token validation
 
@@ -31,8 +45,8 @@ Resume here on `m8-writes` at `75b8eb8`. The [production-first order](docs/MIGRA
 
 ### Next action
 
-1. Establish one shared consumption mechanism between Rust and Django before enabling native authorization-code issuance. Verify it on the candidate with concurrent calls, then include session-backed grants and managed claim mappings in the successful-exchange differential.
-2. Port refresh and client-credentials issuance, then introspection and revocation. Keep custom mappings under the P2 fallback until M9b and run the full P2 gate before P3 interactive login. The production delivery order remains governed by R5 and the open R6 decision.
+1. Done in batch 44: native code and refresh issuance with row-locked consumption.
+2. Done in batch 44: introspection and revocation. Next: run the full P2 gate (`tests/api/run.sh` with no `API_SUITES`), then client_credentials/password (policy engine, M9) and userinfo OPTIONS. After that, P3 interactive login. Keep custom mappings under the P2 fallback until M9b and run the full P2 gate before P3 interactive login. The production delivery order remains governed by R5 and the open R6 decision.
 
 ## Batch 40 — 2026-11-30
 

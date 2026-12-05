@@ -1074,6 +1074,40 @@ def oauth2_token_form_results():
     return results
 
 
+def oauth2_introspect_form_results():
+    path = "/application/o/introspect/"
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    rsa = b"client_id=m8-oidc-rsa&client_secret=m8-secret-rsa&"
+    ec = b"client_id=m8-oidc-ec&client_secret=m8-secret-ec&"
+    federated = b"client_id=p2-prod-ec&client_secret=p2-prod-secret-ec&"
+    cases = [
+        ("active access token with claims", rsa + b"token=m8-at-full"),
+        ("expired access token", rsa + b"token=m8-at-expired"),
+        ("revoked access token", rsa + b"token=m8-at-revoked"),
+        ("non-expiring past token", rsa + b"token=m8-at-notexpiring"),
+        ("Unicode claims", rsa + b"token=m8-at-unicode"),
+        ("another provider's token", rsa + b"token=m8-at-empty"),
+        ("null sub", ec + b"token=m8-at-empty"),
+        ("revoked refresh token", rsa + b"token=p2-fixture-refresh-revoked"),
+        ("live refresh token", rsa + b"token=p2-prod-refresh-keep"),
+        ("federated provider's token", federated + b"token=m8-at-full"),
+        ("unknown token", rsa + b"token=not-a-token"),
+        ("missing token", rsa.rstrip(b"&")),
+        ("wrong secret", b"client_id=m8-oidc-rsa&client_secret=nope&token=m8-at-full"),
+        ("no client", b"token=m8-at-full"),
+        ("unknown client", b"client_id=not-a-fixture&client_secret=x&token=m8-at-full"),
+    ]
+    results = [run_case("oauth2_introspect", path, None, method="POST", data=body, extra=form,
+                        expected=(200, True), label=f"introspect {label}") for label, body in cases]
+    auth = "Basic " + base64.b64encode(b"m8-oidc-rsa:m8-secret-rsa").decode("ascii")
+    results.append(run_case("oauth2_introspect", path, None, method="POST", data=b"token=m8-at-full",
+                            extra={**form, "Authorization": auth}, expected=(200, True),
+                            label="introspect Basic client"))
+    results.append(run_case("oauth2_introspect", path, None, method="GET", expected=(405, False),
+                            label="introspect GET uses Django"))
+    return results
+
+
 ENDPOINT_TOKENS = {
     "oauth2_userinfo": [
         "m8-at-full", "m8-at-noprofile", "m8-at-noopenid", "m8-at-expired", "m8-at-notexpiring",
@@ -1269,7 +1303,8 @@ def main():
             for index, case in future.result():
                 done[(index, t)] = case
     results = [done[key] for key in sorted(done)]
-    form_results = {"oauth2_userinfo": userinfo_form_results, "oauth2_token": oauth2_token_form_results}
+    form_results = {"oauth2_userinfo": userinfo_form_results, "oauth2_token": oauth2_token_form_results,
+                    "oauth2_introspect": oauth2_introspect_form_results}
     for name, cases in form_results.items():
         if not args.only or name in args.only.split(","):
             results.extend(cases())

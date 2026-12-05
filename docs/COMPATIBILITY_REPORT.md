@@ -446,6 +446,12 @@ Served from Rust on the write engine: `core/application_entitlements`, `events/r
 | `tests/writes/quick.sh brands,transports`: 38 brand cases (every validation message, defaults, keys, m2m replace, deletes) plus the transports | 72/72 equal, all Rust-served |
 | `cargo test -p ak-api filename` | 52 `validate_file_name` verdicts and messages |
 
+## OAuth2 token issuance (P2, batch 44)
+
+Rust issues tokens for `grant_type=authorization_code` when the redirect is a strict HTTPS match, and for `grant_type=refresh_token` (rotation, `refresh_token_threshold`, `__check_scopes`, `invalid_scope`). A revoked refresh token still goes to Django, which writes the `suspicious_request` event. Introspection (RFC 7662) and revocation (RFC 7009) are also native, including federated providers' tokens. Revocation by a public client goes to Django. It supports HS256 or RSA/EC signing keys, every `sub_mode`, both issuer modes, `include_claims_in_id_token` with the managed scope mappings, sessions (`sid` and the login event's `amr`) and `offline_access` refresh tokens. The differential checks each JWT signature against the stack's own certificate. `PyJWT` 2.11 output, compared byte for byte in a unit test, fixes the JSON layout and header order. Declined: encryption keys, custom scope mappings and unusual session pickles.
+
+**Intentional deviation: a single-use grant is used once.** Django reads the code or refresh token without a lock and deletes or revokes it only after issuing. On the 2026.8.5 reference, 20 concurrent exchanges of one code issued 20 token sets in each of 25 rounds. 20 concurrent refreshes of one token issued 20 in each of 15 rounds. Rust locks the row (`FOR UPDATE`) and consumes it in the same transaction. Under the same load it issued exactly one token set per grant. The other code requests got `invalid_grant`. The other refresh requests saw a revoked token and went to Django's audit path. RFC 6749 §4.1.2 and §10.4 require this. Sequential replays produce identical responses and rows on both implementations.
+
 ## Not verified / open
 
 - **Proxy 502 under load (M2).** The P1 gate recorded one 502 on a Django-served `core/groups/<pk>/used_by/` request. The follow-up full gate `7304cbd50f0b9151` ran with 12 concurrent jobs and two Gunicorn workers, logged one backend retry, and returned no 502s. The Unix-socket test confirms that a GET on a closed pooled connection is replayed once. The reviewed implementation restricts replay to bodyless HTTP safe methods because Django handlers do not necessarily deduplicate `Idempotency-Key`.

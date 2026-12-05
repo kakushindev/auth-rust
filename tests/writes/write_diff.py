@@ -513,7 +513,7 @@ def groups():
         "tokens": token_cases(),
         "users": user_cases(),
         "certificates": certificate_cases(),
-        "oauth2_codes": oauth2_code_cases(),
+        "oauth2_codes": oauth2_code_cases() + prod_code_cases(),
     }
 
 
@@ -1846,6 +1846,183 @@ def oauth_code_outcome(response, changes, expected_error, code, start, end):
     return safe_response, safe_changes, errors
 
 
+# Native issuance on production-shaped providers (populate.py "P2 native
+# issuance"): signatures are verified with the stack's own certificate; the
+# random and clock-dependent values are checked, then replaced.
+PROD_REFRESH_TABLE = "authentik_providers_oauth2_refreshtoken"
+RSA_CLIENT = {"client_id": "m8-oidc-rsa", "client_secret": "m8-secret-rsa"}
+EC_CLIENT = {"client_id": "p2-prod-ec", "client_secret": "p2-prod-secret-ec"}
+RSA_CODE = {**RSA_CLIENT, "grant_type": "authorization_code", "redirect_uri": "https://rp.example.test/cb",
+            "code": "p2-prod-code-rsa"}
+# name -> (form, outcome): "issue", "invalid_grant", "invalid_scope" or "django".
+PROD_CODE_CASES = {
+    "oauth2 code RS256 session offline exchange": (RSA_CODE, "issue"),
+    "oauth2 code RS256 session replay": (RSA_CODE, "invalid_grant"),
+    "oauth2 code ES256 UPN claims exchange": (
+        {**EC_CLIENT, "grant_type": "authorization_code", "redirect_uri": "https://p2-prod.example.test/cb",
+         "code": "p2-prod-code-ec", "code_verifier": OAUTH_VERIFIER}, "issue"),
+    "oauth2 refresh RS256 session rotation": (
+        {**RSA_CLIENT, "grant_type": "refresh_token", "refresh_token": "p2-prod-refresh-rotate"}, "issue"),
+    "oauth2 refresh rotated token replay uses Django audit": (
+        {**RSA_CLIENT, "grant_type": "refresh_token", "refresh_token": "p2-prod-refresh-rotate"}, "django"),
+    "oauth2 refresh scope without offline_access": (
+        {**RSA_CLIENT, "grant_type": "refresh_token", "refresh_token": "p2-prod-refresh-scope",
+         "scope": "openid"}, "invalid_scope"),
+    "oauth2 refresh scope beyond the grant": (
+        {**RSA_CLIENT, "grant_type": "refresh_token", "refresh_token": "p2-prod-refresh-scope",
+         "scope": "openid offline_access email"}, "invalid_scope"),
+    "oauth2 refresh ES256 within threshold keeps the token": (
+        {**EC_CLIENT, "grant_type": "refresh_token", "refresh_token": "p2-prod-refresh-keep",
+         "scope": "openid offline_access unknown"}, "issue"),
+    # RFC 7009 revocation, compared with the generic normalizer.
+    "oauth2 revoke access token": ({**RSA_CLIENT, "token": "p2-revoke-access"}, "revoke"),
+    "oauth2 revoke refresh token": ({**RSA_CLIENT, "token": "p2-revoke-refresh"}, "revoke"),
+    "oauth2 revoke federated provider's token": ({**EC_CLIENT, "token": "p2-revoke-federated"}, "revoke"),
+    "oauth2 revoke unknown token": ({**RSA_CLIENT, "token": "p2-revoke-access"}, "revoke"),
+    "oauth2 revoke wrong secret": (
+        {"client_id": "m8-oidc-rsa", "client_secret": "nope", "token": "p2-prod-refresh-keep"}, "revoke"),
+    "oauth2 revoke without client": ({"token": "p2-prod-refresh-keep"}, "revoke"),
+}
+OAUTH_REVOKE_PATH = "/application/o/revoke/"
+
+
+def prod_code_cases():
+    return [(name, "POST", OAUTH_REVOKE_PATH if outcome == "revoke" else OAUTH_CODE_PATH, None,
+             urllib.parse.urlencode(form).encode("ascii"), "application/x-www-form-urlencoded")
+            for name, (form, outcome) in PROD_CODE_CASES.items()]
+
+
+def prod_code_key(db, client):
+    row = json.loads(psql(db, f"""
+        SELECT json_build_object('cert', k.certificate_data, 'kid', k.kid,
+                                 'access', p.access_token_validity, 'refresh', p.refresh_token_validity)
+        FROM authentik_providers_oauth2_oauth2provider p
+        JOIN authentik_crypto_certificatekeypair k ON k.kp_uuid = p.signing_key_id
+        WHERE p.client_id = '{client}';
+    """))
+    return row
+
+
+def prod_verify_jwt(token, cert_pem, kid):
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+    from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+
+    def decode(part):
+        return base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+
+    if not isinstance(token, str) or not OAUTH_JWT_RE.fullmatch(token):
+        raise ValueError("expected compact JWT")
+    header_b64, payload_b64, signature_b64 = token.split(".")
+    header, claims = json.loads(decode(header_b64)), json.loads(decode(payload_b64))
+    signature, signed = decode(signature_b64), f"{header_b64}.{payload_b64}".encode("ascii")
+    key = x509.load_pem_x509_certificate(cert_pem.encode()).public_key()
+    if isinstance(key, rsa.RSAPublicKey):
+        algorithm = "RS256"
+        key.verify(signature, signed, padding.PKCS1v15(), hashes.SHA256())
+    elif isinstance(key, ec.EllipticCurvePublicKey):
+        algorithm, half = "ES256", len(signature) // 2
+        if key.curve.name != "secp256r1" or len(signature) != 64:
+            raise ValueError("unexpected EC curve or signature length")
+        der = encode_dss_signature(int.from_bytes(signature[:half], "big"), int.from_bytes(signature[half:], "big"))
+        key.verify(der, signed, ec.ECDSA(hashes.SHA256()))
+    else:
+        raise ValueError("unexpected key type")
+    # PyJWT sorts the header; compare the bytes too.
+    if header != {"alg": algorithm, "kid": kid, "typ": "JWT"} or decode(header_b64) != json.dumps(
+            header, separators=(",", ":"), sort_keys=True).encode():
+        raise ValueError("unexpected JWT header")
+    return claims
+
+
+def prod_code_outcome(db, name, response, changes, start, end):
+    form, outcome = PROD_CODE_CASES[name]
+    client = form["client_id"]
+    status, headers, payload = response
+    errors = []
+
+    def check(ok, message):
+        if not ok:
+            errors.append(message)
+
+    if outcome != "issue":
+        check(status == 400 and isinstance(payload, dict) and payload.get("error") == outcome,
+              f"expected {outcome}")
+        check(not changes, "rejection wrote rows")
+        if isinstance(payload, dict) and "request_id" in payload:
+            payload = {**payload, "request_id": "<request id>"}
+        return [status, headers, payload], changes, errors
+
+    meta = prod_code_key(db, client)
+    payload = payload if isinstance(payload, dict) else {}
+    check(status == 200, "unexpected OAuth status")
+    check(type(payload.get("expires_in")) is int, "expires_in is not an int")
+    access, refresh = payload.get("access_token"), payload.get("refresh_token")
+    claims = {}
+    for field in ("access_token", "id_token"):
+        try:
+            claims[field] = prod_verify_jwt(payload.get(field), meta["cert"], meta["kid"])
+        except Exception as exc:  # noqa: BLE001 - any failure is a finding
+            errors.append(f"invalid {field}: {exc}")
+
+    def stamp(value, label):
+        check(type(value) is int, f"{label} is not an int")
+        return f"<{label}>"
+
+    def scrub(values, where):
+        values = dict(values)
+        for key in ("jti", "uid"):
+            if key in values:
+                check(isinstance(values[key], str) and re.fullmatch(r"[A-Za-z0-9]{40}", values[key]),
+                      f"{where} {key} is not generate_id(40)")
+                values[key] = f"<{key}>"
+        if "iat" in values:
+            check(type(values["iat"]) is int and int(start.timestamp()) <= values["iat"] <= int(end.timestamp()),
+                  f"{where} iat outside the request")
+            values["iat"] = "<iat>"
+        if "exp" in values:
+            values["exp"] = stamp(values["exp"], "exp")
+        return values
+
+    safe_payload = {k: v for k, v in payload.items()}
+    for field, values in claims.items():
+        safe_payload[field] = scrub(values, field)
+    if refresh is not None:
+        check(isinstance(refresh, str) and re.fullmatch(r"[A-Za-z0-9]{128}", refresh), "refresh token shape")
+        safe_payload["refresh_token"] = "<refresh token>"
+
+    tables = [(c["tbl"], c["op"]) for c in changes]
+    if form["grant_type"] == "authorization_code":
+        tail = [(OAUTH_CODE_TABLE, "DELETE")]
+    else:
+        tail = [(PROD_REFRESH_TABLE, "UPDATE")] if refresh else []
+    expected = [(OAUTH_ACCESS_TABLE, "INSERT")] + ([(PROD_REFRESH_TABLE, "INSERT")] if refresh else []) + tail
+    check(tables == expected, f"unexpected writes {tables}")
+    safe_changes = json.loads(json.dumps(changes))
+    if tables == expected:
+        at_hash = base64.urlsafe_b64encode(hashlib.sha256(access.encode("ascii")).digest()[:16]).rstrip(b"=").decode()
+        for change, (validity, token, label) in zip(
+                safe_changes, [(meta["access"], access, "access"), (meta["refresh"], refresh, "refresh")]):
+            if change["op"] != "INSERT":
+                break
+            row = change["new"]
+            check(row["token"] == token, f"stored {label} token differs from the response")
+            row["token"] = f"<{label} token>"
+            stored = json.loads(row["_id_token"])
+            expires = datetime.datetime.fromisoformat(row["expires"])
+            check(stored.get("exp") == int(expires.timestamp()), f"stored {label} exp differs from expires")
+            row["expires"] = "<expires>"
+            if label == "refresh":
+                check(stored.get("at_hash") == at_hash, "refresh at_hash is not the access token's")
+                stored["at_hash"] = "<at_hash>"
+            elif "exp" in claims.get("access_token", {}):
+                check(claims["access_token"]["exp"] == int(expires.timestamp()), "access JWT exp differs")
+            row["_id_token"] = scrub(stored, f"stored {label}")
+            row["id"] = "<pk>"
+    return [status, headers, safe_payload], safe_changes, errors
+
+
 def self_test(results):
     """A seeded difference in a case's response or changes must be found;
     otherwise the comparison proves nothing and the run is void."""
@@ -1916,6 +2093,9 @@ def main():
             normalizer.begin_case(index)
         token_case = path.startswith(TOKEN_PATH)
         oauth_code_case = OAUTH_CODE_CASES.get(name)
+        prod_case = name in PROD_CODE_CASES
+        prod_django = prod_case and PROD_CODE_CASES[name][1] == "django"
+        prod_revoke = prod_case and PROD_CODE_CASES[name][1] == "revoke"
         oauth_django = oauth_code_case is not None and oauth_code_case[0] == "invalid_client"
         user_create = USER_CREATE_CASES.get(name)
         user_role_write = USER_ROLE_WRITE_CASES.get(name)
@@ -1951,13 +2131,13 @@ def main():
                 seed_certificate_legacy(db)
             take_changes(db)
             since = time.time() - 2
-            start = token_clock(db) if token_case or oauth_code_case else None
+            start = token_clock(db) if token_case or oauth_code_case or prod_case else None
             try:
                 authorization = f"Basic {OAUTH_BASIC_VALUE}" if name == OAUTH_BASIC_CASE else None
                 status, headers, payload = request(
                     base, method, resolved, token, resolved_body, ctype, authorization=authorization,
                 )
-                end = token_clock(db) if token_case or oauth_code_case else None
+                end = token_clock(db) if token_case or oauth_code_case or prod_case else None
                 changes = take_changes(db)
             finally:
                 if grant_ids:
@@ -2007,6 +2187,12 @@ def main():
             if token_case:
                 identifier = body.get("identifier") if method == "POST" else path[len(TOKEN_PATH):].rstrip("/")
                 response, changes = token_norm[stack].outcome(method, identifier, response, changes, start, end, since)
+            elif prod_django or prod_revoke:
+                if isinstance(payload, dict) and "request_id" in payload:
+                    response = [status, headers, {**payload, "request_id": "<request id>"}]
+                response, changes = norm[stack].walk(response, since), norm[stack].walk(changes, since)
+            elif prod_case:
+                response, changes, oauth_errors = prod_code_outcome(db, name, response, changes, start, end)
             elif oauth_code_case:
                 expected_error, overrides = oauth_code_case
                 expected_code = oauth_codes[stack][overrides.get("code", OAUTH_CODE)]
@@ -2030,7 +2216,7 @@ def main():
                 result["rust_route"] = trace
             if user_errors:
                 result["user_invariants"] = user_errors
-            if oauth_code_case:
+            if oauth_code_case or prod_case:
                 result["rust_route"] = trace
                 if oauth_errors:
                     result["oauth_code_invariants"] = oauth_errors
@@ -2105,11 +2291,11 @@ def main():
         if any("user_invariants" in result for result in out.values()):
             diffs.append("User write invariant")
             bucket = "different"
-        if oauth_code_case:
-            if oauth_code_case[0] is None:
-                expected_trace, route_error = [], "expected Django token issuance"
-            elif oauth_django:
+        if oauth_code_case or prod_case:
+            if oauth_django or prod_django:
                 expected_trace, route_error = [], "expected Django redirect fallback"
+            elif prod_revoke:
+                expected_trace, route_error = ["oauth2_revoke"], "expected X-Authentik-Rs: oauth2_revoke"
             else:
                 expected_trace, route_error = ["oauth2_token"], "expected X-Authentik-Rs: oauth2_token"
             if out["cand"]["rust_route"] != expected_trace:

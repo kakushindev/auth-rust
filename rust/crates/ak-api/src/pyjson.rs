@@ -8,6 +8,7 @@ use std::fmt::Write as _;
 pub(crate) enum PyJson {
     Null,
     Bool(bool),
+    Int(i64),
     Str(String),
     List(Vec<Self>),
     Object(Vec<(String, Self)>),
@@ -47,6 +48,9 @@ fn write(value: &PyJson, depth: usize, out: &mut String) {
         PyJson::Null => out.push_str("null"),
         PyJson::Bool(true) => out.push_str("true"),
         PyJson::Bool(false) => out.push_str("false"),
+        PyJson::Int(value) => {
+            let _ = write!(out, "{value}");
+        }
         PyJson::Str(s) => string(s, out),
         PyJson::List(items) if items.is_empty() => out.push_str("[]"),
         PyJson::Object(items) if items.is_empty() => out.push_str("{}"),
@@ -79,19 +83,22 @@ fn write(value: &PyJson, depth: usize, out: &mut String) {
     }
 }
 
-fn write_compact(value: &PyJson, out: &mut String) {
+fn write_compact(value: &PyJson, out: &mut String, separators: (&str, &str)) {
     match value {
         PyJson::Null => out.push_str("null"),
         PyJson::Bool(true) => out.push_str("true"),
         PyJson::Bool(false) => out.push_str("false"),
+        PyJson::Int(value) => {
+            let _ = write!(out, "{value}");
+        }
         PyJson::Str(s) => string(s, out),
         PyJson::List(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.push_str(separators.0);
                 }
-                write_compact(item, out);
+                write_compact(item, out, separators);
             }
             out.push(']');
         }
@@ -99,11 +106,11 @@ fn write_compact(value: &PyJson, out: &mut String) {
             out.push('{');
             for (i, (key, item)) in items.iter().enumerate() {
                 if i > 0 {
-                    out.push_str(", ");
+                    out.push_str(separators.0);
                 }
                 string(key, out);
-                out.push_str(": ");
-                write_compact(item, out);
+                out.push_str(separators.1);
+                write_compact(item, out, separators);
             }
             out.push('}');
         }
@@ -114,7 +121,14 @@ impl PyJson {
     /// `json.dumps(self)`: separators `", "` and `": "`.
     pub(crate) fn dumps(&self) -> String {
         let mut out = String::new();
-        write_compact(self, &mut out);
+        write_compact(self, &mut out, (", ", ": "));
+        out
+    }
+
+    /// `json.dumps(self, separators=(",", ":"))`: `PyJWT`'s JSON segments.
+    pub(crate) fn dumps_jwt(&self) -> String {
+        let mut out = String::new();
+        write_compact(self, &mut out, (",", ":"));
         out
     }
 
@@ -123,6 +137,48 @@ impl PyJson {
         let mut out = String::new();
         write(self, 0, &mut out);
         out
+    }
+
+    /// `json.loads(text)` of stored JSON, for the values reproduced: no
+    /// floats, integers within `i64`.
+    pub(crate) fn from_ojson(value: &crate::ojson::OJson) -> Result<Self, crate::Decline> {
+        use crate::ojson::OJson;
+        let bad = || crate::Decline("stored JSON value");
+        match value {
+            OJson::Object(items) => {
+                let mut out: Vec<(String, Self)> = Vec::with_capacity(items.len());
+                for (key, item) in items {
+                    let key: String = serde_json::from_str(key).map_err(|_| bad())?;
+                    // Differently escaped duplicates are not reproduced.
+                    if out.iter().any(|(k, _)| *k == key) {
+                        return Err(bad());
+                    }
+                    out.push((key, Self::from_ojson(item)?));
+                }
+                Ok(Self::Object(out))
+            }
+            OJson::Array(items) => items
+                .iter()
+                .map(Self::from_ojson)
+                .collect::<Result<_, _>>()
+                .map(Self::List),
+            OJson::Scalar(raw) => match raw.as_str() {
+                "null" => Ok(Self::Null),
+                "true" => Ok(Self::Bool(true)),
+                "false" => Ok(Self::Bool(false)),
+                s if s.starts_with('"') => {
+                    serde_json::from_str(s).map(Self::Str).map_err(|_| bad())
+                }
+                s if s
+                    .bytes()
+                    .enumerate()
+                    .all(|(i, b)| b.is_ascii_digit() || (i == 0 && b == b'-')) =>
+                {
+                    s.parse().map(Self::Int).map_err(|_| bad())
+                }
+                _ => Err(bad()),
+            },
+        }
     }
 
     pub(crate) fn str(s: &str) -> Self {
