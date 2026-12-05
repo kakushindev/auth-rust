@@ -6,6 +6,13 @@ Durable resume point for the authentik → Rust rewrite. Update at the end of ev
 
 Resume here on `m8-writes` (pushed to `main`). The [production-first order](docs/MIGRATION_PLAN.md#production-first-order-decided-2026-11-30) (blob `5f34bd0`) supersedes the next actions in the historical entries below.
 
+### Batch 46 — P3 start: static policy engine and `check_access`
+
+- `ak-api/src/policy.rs` implements `PolicyEngine.build().passing` for targets whose enabled bindings are all static user/group bindings. It follows `compute_static_bindings`' aggregate over `all_groups()` (ancestors), modes `all`/`any`, `negate` and `empty_result`, then `_combine_results`. A policy binding declines, because `PolicyProcess` writes a pickled `PolicyResult` with its `PolicyBinding` to the cache.
+- First consumer: `GET /api/v3/core/applications/{slug}/check_access/` for authenticated non-superusers. A superuser gets captured log lines and `for_user`, so that case goes to Django, as do impersonation and anonymous requests.
+- Fixtures: ten `p3-*` applications covering the parent > child > grandchild group tree, negated user/group bindings, mixed `all`/`any`, a disabled binding and a dummy policy binding.
+- **VERIFIED.** 41 ak-api unit tests passed, and strict Clippy passed. `check_access` reads: 268 equal + 1 nondeterministic of 269, 158 served by Rust. The nondeterministic case is a superuser on Django. A probe confirmed varied true/false outcomes across four users. A regression over seven nearby read endpoints gave 6,611 equal + 3 nondeterministic of 6,614.
+
 ### Batch 45 — P2 gate and OIDC preflight
 
 - `TokenView` and `UserInfoView` answer their own `OPTIONS` in Rust: `TokenResponse({})`, then `cors_allow`, which admits any origin on a preflight, echoes `Access-Control-Request-Headers` and allows `GET, POST, OPTIONS`.
@@ -57,7 +64,7 @@ Resume here on `m8-writes` (pushed to `main`). The [production-first order](docs
 
 1. Done in batch 44: native code and refresh issuance with row-locked consumption.
 2. Done in batches 44 and 45: introspection, revocation, preflight and the full P2 gate.
-3. Next: P3 interactive login. The flow executor's `FlowPlan` is pickled into the session and the flow cache, so Rust must read and write Django-compatible model pickles (see `ak-pickle` write support). Start with the policy engine (non-expression policies), then `client_credentials`/`password`, then the default authentication flow's stages. Keep custom mappings under the P2 fallback until M9b and run the full P2 gate before P3 interactive login. The production delivery order remains governed by R5 and the open R6 decision.
+3. P3 interactive login (started in batch 46 with the static engine). The flow executor's `FlowPlan` is pickled into the session and the flow cache, so Rust must read and write Django-compatible model pickles (see `ak-pickle` write support). Start with the policy engine (non-expression policies), then `client_credentials`/`password`, then the default authentication flow's stages. Keep custom mappings under the P2 fallback until M9b and run the full P2 gate before P3 interactive login. The production delivery order remains governed by R5 and the open R6 decision.
 
 ## Batch 40 — 2026-11-30
 

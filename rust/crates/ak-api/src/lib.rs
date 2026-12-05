@@ -21,6 +21,7 @@ pub mod json;
 mod keys;
 mod ojson;
 pub mod pagination;
+mod policy;
 pub mod py;
 mod pyjson;
 pub mod pyset;
@@ -87,6 +88,7 @@ enum Route<'a> {
     OidcDiscovery(&'a str),
     OidcJwks(&'a str),
     OidcToken,
+    ApplicationCheckAccess(&'a str),
     OidcIntrospect,
     OidcRevoke,
     OidcUserinfo,
@@ -205,6 +207,9 @@ fn route(path: &str) -> Option<Route<'_>> {
             Viewset::List => Route::FlowsList,
             Viewset::Detail(slug) => Route::FlowsRetrieve(slug),
         });
+    }
+    if let Some(slug) = views::core_applications_check_access::slug_of(path) {
+        return Some(Route::ApplicationCheckAccess(slug));
     }
     if path == "/application/o/userinfo/" {
         return Some(Route::OidcUserinfo);
@@ -392,14 +397,21 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         Route::BrandsCurrent | Route::RootConfig => ("page_load", Err(Decline("method"))),
         Route::OidcDiscovery(slug) if req.method == "GET" => (
             "oauth2_provider_info",
-            views::oauth2_discovery::provider_info(ctx, req, slug).await,
+            Box::pin(views::oauth2_discovery::provider_info(ctx, req, slug)).await,
         ),
         Route::OidcDiscovery(_) => ("oauth2_provider_info", Err(Decline("method"))),
         Route::OidcJwks(slug) if req.method == "GET" => (
             "oauth2_jwks",
-            views::oauth2_jwks::jwks(ctx, req, slug).await,
+            Box::pin(views::oauth2_jwks::jwks(ctx, req, slug)).await,
         ),
         Route::OidcJwks(_) => ("oauth2_jwks", Err(Decline("method"))),
+        Route::ApplicationCheckAccess(slug) => (
+            "core_applications_check_access",
+            Box::pin(views::core_applications_check_access::check_access(
+                ctx, req, &query, slug,
+            ))
+            .await,
+        ),
         Route::OidcToken if req.method == "OPTIONS" => {
             ("oauth2_token", views::oauth2_token::preflight(req))
         }
@@ -417,7 +429,7 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         ),
         Route::OidcUserinfo if matches!(req.method, "GET" | "POST") => (
             "oauth2_userinfo",
-            views::oauth2_userinfo::userinfo(ctx, req, &query).await,
+            Box::pin(views::oauth2_userinfo::userinfo(ctx, req, &query)).await,
         ),
         Route::OidcUserinfo if req.method == "OPTIONS" => {
             ("oauth2_userinfo", views::oauth2_token::preflight(req))
@@ -425,11 +437,11 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         Route::OidcUserinfo => ("oauth2_userinfo", Err(Decline("method"))),
         Route::FlowsList if req.method == "GET" => (
             "flows_instances",
-            views::flows_instances::list(ctx, req, &query).await,
+            Box::pin(views::flows_instances::list(ctx, req, &query)).await,
         ),
         Route::FlowsRetrieve(slug) if req.method == "GET" => (
             "flows_instances",
-            views::flows_instances::retrieve(ctx, req, &query, slug).await,
+            Box::pin(views::flows_instances::retrieve(ctx, req, &query, slug)).await,
         ),
         // Flow writes stay with Django.
         Route::FlowsList | Route::FlowsRetrieve(_) => ("flows_instances", Err(Decline("method"))),

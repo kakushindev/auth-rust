@@ -1145,6 +1145,18 @@ def oauth2_discovery_cases():
     return cases
 
 
+def check_access_cases():
+    """P3: `ApplicationViewSet.check_access` over the static-binding
+    applications, for every token."""
+    base = "/api/v3/core/applications/"
+    slugs = ["p3-open", "p3-group-parent", "p3-group-child-negate", "p3-user", "p3-user-negate",
+             "p3-all", "p3-any-mixed", "p3-all-negate", "p3-disabled", "p3-policy", "not-an-app"]
+    return [f"{base}{slug}/check_access/" for slug in slugs] + [
+        f"{base}p3-user/check_access/?for_user=1",
+        f"{base}a.b/check_access/",
+    ]
+
+
 def page_load_cases():
     """P1 page-load reads: the current brand and the root config, with
     query strings the views ignore."""
@@ -1158,6 +1170,7 @@ def page_load_cases():
 
 ENDPOINTS = {
     "page_load": page_load_cases,
+    "core_applications_check_access": check_access_cases,
     "oauth2_discovery": oauth2_discovery_cases,
     "oauth2_userinfo": oauth2_userinfo_cases,
     "flows_instances": flow_cases,

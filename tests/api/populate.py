@@ -398,6 +398,29 @@ for token, model in (("p2-revoke-access", AccessToken), ("p2-revoke-federated", 
         auth_time=datetime(2025, 3, 4, 5, 6, 7, tzinfo=UTC), expires=future,
         _id_token=_json.dumps({"sub": "revoke"}),
     )
+# P3 policy engine: applications with static bindings over the m6 group
+# tree (parent > child > grandchild), and one policy binding.
+from authentik.policies.dummy.models import DummyPolicy  # noqa: E402
+from authentik.policies.models import PolicyBinding  # noqa: E402
+
+g_parent, g_child = Group.objects.get(name="m6-g-parent"), Group.objects.get(name="m6-g-child")
+u_none, u_child = User.objects.get(username="m6-none"), User.objects.get(username="m6-child-direct")
+for slug, mode, bindings in (
+    ("p3-open", "any", []),
+    ("p3-group-parent", "any", [{"group": g_parent}]),
+    ("p3-group-child-negate", "any", [{"group": g_child, "negate": True}]),
+    ("p3-user", "any", [{"user": u_none}]),
+    ("p3-user-negate", "any", [{"user": u_none, "negate": True}]),
+    ("p3-all", "all", [{"group": g_parent}, {"user": u_child}]),
+    ("p3-any-mixed", "any", [{"group": g_child}, {"user": u_none}]),
+    ("p3-all-negate", "all", [{"group": g_child, "negate": True}, {"user": u_none, "negate": True}]),
+    ("p3-disabled", "any", [{"group": g_parent, "enabled": False}]),
+    ("p3-policy", "any", [{"policy": DummyPolicy.objects.create(
+        name="p3-dummy", result=True, wait_min=0, wait_max=0)}]),
+):
+    p3_app = Application.objects.create(name=slug, slug=slug, policy_engine_mode=mode)
+    for order, binding in enumerate(bindings):
+        PolicyBinding.objects.create(target=p3_app, order=order, **binding)
 transaction.commit()
 print(f"[populate] tokens for {len(subjects)} subjects")
 print("[populate] ok")
