@@ -3,6 +3,7 @@
 pub(crate) mod common;
 pub mod core_application_entitlements;
 pub mod core_application_entitlements_write;
+pub mod core_applications;
 pub mod core_applications_check_access;
 pub mod core_brands;
 pub mod core_brands_write;
@@ -23,7 +24,9 @@ pub mod events_notification_transports_write;
 pub mod events_notifications;
 pub mod events_notifications_write;
 pub mod flows_instances;
+mod oauth2_app_password;
 mod oauth2_code;
+mod oauth2_generated_user;
 pub mod oauth2_discovery;
 pub mod oauth2_introspect;
 mod oauth2_issue;

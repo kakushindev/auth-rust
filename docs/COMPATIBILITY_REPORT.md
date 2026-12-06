@@ -250,7 +250,7 @@ Every list/retrieve route of `core`, `rbac`, `crypto` and `events` is ported exc
 
 | Route | Depends on | Moved to |
 | --- | --- | --- |
-| `core/applications/`, `/{slug}/` | the list runs `PolicyEngine` per application (expression policies are Python) and caches results as pickled `Application` objects; `launch_url` formatting; the polymorphic `ProviderSerializer` | M9 / M9b (policy engine) |
+| `core/applications/`, `/{slug}/` | Batch 47 serves supported searches and warm application-list pages. Detail, cold lists, and unsupported list shapes use Django. See [Application library](#application-library-p3--m9-batch-47). | M9 / M9b (policy engine) |
 | `core/user_consent/`, `/{id}/` | embeds `ApplicationSerializer` | with `core/applications` |
 | `core/authenticated_sessions/`, `/{uuid}/` | `ua_parser` (its regex database, in Python `re` semantics), MaxMind GeoIP/ASN lookups, and the request's own session (`current`) | M8 (sessions write) |
 | `rbac/permissions/roles/` | `object_description` is `str(obj)` for an object of **any** model, so every model's `__str__` would have to be ported | the model layer's `__str__` port |
@@ -451,6 +451,26 @@ Served from Rust on the write engine: `core/application_entitlements`, `events/r
 Rust issues tokens for `grant_type=authorization_code` when the redirect is a strict HTTPS match, and for `grant_type=refresh_token` (rotation, `refresh_token_threshold`, `__check_scopes`, `invalid_scope`). A revoked refresh token still goes to Django, which writes the `suspicious_request` event. Introspection (RFC 7662) and revocation (RFC 7009) are also native, including federated providers' tokens. Revocation by a public client goes to Django. It supports HS256 or RSA/EC signing keys, every `sub_mode`, both issuer modes, `include_claims_in_id_token` with the managed scope mappings, sessions (`sid` and the login event's `amr`) and `offline_access` refresh tokens. The differential checks each JWT signature against the stack's own certificate. `PyJWT` 2.11 output, compared byte for byte in a unit test, fixes the JSON layout and header order. Declined: encryption keys, custom scope mappings and unusual session pickles.
 
 **Intentional deviation: a single-use grant is used once.** Django reads the code or refresh token without a lock and deletes or revokes it only after issuing. On the 2026.8.5 reference, 20 concurrent exchanges of one code issued 20 token sets in each of 25 rounds. 20 concurrent refreshes of one token issued 20 in each of 15 rounds. Rust locks the row (`FOR UPDATE`) and consumes it in the same transaction. Under the same load it issued exactly one token set per grant. The other code requests got `invalid_grant`. The other refresh requests saw a revoked token and went to Django's audit path. RFC 6749 §4.1.2 and §10.4 require this. Sequential replays produce identical responses and rows on both implementations.
+
+### Explicit application-password grants (P3 / M11, batch 49)
+
+Rust serves `client_credentials` and `password` with an explicit username and an application password for an active user. It checks static application bindings, locks the matched credentials during issuance, and commits the LOGIN event, dispatch task, and access token together. Django handles expired matches, session and outpost requests, dynamic bindings, multiple configured scopes, client assertions, and encoded credentials without an explicit username.
+
+The combined gate `79056dd5a083d13e` matched all 1,490 reads and 526 of 531 writes, with five reference variations. It validated signed JWTs, persisted token state, audit events, and authorization denials. `7a6ee18708d44cd0` confirmed 1,098 targeted reads and 44 targeted writes on the same binary with deterministic token fixture order. Django deleted the expired duplicate even when the live token appeared first and still issued a token from the live credential.
+
+### Generated OAuth service users (P3 / M11, batch 50)
+
+For the supported provider-secret path, Rust creates or updates the generated user and saves the generated attribute separately. Both saves run the existing cache invalidation and outgoing sync receivers. Static policy denial retains the user updates. Success writes LOGIN, its dispatch task, and the access token. Signing inputs and mapped claims are selected before allocating the user ID. Custom mappings, fractional token validity, and unsupported user or policy states use Django.
+
+Runtime `f9ce55fcf0cdb518` matched 1,403 of 1,408 reads with five reference variations. Write gate `6ad9f9c16058cd39` used the same binary and matched 100 of 101 OAuth/user writes with one reference variation. The differential covered service-user creation and reuse, preserved profiles, Basic authentication precedence, static policy denial, unbound clients, and fallback before allocation for custom claims and fractional validity.
+
+## Application library (P3 / M9, batch 47)
+
+`GET /api/v3/core/applications/` serves a search when all bindings on the page are static and Rust can serialize the allowed applications. Filtering and pagination run before policy evaluation. With an empty search, Rust uses the user/page entry in Django's application cache. It reloads the cached IDs in order while retaining the current query's pagination metadata. Django fills missing, expired, empty, or unsupported cache entries. Explicit launch URLs take precedence over provider defaults. Superuser full lists, delegated queries, impersonation, unsupported providers, backchannel providers, and formatted launch URLs use Django.
+
+`check_access` detects enabled dynamic bindings and evaluates the static bindings from the same database statement. Batch 47 routed dynamic policies and superuser diagnostics to Django. The read gate for `e46eb9b10cef5994` matched 1,452 cases with one Django diagnostic variation and no product mismatches. Rust served 302 application-list responses and 158 `check_access` responses. The gate also covered page-load and OIDC reads.
+
+Batch 48 adds reputation policies on bearer requests without a session cookie or outpost override. `check_access` evaluates the policy and stores a Django `PolicyResult`. Application searches can read existing results for the same binding and user. The differential covers scope by username and IP, their union, negation, static and dynamic combinations, audit fallback, and cache reuse in both directions. `6d914851d981a52b` passed 1,485 reads and 526 writes with nine reference variations across both suites. The shared pickle decoder also rejects truncated frames.
 
 ## Not verified / open
 

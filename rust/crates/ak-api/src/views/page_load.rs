@@ -49,7 +49,7 @@ fn quote(s: &str) -> Result<String, Decline> {
 }
 
 /// `FileManager(MEDIA).file_url(name)` as JSON text.
-fn file_url(web_path: &str, name: &str) -> Result<String, Decline> {
+pub(crate) fn file_url(web_path: &str, name: &str) -> Result<String, Decline> {
     if name.is_empty() {
         return quote("");
     }
@@ -64,7 +64,7 @@ fn file_url(web_path: &str, name: &str) -> Result<String, Decline> {
 }
 
 /// `FileManager(MEDIA).themed_urls(name)` as JSON text.
-fn themed_urls(web_path: &str, name: &str) -> Result<String, Decline> {
+pub(crate) fn themed_urls(web_path: &str, name: &str) -> Result<String, Decline> {
     if name.is_empty() || !name.contains(THEME) {
         return Ok("null".to_owned());
     }

@@ -1,16 +1,20 @@
-//! `PolicyEngine` (P3), for targets whose enabled bindings are all static:
-//! user or group bindings, no policy.
+//! `PolicyEngine` (P3) for static bindings and supported reputation policies.
 //!
-//! `build()` with no policy bindings evaluates no `PolicyProcess`, so it
-//! neither reads nor writes the policy cache: the result is
-//! `compute_static_bindings` (one aggregate over the bindings) combined by
-//! `_combine_results`. A target with a policy binding declines until the
-//! policy types and their cached `PolicyResult` pickles are ported.
+//! Application searches can reuse cached reputation results. The `check_access`
+//! action recomputes and stores those results. Unsupported bindings go to Django.
 
-use sqlx::PgConnection;
+mod cache_result;
+
+use chrono::{TimeDelta, Utc};
+use sqlx::{Connection as _, PgConnection, Row as _};
 use uuid::Uuid;
 
-use crate::Decline;
+use crate::{
+    Decline, cache,
+    drf::{self, ApiRequest, Context},
+};
+
+use self::cache_result::Binding;
 
 fn db(_: sqlx::Error) -> Decline {
     Decline("policy engine database error")
@@ -39,11 +43,12 @@ const ALL_GROUPS: &str = "WITH g AS (SELECT group_id FROM authentik_core_user_gr
                           authentik_core_groupancestry WHERE descendant_id IN (SELECT group_id \
                           FROM g)";
 
-/// `compute_static_bindings`' aggregate: `total`, and `passing` for an
-/// authenticated user (`$2`).
+/// Check policy support and compute the static result from one DB snapshot.
+/// A concurrent edit must not turn a dynamic target into an empty static one.
 fn static_sql() -> String {
     format!(
-        "SELECT COUNT(*) FILTER (WHERE (group_id IS NOT NULL OR user_id IS NOT NULL) AND \
+        "SELECT COALESCE(BOOL_OR(policy_id IS NOT NULL), FALSE), \
+         COUNT(*) FILTER (WHERE (group_id IS NOT NULL OR user_id IS NOT NULL) AND \
          policy_id IS NULL), COUNT(*) FILTER (WHERE (((user_id = $2 OR group_id IN \
          ({ALL_GROUPS})) AND NOT negate) OR (((user_id <> $2 AND user_id IS NOT NULL) OR \
          (NOT (group_id IN ({ALL_GROUPS}) AND group_id IS NOT NULL) AND group_id IS NOT NULL)) \
@@ -52,79 +57,264 @@ fn static_sql() -> String {
     )
 }
 
-/// `PolicyEngine(pbm, user).build().passing` for `user_id` (`None` for an
-/// anonymous user).
-///
-/// # Errors
-///
-/// A [`Decline`] for a target with a policy binding.
+/// Whether the caller reuses or refreshes cached policy results.
+#[derive(Clone, Copy)]
+pub(crate) enum CacheUse {
+    Existing,
+    Refresh,
+}
+
+async fn binding_counts(
+    conn: &mut PgConnection,
+    pbm: Uuid,
+    user_id: i32,
+) -> Result<(bool, i64, i64), Decline> {
+    sqlx::query_as(sqlx::AssertSqlSafe(static_sql()))
+        .bind(pbm)
+        .bind(user_id)
+        .fetch_one(conn)
+        .await
+        .map_err(db)
+}
+
+/// Evaluate an authenticated user against a target with static bindings only.
+pub(crate) async fn static_passing(
+    conn: &mut PgConnection,
+    pbm: Uuid,
+    mode: Mode,
+    user_id: i32,
+) -> Result<bool, Decline> {
+    let (dynamic, total, matched) = binding_counts(conn, pbm, user_id).await?;
+    if dynamic {
+        return Err(Decline("dynamic policy binding"));
+    }
+    Ok(combine(mode, static_result(mode, total, matched), &[]))
+}
+
+struct ReputationBinding {
+    binding: Binding,
+    check_ip: bool,
+    check_username: bool,
+    threshold: i32,
+    execution_logging: bool,
+}
+
+async fn reputation_bindings(
+    conn: &mut PgConnection,
+    pbm: Uuid,
+) -> Result<Vec<ReputationBinding>, Decline> {
+    let rows = sqlx::query(
+        "SELECT b.policy_binding_uuid, b.policy_id, b.group_id, b.user_id, b.negate, b.timeout, \
+         b.failure_result, b.\"order\", p.execution_logging, r.check_ip, r.check_username, r.threshold \
+         FROM authentik_policies_policybinding b \
+         JOIN authentik_policies_policy p ON p.policy_uuid = b.policy_id \
+         LEFT JOIN authentik_policies_reputation_reputationpolicy r ON r.policy_ptr_id = p.policy_uuid \
+         WHERE b.target_id = $1 AND b.enabled ORDER BY b.\"order\"",
+    )
+    .bind(pbm)
+    .fetch_all(conn)
+    .await
+    .map_err(db)?;
+    rows.iter()
+        .map(|row| {
+            Ok(ReputationBinding {
+                check_ip: row
+                    .try_get::<Option<bool>, _>(9)
+                    .map_err(db)?
+                    .ok_or(Decline("dynamic policy type"))?,
+                check_username: row.try_get(10).map_err(db)?,
+                threshold: row.try_get(11).map_err(db)?,
+                execution_logging: row.try_get(8).map_err(db)?,
+                binding: Binding {
+                    id: row.try_get(0).map_err(db)?,
+                    policy_id: row.try_get(1).map_err(db)?,
+                    target_id: pbm,
+                    group_id: row.try_get(2).map_err(db)?,
+                    user_id: row.try_get(3).map_err(db)?,
+                    negate: row.try_get(4).map_err(db)?,
+                    timeout: row.try_get(5).map_err(db)?,
+                    failure_result: row.try_get(6).map_err(db)?,
+                    order: row.try_get(7).map_err(db)?,
+                },
+            })
+        })
+        .collect()
+}
+
+/// Result of the policy engine for an authenticated user.
 pub(crate) async fn passing(
     conn: &mut PgConnection,
     pbm: Uuid,
     mode: Mode,
-    user_id: Option<i32>,
+    user_id: i32,
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    cache_use: CacheUse,
 ) -> Result<bool, Decline> {
-    let dynamic: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM authentik_policies_policybinding WHERE target_id = $1 AND \
-         enabled AND policy_id IS NOT NULL)",
-    )
-    .bind(pbm)
-    .fetch_one(&mut *conn)
-    .await
-    .map_err(db)?;
-    if dynamic {
-        return Err(Decline("policy binding"));
+    let (dynamic, total, matched) = binding_counts(conn, pbm, user_id).await?;
+    if !dynamic {
+        return Ok(combine(mode, static_result(mode, total, matched), &[]));
     }
-    let (total, passing): (i64, Option<i64>) = if let Some(user_id) = user_id {
-        let (total, passing): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(static_sql()))
-            .bind(pbm)
-            .bind(user_id)
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(db)?;
-        (total, Some(passing))
-    } else {
-        let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM authentik_policies_policybinding WHERE target_id = $1 AND \
-             enabled AND (group_id IS NOT NULL OR user_id IS NOT NULL) AND policy_id IS NULL",
-        )
-        .bind(pbm)
-        .fetch_one(&mut *conn)
+    // Without a session cookie, Django has a SessionStore with its key unset.
+    // Outpost tokens can modify the client's IP.
+    if drf::has_session_cookie(req.headers) || req.headers.contains_key("x-authentik-outpost-token") {
+        return Err(Decline("dynamic policy request"));
+    }
+
+    let mut tx = conn.begin().await.map_err(db)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
         .await
         .map_err(db)?;
-        (total, None)
-    };
-    Ok(combine(mode, total, passing))
+    // Use the same snapshot for static counts and dynamic bindings.
+    let (_, total, matched) = binding_counts(&mut tx, pbm, user_id).await?;
+    let policies = reputation_bindings(&mut tx, pbm).await?;
+    let mut results = Vec::with_capacity(policies.len());
+    for policy in policies {
+        let id = policy.binding.id;
+        let key = result_cache_key(id, user_id);
+        let passing = match cache_use {
+            CacheUse::Existing => {
+                let value = cache::get_live_encoded(&mut tx, Utc::now(), &key)
+                    .await?
+                    .ok_or(Decline("policy cache miss"))?;
+                cache_result::decode(&value, id)?
+            }
+            CacheUse::Refresh => {
+                if policy.execution_logging {
+                    return Err(Decline("policy execution logging"));
+                }
+                let ip = policy.check_ip.then(|| reputation_ip(req)).transpose()?;
+                let passing =
+                    reputation(&mut tx, user_id, ip, policy.check_username, policy.threshold)
+                        .await?
+                        ^ policy.binding.negate;
+                store_result(&mut tx, ctx, &key, &policy.binding, passing).await?;
+                passing
+            }
+        };
+        results.push(passing);
+    }
+    tx.commit().await.map_err(db)?;
+    Ok(combine(mode, static_result(mode, total, matched), &results))
 }
 
-/// `compute_static_bindings`, then `_combine_results` with no dynamic
-/// results and `empty_result = True`.
-fn combine(mode: Mode, total: i64, passing: Option<i64>) -> bool {
-    let matched = passing.unwrap_or(0);
-    if total == 0 && matched == 0 {
-        // No static result: `PolicyResult(empty_result)`.
-        return true;
+fn result_cache_key(binding_id: Uuid, user_id: i32) -> String {
+    format!(
+        "goauthentik.io/policies/{}__None#{user_id}",
+        binding_id.simple()
+    )
+}
+
+fn reputation_ip(req: &ApiRequest<'_>) -> Result<String, Decline> {
+    let name = http::HeaderName::from_static("x-forwarded-for");
+    let forwarded = drf::single_header(req.headers, name)?
+        .and_then(|value| value.to_str().ok())
+        .ok_or(Decline("policy forwarded client IP"))?;
+    let ip = ak_auth::client_ip::from_meta(Some(forwarded), None);
+    if ip.contains('%') {
+        return Err(Decline("policy scoped client IP"));
     }
-    match mode {
+    Ok(ip)
+}
+
+async fn reputation(
+    conn: &mut PgConnection,
+    user_id: i32,
+    ip: Option<String>,
+    check_username: bool,
+    threshold: i32,
+) -> Result<bool, Decline> {
+    // An empty Q() matches every row. Django does not filter by expiry here.
+    sqlx::query_scalar(
+        "SELECT (SELECT COALESCE(SUM(r.score), 0) <= $4::integer FROM \
+         authentik_policies_reputation_reputation r \
+         WHERE ($2::text IS NULL AND NOT $3) OR r.ip = $2::text::inet \
+         OR ($3 AND r.identifier = u.username)) FROM authentik_core_user u WHERE u.id = $1",
+    )
+    .bind(user_id)
+    .bind(ip)
+    .bind(check_username)
+    .bind(threshold)
+    .fetch_one(conn)
+    .await
+    .map_err(db)
+}
+
+async fn store_result(
+    conn: &mut PgConnection,
+    ctx: &Context<'_>,
+    key: &str,
+    binding: &Binding,
+    passing: bool,
+) -> Result<(), Decline> {
+    let timeout = ctx
+        .root_config
+        .ok_or(Decline("policy cache settings"))?
+        .cache_timeout_policies;
+    // Django's BaseCache turns timeout=0 into an already expired row.
+    let ttl = TimeDelta::try_seconds(if timeout == 0 { -1 } else { timeout })
+        .ok_or(Decline("policy cache timeout"))?;
+    let expires = Utc::now()
+        .checked_add_signed(ttl)
+        .ok_or(Decline("policy cache expiry"))?;
+    sqlx::query(
+        "INSERT INTO django_postgres_cache_cacheentry (cache_key, value, expires) VALUES ($1, $2, $3) \
+         ON CONFLICT (cache_key) DO UPDATE SET value = EXCLUDED.value, expires = EXCLUDED.expires",
+    )
+    .bind(cache::make_key(key))
+    .bind(cache_result::encode(binding, passing))
+    .bind(expires)
+    .execute(conn)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+fn static_result(mode: Mode, total: i64, matched: i64) -> Option<bool> {
+    if total == 0 && matched == 0 {
+        return None;
+    }
+    Some(match mode {
         Mode::Any => matched > 0,
         Mode::All => matched == total,
+    })
+}
+
+/// Combines the group/user result and individual policy results.
+fn combine(mode: Mode, static_result: Option<bool>, dynamic: &[bool]) -> bool {
+    match mode {
+        Mode::Any => static_result.unwrap_or(dynamic.is_empty()) || dynamic.iter().any(|&x| x),
+        Mode::All => static_result.unwrap_or(true) && dynamic.iter().all(|&x| x),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, combine};
+    use super::{Mode, combine, static_result};
 
     #[test]
     fn combines_like_compute_static_bindings() {
-        assert!(combine(Mode::Any, 0, None));
-        assert!(combine(Mode::All, 0, Some(0)));
-        assert!(combine(Mode::Any, 2, Some(1)));
-        assert!(!combine(Mode::All, 2, Some(1)));
-        assert!(combine(Mode::All, 2, Some(2)));
-        assert!(!combine(Mode::Any, 1, None));
+        assert_eq!(static_result(Mode::Any, 0, 0), None);
+        assert_eq!(static_result(Mode::All, 0, 0), None);
+        assert_eq!(static_result(Mode::Any, 2, 1), Some(true));
+        assert_eq!(static_result(Mode::All, 2, 1), Some(false));
+        assert_eq!(static_result(Mode::All, 2, 2), Some(true));
+        assert_eq!(static_result(Mode::Any, 1, 0), Some(false));
         // A negated binding can match without a positive static total.
-        assert!(combine(Mode::Any, 0, Some(1)));
-        assert!(!combine(Mode::All, 0, Some(1)));
+        assert_eq!(static_result(Mode::Any, 0, 1), Some(true));
+        assert_eq!(static_result(Mode::All, 0, 1), Some(false));
+    }
+
+    #[test]
+    fn combines_static_and_dynamic_with_default_true_only_when_empty() {
+        assert!(combine(Mode::Any, None, &[]));
+        assert!(!combine(Mode::Any, None, &[false]));
+        assert!(combine(Mode::Any, Some(false), &[false, true]));
+        assert!(combine(Mode::Any, Some(true), &[false]));
+        assert!(combine(Mode::All, None, &[]));
+        assert!(!combine(Mode::All, Some(false), &[true]));
+        assert!(!combine(Mode::All, Some(true), &[false]));
+        assert!(combine(Mode::All, Some(true), &[true, true]));
     }
 }

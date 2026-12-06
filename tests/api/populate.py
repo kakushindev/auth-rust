@@ -402,6 +402,7 @@ for token, model in (("p2-revoke-access", AccessToken), ("p2-revoke-federated", 
 # tree (parent > child > grandchild), and one policy binding.
 from authentik.policies.dummy.models import DummyPolicy  # noqa: E402
 from authentik.policies.models import PolicyBinding  # noqa: E402
+from authentik.policies.reputation.models import Reputation, ReputationPolicy  # noqa: E402
 
 g_parent, g_child = Group.objects.get(name="m6-g-parent"), Group.objects.get(name="m6-g-child")
 u_none, u_child = User.objects.get(username="m6-none"), User.objects.get(username="m6-child-direct")
@@ -421,6 +422,104 @@ for slug, mode, bindings in (
     p3_app = Application.objects.create(name=slug, slug=slug, policy_engine_mode=mode)
     for order, binding in enumerate(bindings):
         PolicyBinding.objects.create(target=p3_app, order=order, **binding)
+p3_launch = OAuth2Provider.objects.create(
+    name="p3-explicit-launch", authorization_flow=authz_flow, invalidation_flow=inval_flow,
+)
+p3_launch.redirect_uris = [
+    RedirectURI(RedirectURIMatchingMode.STRICT, "https://p3.example.test/cb;param=1"),
+]
+p3_launch.save()
+Application.objects.create(
+    name="p3-explicit-launch", slug="p3-explicit-launch", provider=p3_launch,
+    meta_launch_url="https://p3.example.test/start",
+)
+Reputation.objects.create(identifier=u_none.username, ip="192.0.2.42", score=-7)
+Reputation.objects.create(identifier="p3-unrelated", ip="192.0.2.100", score=-1000)
+for suffix, threshold, negate, mode, static_user in (
+    ("pass", -5, False, "any", None),
+    ("deny", -10, False, "any", None),
+    ("negate", -10, True, "any", None),
+    ("mixed-all", -5, False, "all", u_child),
+    ("mixed-any", -10, False, "any", u_none),
+):
+    slug = f"p3-reputation-{suffix}"
+    app = Application.objects.create(name=slug, slug=slug, policy_engine_mode=mode)
+    policy = ReputationPolicy.objects.create(
+        name=slug, check_ip=False, check_username=True, threshold=threshold,
+    )
+    PolicyBinding.objects.create(target=app, policy=policy, negate=negate, order=0)
+    if static_user is not None:
+        PolicyBinding.objects.create(target=app, user=static_user, order=1)
+for suffix, check_ip, check_username, execution_logging, threshold in (
+    ("ip", True, False, False, -1),
+    ("ip-miss", True, False, False, -1),
+    ("both", True, True, False, -10),
+    ("unfiltered", False, False, False, -500),
+    ("audit", False, True, True, -5),
+):
+    slug = f"p3-reputation-{suffix}"
+    app = Application.objects.create(name=slug, slug=slug)
+    policy = ReputationPolicy.objects.create(
+        name=slug, check_ip=check_ip, check_username=check_username,
+        execution_logging=execution_logging, threshold=threshold,
+    )
+    PolicyBinding.objects.create(target=app, policy=policy, order=0)
+
+# Explicit app-password OAuth grants, including an inactive token and an app
+# whose static bindings deny this subject.
+for suffix, expires in (("live", future), ("expired", past)):
+    Token.objects.create(
+        identifier=f"p3-app-password-{suffix}", user=u_none,
+        key=f"p3-app-password-fixture-{suffix}", intent=TokenIntents.INTENT_APP_PASSWORD,
+        expires=expires, expiring=True,
+    )
+Token.objects.create(
+    identifier="p3-app-password-inactive", user=User.objects.get(username="m6-inactive"),
+    key="p3-app-password-fixture-inactive", intent=TokenIntents.INTENT_APP_PASSWORD,
+    expiring=False,
+)
+# In the mixed case the live row must sort before the expired row so an
+# implementation that only checks the first match cannot pass the regression.
+for suffix, key, expires, token_uuid in (
+    ("expired-write", "p3-app-password-fixture-expired-write", past, "b2c9060f-2e4b-427d-b4d8-bd129df82a01"),
+    ("mixed-live", "p3-app-password-fixture-mixed", future, "b2c9060f-2e4b-427d-b4d8-bd129df82a02"),
+    ("mixed-expired", "p3-app-password-fixture-mixed", past, "b2c9060f-2e4b-427d-b4d8-bd129df82a03"),
+):
+    Token.objects.create(
+        identifier=f"p3-app-password-{suffix}", user=u_none, key=key,
+        intent=TokenIntents.INTENT_APP_PASSWORD, expires=expires, expiring=True, token_uuid=token_uuid,
+    )
+PolicyBinding.objects.create(target=Application.objects.get(slug="p2-code-other"), user=u_child, order=0)
+
+# The standard client-secret path creates or updates a service account before
+# evaluating access. Keep these providers separate from the app-password cases.
+custom_generated_mapping = ScopeMapping.objects.create(
+    name="Batch 50 generated grant fixture mapping", scope_name="openid",
+    expression='return {"generated_fixture": True}',
+)
+for case in ("new", "existing", "denied", "unbound", "custom", "fractional"):
+    client_id = f"p3-generated-{case}"
+    provider_name = "p3-existing-provider-name" if case == "existing" else client_id
+    slug = "p3-existing-application-slug" if case == "existing" else client_id
+    provider = OAuth2Provider.objects.create(
+        name=provider_name, client_id=client_id, client_secret=f"fixture-client-secret-{client_id}",
+        client_type=ClientTypes.CONFIDENTIAL, issuer_mode=IssuerMode.PER_PROVIDER,
+        sub_mode=SubModes.USER_USERNAME, signing_key=generated[PrivateKeyAlg.RSA],
+        authorization_flow=authz_flow, invalidation_flow=inval_flow,
+        include_claims_in_id_token=case == "custom",
+        access_token_validity="seconds=3600.5" if case == "fractional" else "hours=1",
+    )
+    provider.property_mappings.add(custom_generated_mapping if case == "custom" else code_mappings[0])
+    if case != "unbound":
+        app = Application.objects.create(name=f"Generated {case}", slug=slug, provider=provider)
+        if case == "denied":
+            PolicyBinding.objects.create(target=app, user=u_child, order=0)
+    if case == "existing":
+        User.objects.create(
+            username=f"ak-{provider_name}-client_credentials", name="Prior fixture name",
+            email="preserved@example.test", path="prior/path", attributes={"keep": [True, 17]},
+            password="!existing-fixture", is_active=True, last_login=past,
+        )
 transaction.commit()
 print(f"[populate] tokens for {len(subjects)} subjects")
 print("[populate] ok")

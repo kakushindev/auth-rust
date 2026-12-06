@@ -10,7 +10,7 @@
 use crate::{
     Answer, Decline,
     drf::{self, ApiRequest, Context},
-    policy::{self, Mode},
+    policy::{self, CacheUse, Mode},
     py::QueryDict,
 };
 
@@ -87,8 +87,16 @@ pub async fn check_access(
             ALLOW,
         ));
     };
-    let passing =
-        policy::passing(&mut conn, pbm, Mode::parse(&mode)?, Some(subject.user_id)).await?;
+    let passing = policy::passing(
+        &mut conn,
+        pbm,
+        Mode::parse(&mode)?,
+        subject.user_id,
+        ctx,
+        req,
+        CacheUse::Refresh,
+    )
+    .await?;
     Ok(drf::json(
         200,
         &TestResult {

@@ -11,6 +11,7 @@ use crate::{
     py::QueryDict,
     pyjson::PyJson,
     views::{
+        oauth2_app_password,
         oauth2_code::{self, Exchange},
         oauth2_discovery::cors_headers,
         oauth2_refresh,
@@ -186,7 +187,20 @@ pub(crate) async fn token(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Ans
     let grant_field = match form.get("grant_type").unwrap_or_default() {
         "authorization_code" => "code",
         "refresh_token" => "refresh_token",
-        "client_credentials" | "password" | "urn:ietf:params:oauth:grant-type:device_code" => {
+        "client_credentials" | "password" => {
+            let exchange = oauth2_app_password::exchange(
+                ctx,
+                req,
+                &form,
+                provider_id,
+                &client_id,
+                &client_secret,
+                &redirect_uris,
+            )
+            .await?;
+            return exchange_response(exchange, req, &redirect_uris);
+        }
+        "urn:ietf:params:oauth:grant-type:device_code" => {
             return Err(Decline("token grant"));
         }
         _ => return error_response(req, &redirect_uris, TokenError::UnsupportedGrantType),
@@ -224,11 +238,23 @@ pub(crate) async fn token(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Ans
         )
         .await?
     };
+    exchange_response(exchange, req, &redirect_uris)
+}
+
+fn exchange_response(
+    exchange: Exchange,
+    req: &ApiRequest<'_>,
+    redirect_uris: &str,
+) -> Result<Answer, Decline> {
     match exchange {
         Exchange::Issued(answer) => Ok(answer),
-        Exchange::Rejected => error_response(req, &redirect_uris, TokenError::InvalidGrant),
-        Exchange::InvalidScope => error_response(req, &redirect_uris, TokenError::InvalidScope),
+        Exchange::Rejected => invalid_grant(req, redirect_uris),
+        Exchange::InvalidScope => error_response(req, redirect_uris, TokenError::InvalidScope),
     }
+}
+
+pub(super) fn invalid_grant(req: &ApiRequest<'_>, redirect_uris: &str) -> Result<Answer, Decline> {
+    error_response(req, redirect_uris, TokenError::InvalidGrant)
 }
 
 #[cfg(test)]

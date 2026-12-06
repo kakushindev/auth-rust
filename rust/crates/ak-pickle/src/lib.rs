@@ -197,7 +197,12 @@ pub fn loads(data: &[u8]) -> Result<Value, Error> {
                 r.byte()?; // PROTO
             }
             0x95 => {
-                r.take(8)?; // FRAME
+                let len = r.len(8)?;
+                // CPython's accelerated reader checks that the whole frame
+                // is present, then reads opcodes from the byte stream.
+                if len > r.data.len() - r.pos {
+                    return Err(Error::Truncated);
+                }
             }
             b'.' => return pop(&mut stack), // STOP
             b'N' => stack.push(Value::None),
@@ -572,6 +577,35 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex"))
             .collect()
+    }
+
+    #[test]
+    fn frames_match_cpython_on_truncation_and_boundary_reads() {
+        // A frame that announces more data than the reader has.
+        assert!(matches!(
+            loads(&unhex("80059503000000000000004e2e")),
+            Err(Error::Truncated)
+        ));
+        // The accelerated CPython decoder also reads an operand across a frame boundary.
+        let value = loads(&unhex("80059503000000000000008c0261622e")).expect("boundary read");
+        assert_eq!(value.as_str(), Some("ab"));
+    }
+
+    #[test]
+    fn frames_accept_multiple_frames_and_large_unframed_fields() {
+        let value = write::Obj::List(vec![
+            write::Obj::str(&"ab".repeat(20_000)),
+            write::Obj::str(&"cd".repeat(20_000)),
+            write::Obj::Bytes(vec![b'e'; 75_000]),
+            write::Obj::Bool(false),
+        ]);
+        let decoded = loads(&write::dumps(&value)).expect("valid pickle");
+        let entries = decoded.items().expect("list");
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].as_str(), Some("ab".repeat(20_000).as_str()));
+        assert_eq!(entries[1].as_str(), Some("cd".repeat(20_000).as_str()));
+        assert!(matches!(&entries[2], Value::Bytes(data) if data.len() == 75_000));
+        assert!(matches!(entries[3], Value::Bool(false)));
     }
 
     /// Python's `str()` of a big int, for the one vector beyond `i128`.

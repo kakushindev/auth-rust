@@ -1058,7 +1058,21 @@ def oauth2_token_form_results():
         ("expired refresh token for another provider",
          b"client_id=m8-oidc-ec&client_secret=m8-secret-ec&" + refresh + b"p2-fixture-refresh-expired", True),
         ("revoked refresh token uses Django audit", fixture_client + refresh + b"p2-fixture-refresh-revoked", False),
-        ("client credentials grant uses Django", fixture_client + b"grant_type=client_credentials&username=not-a-user", False),
+        ("client credentials unknown user", fixture_client + b"grant_type=client_credentials&username=not-a-user", True),
+        ("password grant invalid app password", fixture_client + b"grant_type=password&username=m6-none&password=missing", True),
+        ("app password owner mismatch",
+         fixture_client + b"grant_type=password&username=m6-child-direct&password=p3-app-password-fixture-live", True),
+        ("app password inactive owner",
+         fixture_client + b"grant_type=password&username=m6-inactive&password=p3-app-password-fixture-inactive", True),
+        ("API token cannot be used as an app password",
+         fixture_client + b"grant_type=password&username=m6-none&password=m7-m6-none", True),
+        ("expired app password keeps Django deletion",
+         fixture_client + b"grant_type=password&username=m6-none&password=p3-app-password-fixture-expired", False),
+        ("generated service-user secret mismatch",
+         b"client_id=p3-generated-new&client_secret=fixture-wrong-secret&grant_type=client_credentials", False),
+        ("client assertion takes precedence over generated service user",
+         b"client_id=p3-generated-new&client_secret=fixture-client-secret-p3-generated-new&"
+         b"grant_type=client_credentials&client_assertion_type=unsupported", False),
     ]
     results = [run_case("oauth2_token", path, None, method="POST", data=body, extra=form,
                         expected=(400, rust), label=label) for label, body, rust in cases]
@@ -1145,6 +1159,48 @@ def oauth2_discovery_cases():
     return cases
 
 
+def application_list_cases():
+    """P3: the user library's `ApplicationViewSet.list`."""
+    base = "/api/v3/core/applications/"
+    return [
+        base,
+        base + q(page_size=3),
+        base + q(page_size=4, page=2),
+        base + q(page_size=4, page=99),
+        base + q(search="p3"),
+        base + q(search="m4 app"),
+        base + q(search="example.test"),
+        base + q(ordering="-slug"),
+        base + q(ordering="group,-name"),
+        base + q(ordering="provider"),
+        base + q(group="m4"),
+        base + q(slug="p3-open"),
+        base + q(only_with_launch_url="true"),
+        base + q(only_with_launch_url="TRUE", page_size=5),
+        base + q(superuser_full_list="true"),
+        base + q(for_user="1"),
+        base + q(search="p3", page_size=3, page=2),
+        base + q(search="p3-group"),
+    ]
+
+
+def application_list_results():
+    """Exercise cold and warm caches, static/dynamic policy and explicit launch."""
+    base = "/api/v3/core/applications/"
+    token = "m7-m6-none"
+    return [
+        run_case("core_applications", base + params, token, label=label, expected=(200, native))
+        for params, label, native in (
+            (q(slug="p3-open", page_size=1), "application list cold cache", False),
+            # The legacy cache key omits the filter, so this page still contains p3-open.
+            (q(slug="p3-user", page_size=1), "application list warm cache", True),
+            (q(search="p3-user", slug="p3-user"), "application list static search", True),
+            (q(search="p3-policy", slug="p3-policy"), "application list policy search", False),
+            (q(search="p3-explicit-launch"), "application list explicit launch URL", True),
+        )
+    ]
+
+
 def check_access_cases():
     """P3: `ApplicationViewSet.check_access` over the static-binding
     applications, for every token."""
@@ -1155,6 +1211,63 @@ def check_access_cases():
         f"{base}p3-user/check_access/?for_user=1",
         f"{base}a.b/check_access/",
     ]
+
+
+def check_access_policy_results():
+    base = "/api/v3/core/applications/"
+    return [
+        run_case("core_applications_check_access", f"{base}{slug}/check_access/", "m7-m6-none",
+                 label=label, expected=(200, native))
+        for slug, label, native in (
+            ("p3-disabled", "check_access disabled binding", True),
+            ("p3-policy", "check_access enabled dynamic binding", False),
+        )
+    ]
+
+
+def reputation_policy_results(only):
+    """Refresh Django's per-binding result via check_access, then use its warm cache."""
+    base = "/api/v3/core/applications/"
+    token = "m7-m6-none"
+    results = []
+    apps = not only or "core_applications" in only.split(",")
+    check_access = not only or "core_applications_check_access" in only.split(",")
+    if not (apps or check_access):
+        return results
+    user = admin_get("/api/v3/core/users/" + q(username="m6-none"))["results"][0]["pk"]
+    for variant, passing in (
+        ("pass", True), ("deny", False), ("negate", True), ("mixed-all", False), ("mixed-any", True),
+        ("ip", True), ("ip-miss", False), ("both", False), ("unfiltered", True), ("audit", True),
+    ):
+        slug = f"p3-reputation-{variant}"
+        path = base + q(search=slug, slug=slug)
+        fixture_ip = {"X-Forwarded-For": "192.0.2.42"}
+        other_ip = {"X-Forwarded-For": "192.0.2.43"}
+        evaluate_headers = other_ip if variant == "ip-miss" else fixture_ip
+        # With the other IP, a fresh evaluation of the IP-only policy denies
+        # access. Returning the allowed app proves the cached result was used.
+        hit_headers = other_ip if variant == "ip" else evaluate_headers
+        slugs = [slug] if passing else []
+        if apps and (variant == "pass" or not check_access):
+            results.append(run_case("core_applications", path, token, extra=evaluate_headers,
+                                    label=f"reputation {variant} cold list", expected=(200, False),
+                                    expected_slugs=slugs))
+            # This cache entry came from Django on all three stacks.
+            results.append(run_case("core_applications", path, token, extra=hit_headers,
+                                    label=f"reputation {variant} Django-written cache", expected=(200, True),
+                                    expected_slugs=slugs))
+        if check_access:
+            results.append(run_case("core_applications_check_access", f"{base}{slug}/check_access/", token,
+                                    extra=evaluate_headers,
+                                    label=f"reputation {variant} check_access", expected=(200, variant != "audit"),
+                                    expected_json={"passing": passing, "messages": [], "log_messages": []}))
+        if apps:
+            results.append(run_case("core_applications", path, token, extra=hit_headers,
+                                    label=f"reputation {variant} warm list", expected=(200, True), expected_slugs=slugs))
+            results.append(run_case("core_applications", base + q(search=slug, slug=slug, for_user=user),
+                                    "m7-akadmin", extra=hit_headers, label=f"reputation {variant} Django reads cache",
+                                    expected=(200, False), expected_slugs=slugs))
+    return results
 
 
 def page_load_cases():
@@ -1171,6 +1284,7 @@ def page_load_cases():
 ENDPOINTS = {
     "page_load": page_load_cases,
     "core_applications_check_access": check_access_cases,
+    "core_applications": application_list_cases,
     "oauth2_discovery": oauth2_discovery_cases,
     "oauth2_userinfo": oauth2_userinfo_cases,
     "flows_instances": flow_cases,
@@ -1226,6 +1340,25 @@ def fetch(base, path, token, method="GET", data=None, extra=None):
     return harness.fetch(base, path, token, method=method, data=data, extra=extra)
 
 
+def without_policy_diagnostics(response):
+    """Compare the verdict separately from Django's process-wide log capture."""
+    status, headers, wire = response
+    if status != 200:
+        return None
+    try:
+        body = json.loads(harness.decoded_body(headers, wire))
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or not isinstance(body.get("log_messages"), list):
+        return None
+    log_fields = {"timestamp", "log_level", "logger", "event", "attributes"}
+    if any(not isinstance(log, dict) or set(log) != log_fields for log in body["log_messages"]):
+        return None
+    body["log_messages"] = []
+    headers = {key: value for key, value in headers.items() if key not in {"content-encoding", "content-length"}}
+    return status, headers, json.dumps(body).encode()
+
+
 # The three stacks are asked at once. Each stack still receives every
 # token's requests one after another in suite order (a case finishes on all
 # three before the token's next case starts), so what each stack sees is
@@ -1234,7 +1367,8 @@ def fetch(base, path, token, method="GET", data=None, extra=None):
 FETCHERS = concurrent.futures.ThreadPoolExecutor(max_workers=64)
 
 
-def run_case(name, path, token, *, method="GET", data=None, extra=None, expected=None, label=None):
+def run_case(name, path, token, *, method="GET", data=None, extra=None, expected=None, label=None,
+             expected_json=None, expected_slugs=None):
     """One case: the same request to the three stacks, then the buckets."""
     if os.environ.get("API_CASE_SERIAL"):
         ref, ref2, cand = (fetch(base, path, token, method, data, extra) for base in (REF, REF2, CAND))
@@ -1247,6 +1381,12 @@ def run_case(name, path, token, *, method="GET", data=None, extra=None, expected
     noise_kinds = {harness.kind(d) for d in harness.compare(ref, ref2)}
     if not diffs:
         bucket = "equal"
+    elif name == "core_applications_check_access" and not rust and (
+        all(clean := [without_policy_diagnostics(r) for r in (ref, ref2, cand)])
+        and not any(harness.compare(clean[0], other) for other in clean[1:])
+    ):
+        # Keep the original differences in the report. Only diagnostics can vary here.
+        bucket = "nondeterministic"
     elif all(harness.kind(d) in noise_kinds for d in diffs):
         bucket = "nondeterministic"
     else:
@@ -1258,6 +1398,16 @@ def run_case(name, path, token, *, method="GET", data=None, extra=None, expected
             bucket = "different"
         if rust != rust_expected:
             diffs.append(f"expected {method} {'Rust' if rust_expected else 'Django'} route")
+            bucket = "different"
+    if expected_json is not None or expected_slugs is not None:
+        try:
+            payloads = [json.loads(harness.decoded_body(headers, wire)) for _, headers, wire in (ref, ref2, cand)]
+            if expected_slugs is not None:
+                payloads = [[app["slug"] for app in body["results"]] for body in payloads]
+        except (ValueError, TypeError, KeyError):
+            payloads = None
+        if payloads != [expected_json if expected_slugs is None else expected_slugs] * 3:
+            diffs.append("unexpected policy response or application slugs")
             bucket = "different"
     if bucket == "different":
         print(f"DIFF {label or token} {method} {path}: " + "; ".join(diffs)[:600], flush=True)
@@ -1292,6 +1442,10 @@ def main():
     )
     args = ap.parse_args()
 
+    application_results = (
+        application_list_results() if not args.only or "core_applications" in args.only.split(",") else []
+    )
+    application_results += reputation_policy_results(args.only)
     tokens = [None, "not-a-token", "m7-expired", "m7-recovery"] + [f"m7-{s}" for s in SUBJECTS]
     # Case lists read the reference through admin_get, so build them first,
     # in suite order.
@@ -1328,9 +1482,10 @@ def main():
             t = futures[future]
             for index, case in future.result():
                 done[(index, t)] = case
-    results = [done[key] for key in sorted(done)]
+    results = application_results + [done[key] for key in sorted(done)]
     form_results = {"oauth2_userinfo": userinfo_form_results, "oauth2_token": oauth2_token_form_results,
-                    "oauth2_introspect": oauth2_introspect_form_results}
+                    "oauth2_introspect": oauth2_introspect_form_results,
+                    "core_applications_check_access": check_access_policy_results}
     for name, cases in form_results.items():
         if not args.only or name in args.only.split(","):
             results.extend(cases())

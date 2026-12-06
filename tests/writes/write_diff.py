@@ -118,7 +118,7 @@ def encode_long(n):
     return n.to_bytes((n.bit_length() + 8) // 8, "little", signed=True)
 
 
-def background_rows(changes):
+def background_rows(changes, ipc_events, ipc_tasks):
     """Indexes of `changes` that no case request wrote."""
     out = set()
     for i, c in enumerate(changes):
@@ -129,26 +129,27 @@ def background_rows(changes):
         # REST writes. Keep the messages produced by REST group_send calls.
         if c["tbl"] == WEBSOCKET_MEMBERSHIPS and c["op"] in {"INSERT", "DELETE"}:
             out.add(i)
-    events = {}
     for i, c in enumerate(changes):
         row = c["new"] or {}
         http = ((row.get("context") or {}).get("http_request") or {}) if c["tbl"] == "authentik_events_event" else {}
         if str(http.get("user_agent", "")).startswith(IPC_AGENT):
             out.add(i)
-            events[uuid.UUID(row["event_uuid"])] = i
+            ipc_events.add(encode_long(uuid.UUID(row["event_uuid"]).int))
     # `event_trigger_dispatch(event_uuid)`: the pickled UUID's `int`.
-    tasks = set()
+    # The event, task and task log may land in separate capture windows.
     for i, c in enumerate(changes):
         row = c["new"] or c["old"] or {}
-        if c["tbl"] != "authentik_tasks_task" or not str(row.get("message", "")).startswith("\\x"):
+        if (c["tbl"] != "authentik_tasks_task"
+                or row.get("actor_name") != "authentik.events.tasks.event_trigger_dispatch"
+                or not str(row.get("message", "")).startswith("\\x")):
             continue
         message = bytes.fromhex(row["message"][2:])
-        if any(encode_long(u.int) in message for u in events):
+        if any(event in message for event in ipc_events):
             out.add(i)
-            tasks.add(row["message_id"])
+            ipc_tasks.add(row["message_id"])
     for i, c in enumerate(changes):
         row = c["new"] or c["old"] or {}
-        if c["tbl"] == "authentik_tasks_tasklog" and row.get("task_id") in tasks:
+        if c["tbl"] == "authentik_tasks_tasklog" and row.get("task_id") in ipc_tasks:
             out.add(i)
     return out
 
@@ -175,13 +176,13 @@ def pickle_ops(hexstr):
     return out
 
 
-def take_changes(container):
+def take_changes(container, background):
     rows = psql(container, (
         "WITH d AS (DELETE FROM m8cap.changes RETURNING *) "
         "SELECT coalesce(json_agg(json_build_object('tbl', tbl, 'op', op, 'old', old, 'new', new) ORDER BY id), '[]') FROM d;"
     ))
     changes = json.loads(rows.strip() or "[]")
-    skip = background_rows(changes)
+    skip = background_rows(changes, *background)
     kept = [c for i, c in enumerate(changes) if i not in skip]
     for c in kept:
         for side in ("old", "new"):
@@ -443,11 +444,19 @@ def resolve(base, path):
 
     def one(m):
         kind, name = m.group(1), m.group(2)
+        if kind == "app":
+            # The list caches allowed applications by user and page, so a
+            # filtered list can still return the application from a prior lookup.
+            path = f"/api/v3/core/applications/{urllib.parse.quote(name, safe='')}/"
+            status, _, body = request(base, "GET", path, ADMIN, None, None)
+            if status == 404:
+                return "00000000-0000-4000-8000-000000000000"
+            assert status == 200 and body["slug"] == name, (name, status)
+            return str(body["pk"])
         lookup = {
             "role": "/api/v3/rbac/roles/?name=",
             "notification": "/api/v3/events/notifications/?body=",
             "initial": "/api/v3/rbac/initial_permissions/?name=",
-            "app": "/api/v3/core/applications/?slug=",
             "entitlement": "/api/v3/core/application_entitlements/?name=",
             "user": "/api/v3/core/users/?username=",
             "group": "/api/v3/core/groups/?name=",
@@ -1854,6 +1863,30 @@ RSA_CLIENT = {"client_id": "m8-oidc-rsa", "client_secret": "m8-secret-rsa"}
 EC_CLIENT = {"client_id": "p2-prod-ec", "client_secret": "p2-prod-secret-ec"}
 RSA_CODE = {**RSA_CLIENT, "grant_type": "authorization_code", "redirect_uri": "https://rp.example.test/cb",
             "code": "p2-prod-code-rsa"}
+APP_PASSWORD = {
+    **RSA_CLIENT, "client_secret": "unused-in-explicit-fixture", "username": "m6-none",
+    "password": "p3-app-password-fixture-live", "scope": "openid",
+}
+APP_PASSWORD_CLEANUP = {
+    "expired_app_password": "p3-app-password-expired-write",
+    "issue_after_password_cleanup": "p3-app-password-mixed-expired",
+}
+GENERATED_GRANTS = {
+    "oauth2 generated service user created": ("new", "client_credentials", "issue", "INSERT"),
+    "oauth2 generated service user reused": ("new", "client_credentials", "issue", "UPDATE"),
+    "oauth2 generated service user preserves profile": ("existing", "password", "issue", "UPDATE"),
+    "oauth2 generated service user saved before denial": ("denied", "client_credentials", "invalid_grant", "INSERT"),
+    "oauth2 unbound service client denied": ("unbound", "client_credentials", "invalid_grant", None),
+    "oauth2 generated user with custom claims uses Django": ("custom", "client_credentials", "issue", "INSERT"),
+    "oauth2 generated user with fractional validity uses Django": ("fractional", "client_credentials", "issue", "INSERT"),
+}
+GENERATED_BASIC_CASE = "oauth2 generated service user reused"
+GENERATED_FALLBACK_CASES = {
+    "oauth2 generated user with custom claims uses Django",
+    "oauth2 generated user with fractional validity uses Django",
+}
+GENERATED_APP_CACHE = "public::1:goauthentik.io/policies/app_access/batch50_generated_fixture"
+GENERATED_ATTRIBUTE = "goauthentik.io/user/generated"
 # name -> (form, outcome): "issue", "invalid_grant", "invalid_scope" or "django".
 PROD_CODE_CASES = {
     "oauth2 code RS256 session offline exchange": (RSA_CODE, "issue"),
@@ -1882,13 +1915,33 @@ PROD_CODE_CASES = {
     "oauth2 revoke wrong secret": (
         {"client_id": "m8-oidc-rsa", "client_secret": "nope", "token": "p2-prod-refresh-keep"}, "revoke"),
     "oauth2 revoke without client": ({"token": "p2-prod-refresh-keep"}, "revoke"),
+    "oauth2 explicit app password client credentials": ({**APP_PASSWORD, "grant_type": "client_credentials"}, "issue"),
+    "oauth2 explicit app password grant": ({**APP_PASSWORD, "grant_type": "password"}, "issue"),
+    "oauth2 explicit app password denied by static binding": (
+        {**APP_PASSWORD, "grant_type": "password", "client_id": OAUTH_OTHER_CLIENT}, "invalid_grant"),
+    "oauth2 expired app password is deleted": (
+        {**APP_PASSWORD, "grant_type": "password", "password": "p3-app-password-fixture-expired-write"},
+        "expired_app_password"),
+    "oauth2 valid app password with expired duplicate": (
+        {**APP_PASSWORD, "grant_type": "password", "password": "p3-app-password-fixture-mixed"},
+        "issue_after_password_cleanup"),
+    **{
+        name: ({
+            "client_id": f"p3-generated-{case}", "client_secret": f"fixture-client-secret-p3-generated-{case}",
+            "grant_type": grant, "scope": "openid",
+        }, outcome)
+        for name, (case, grant, outcome, _) in GENERATED_GRANTS.items()
+    },
 }
 OAUTH_REVOKE_PATH = "/application/o/revoke/"
 
 
 def prod_code_cases():
     return [(name, "POST", OAUTH_REVOKE_PATH if outcome == "revoke" else OAUTH_CODE_PATH, None,
-             urllib.parse.urlencode(form).encode("ascii"), "application/x-www-form-urlencoded")
+             urllib.parse.urlencode(
+                 {**form, "client_id": "unused-fixture-id", "client_secret": "unused-fixture-secret"}
+                 if name == GENERATED_BASIC_CASE else form
+             ).encode("ascii"), "application/x-www-form-urlencoded")
             for name, (form, outcome) in PROD_CODE_CASES.items()]
 
 
@@ -1936,9 +1989,64 @@ def prod_verify_jwt(token, cert_pem, kid):
     return claims
 
 
+def generated_user_changes(changes, case, first_op, check):
+    if first_op is None:
+        return [], changes
+    saves = [i for i, row in enumerate(changes) if row["tbl"] == "authentik_core_user"]
+    check(len(saves) == 2, "expected update_or_create and generated attribute save")
+    if len(saves) != 2:
+        return [], changes
+    prefix_end = next((i for i in range(saves[-1] + 1, len(changes))
+                       if changes[i]["tbl"] not in {"authentik_tasks_task", "authentik_tasks_tasklog",
+                                                    "django_postgres_cache_cacheentry"}), len(changes))
+    before, after = (changes[index] for index in saves)
+    first, final = before["new"], after["new"]
+    check(before["op"] == first_op and after["op"] == "UPDATE" and first == after["old"],
+          "unexpected user save sequence")
+    expected = {
+        "username": generated_username(case),
+        "name": f"Autogenerated user from application Generated {case} (client credentials)",
+        "path": f"goauthentik.io/apps/{'p3-existing-application-slug' if case == 'existing' else f'p3-generated-{case}'}",
+        "type": "service_account", "is_active": True,
+    }
+    check(all(final.get(key) == value for key, value in expected.items()), "incorrect service user defaults")
+    check(final["attributes"] == {**first["attributes"], GENERATED_ATTRIBUTE: True}, "incorrect generated attribute")
+    check(all(first[key] == final[key] for key in first if key not in {"attributes", "last_updated"}),
+          "attribute save changed other user fields")
+    if before["old"] is None:
+        check(first["attributes"] == {} and first["password"] == "", "incorrect new service-user model defaults")
+    else:
+        previous = before["old"]
+        check(all(first[key] == previous[key] for key in first
+                  if key not in {"last_login", "name", "path", "type", "last_updated"}),
+              "update_or_create overwrote existing user fields")
+    prefix = changes[:prefix_end]
+    cache_deletes = [c["old"]["cache_key"] for c in prefix
+                     if c["tbl"] == "django_postgres_cache_cacheentry" and c["op"] == "DELETE"]
+    check(cache_deletes.count(GENERATED_APP_CACHE) == 1
+          and all(key.startswith("public::1:goauthentik.io/policies/app_access/") for key in cache_deletes),
+          "expected service-user save to invalidate the seeded application cache")
+    sync_actors = {"authentik.providers.scim.tasks.scim_sync_direct_dispatch",
+                   "authentik.enterprise.providers.google_workspace.tasks.google_workspace_sync_direct_dispatch"}
+    for batch in (changes[saves[0] + 1:saves[1]], changes[saves[1] + 1:prefix_end]):
+        actors = [c["new"]["actor_name"] for c in batch if c["tbl"] == "authentik_tasks_task"]
+        check(all(actors.count(actor) == 1 for actor in sync_actors), "missing user sync dispatch after save")
+    check(all(c["tbl"] in {"authentik_core_user", "django_postgres_cache_cacheentry",
+                           "authentik_tasks_task", "authentik_tasks_tasklog"} for c in prefix),
+          "unexpected model audit during service-user save")
+    return prefix, changes[prefix_end:]
+
+
+def generated_username(case):
+    provider = "p3-existing-provider-name" if case == "existing" else f"p3-generated-{case}"
+    return f"ak-{provider}-client_credentials"
+
+
 def prod_code_outcome(db, name, response, changes, start, end):
     form, outcome = PROD_CODE_CASES[name]
     client = form["client_id"]
+    app_password = form["grant_type"] in {"client_credentials", "password"}
+    generated = GENERATED_GRANTS.get(name)
     status, headers, payload = response
     errors = []
 
@@ -1946,13 +2054,26 @@ def prod_code_outcome(db, name, response, changes, start, end):
         if not ok:
             errors.append(message)
 
+    cleanup, changes = generated_user_changes(changes, generated[0], generated[3], check) if generated else ([], changes)
+    if outcome in APP_PASSWORD_CLEANUP:
+        removed = [i for i, change in enumerate(changes)
+                   if change["tbl"] == "authentik_core_token" and change["op"] == "DELETE"]
+        check(len(removed) == 1, "expected one expired app-password row to be deleted")
+        if len(removed) == 1:
+            cleanup, changes = changes[:removed[0] + 1], changes[removed[0] + 1:]
+            check(cleanup[-1]["old"]["identifier"] == APP_PASSWORD_CLEANUP[outcome],
+                  "wrong app-password row deleted")
+            check(all(c["tbl"] in {"authentik_events_event", "authentik_tasks_task", "authentik_tasks_tasklog"}
+                      and c["op"] == "INSERT" for c in cleanup[:-1]), "unexpected cleanup side effects")
+        outcome = "issue" if outcome == "issue_after_password_cleanup" else "invalid_grant"
+
     if outcome != "issue":
         check(status == 400 and isinstance(payload, dict) and payload.get("error") == outcome,
               f"expected {outcome}")
         check(not changes, "rejection wrote rows")
         if isinstance(payload, dict) and "request_id" in payload:
             payload = {**payload, "request_id": "<request id>"}
-        return [status, headers, payload], changes, errors
+        return [status, headers, payload], cleanup + changes, errors
 
     meta = prod_code_key(db, client)
     payload = payload if isinstance(payload, dict) else {}
@@ -1981,6 +2102,10 @@ def prod_code_outcome(db, name, response, changes, start, end):
             check(type(values["iat"]) is int and int(start.timestamp()) <= values["iat"] <= int(end.timestamp()),
                   f"{where} iat outside the request")
             values["iat"] = "<iat>"
+        if app_password and "auth_time" in values:
+            check(type(values["auth_time"]) is int and int(start.timestamp()) <= values["auth_time"] <= int(end.timestamp()),
+                  f"{where} auth_time outside the request")
+            values["auth_time"] = "<auth_time>"
         if "exp" in values:
             values["exp"] = stamp(values["exp"], "exp")
         return values
@@ -1993,17 +2118,39 @@ def prod_code_outcome(db, name, response, changes, start, end):
         safe_payload["refresh_token"] = "<refresh token>"
 
     tables = [(c["tbl"], c["op"]) for c in changes]
+    audit_tables = (
+        [("authentik_events_event", "INSERT"), ("authentik_tasks_task", "INSERT"),
+         ("authentik_tasks_tasklog", "INSERT")] if app_password else []
+    )
     if form["grant_type"] == "authorization_code":
         tail = [(OAUTH_CODE_TABLE, "DELETE")]
     else:
         tail = [(PROD_REFRESH_TABLE, "UPDATE")] if refresh else []
-    expected = [(OAUTH_ACCESS_TABLE, "INSERT")] + ([(PROD_REFRESH_TABLE, "INSERT")] if refresh else []) + tail
+    expected = audit_tables + [(OAUTH_ACCESS_TABLE, "INSERT")] + ([(PROD_REFRESH_TABLE, "INSERT")] if refresh else []) + tail
     check(tables == expected, f"unexpected writes {tables}")
     safe_changes = json.loads(json.dumps(changes))
     if tables == expected:
+        if app_password:
+            event = safe_changes[0]["new"]
+            context = event["context"]
+            if generated:
+                username = generated_username(generated[0])
+                check(context.get("auth_method") == "oauth_client_secret" and "auth_method_args" not in context
+                      and context.get("application", {}).get("name") == f"Generated {generated[0]}",
+                      "incorrect generated user audit context")
+                check(all(values.get("sub") == username for values in claims.values()), "wrong generated JWT subject")
+            else:
+                username = form["username"]
+                credential = "p3-app-password-mixed-live" if cleanup else "p3-app-password-live"
+                check(context.get("auth_method") == "token"
+                      and context.get("auth_method_args") == {"identifier": credential}
+                      and context.get("application", {}).get("name") == client, "incorrect login audit context")
+            check(event["action"] == "login" and event["user"]["username"] == username, "incorrect login audit")
+            check(refresh is None, "app-password grant has a refresh token")
         at_hash = base64.urlsafe_b64encode(hashlib.sha256(access.encode("ascii")).digest()[:16]).rstrip(b"=").decode()
         for change, (validity, token, label) in zip(
-                safe_changes, [(meta["access"], access, "access"), (meta["refresh"], refresh, "refresh")]):
+                safe_changes[len(audit_tables):],
+                [(meta["access"], access, "access"), (meta["refresh"], refresh, "refresh")]):
             if change["op"] != "INSERT":
                 break
             row = change["new"]
@@ -2013,6 +2160,11 @@ def prod_code_outcome(db, name, response, changes, start, end):
             expires = datetime.datetime.fromisoformat(row["expires"])
             check(stored.get("exp") == int(expires.timestamp()), f"stored {label} exp differs from expires")
             row["expires"] = "<expires>"
+            if app_password:
+                written = datetime.datetime.fromisoformat(row["auth_time"])
+                check(int(written.timestamp()) == stored.get("auth_time"), "stored auth_time differs from the row")
+                check(row["session_id"] is None, "app-password grant unexpectedly has a session")
+                row["auth_time"] = "<auth_time>"
             if label == "refresh":
                 check(stored.get("at_hash") == at_hash, "refresh at_hash is not the access token's")
                 stored["at_hash"] = "<at_hash>"
@@ -2020,7 +2172,7 @@ def prod_code_outcome(db, name, response, changes, start, end):
                 check(claims["access_token"]["exp"] == int(expires.timestamp()), "access JWT exp differs")
             row["_id_token"] = scrub(stored, f"stored {label}")
             row["id"] = "<pk>"
-    return [status, headers, safe_payload], safe_changes, errors
+    return [status, headers, safe_payload], cleanup + safe_changes, errors
 
 
 def self_test(results):
@@ -2075,6 +2227,7 @@ def main():
     pool = concurrent.futures.ThreadPoolExecutor(len(STACKS))
     known = dict(zip(STACKS, pool.map(lambda db: preexisting(db), (db for _, db in STACKS.values()))))
     norm = {name: Normalizer(known[name]) for name in STACKS}
+    background = {name: (set(), set()) for name in STACKS}
     certificate_times = {name: {} for name in STACKS}
     report_secret = os.urandom(32)
     user_passwords = {name: UserPasswords(report_secret) for name in STACKS}
@@ -2095,6 +2248,7 @@ def main():
         oauth_code_case = OAUTH_CODE_CASES.get(name)
         prod_case = name in PROD_CODE_CASES
         prod_django = prod_case and PROD_CODE_CASES[name][1] == "django"
+        prod_cleanup = prod_case and PROD_CODE_CASES[name][1] in APP_PASSWORD_CLEANUP
         prod_revoke = prod_case and PROD_CODE_CASES[name][1] == "revoke"
         oauth_django = oauth_code_case is not None and oauth_code_case[0] == "invalid_client"
         user_create = USER_CREATE_CASES.get(name)
@@ -2129,16 +2283,33 @@ def main():
                 seed_certificate_outpost_reference(db)
             if name == CERTIFICATE_LEGACY_PATCH:
                 seed_certificate_legacy(db)
-            take_changes(db)
+            if name in GENERATED_GRANTS:
+                # The read suite may have populated different user-page cache
+                # entries under concurrent sessions. Start each write case
+                # with the same cache state on its three fixture stacks.
+                psql(db, f"""
+                    DELETE FROM django_postgres_cache_cacheentry
+                    WHERE starts_with(cache_key, 'public::1:goauthentik.io/policies/app_access/');
+                    INSERT INTO django_postgres_cache_cacheentry (cache_key, value, expires)
+                    VALUES ('{GENERATED_APP_CACHE}', 'gAVOLg==', now() + interval '1 hour')
+                    ON CONFLICT (cache_key) DO UPDATE SET expires = EXCLUDED.expires;
+                """)
+            take_changes(db, background[stack])
+            previous_user_id = (int(psql(db, "SELECT last_value FROM authentik_core_user_id_seq;"))
+                                if name in GENERATED_FALLBACK_CASES else None)
             since = time.time() - 2
             start = token_clock(db) if token_case or oauth_code_case or prod_case else None
             try:
                 authorization = f"Basic {OAUTH_BASIC_VALUE}" if name == OAUTH_BASIC_CASE else None
+                if name == GENERATED_BASIC_CASE:
+                    form = PROD_CODE_CASES[name][0]
+                    encoded = base64.b64encode(f"{form['client_id']}:{form['client_secret']}".encode("ascii"))
+                    authorization = "Basic " + encoded.decode("ascii")
                 status, headers, payload = request(
                     base, method, resolved, token, resolved_body, ctype, authorization=authorization,
                 )
                 end = token_clock(db) if token_case or oauth_code_case or prod_case else None
-                changes = take_changes(db)
+                changes = take_changes(db, background[stack])
             finally:
                 if grant_ids:
                     ids = ", ".join(map(str, grant_ids))
@@ -2193,6 +2364,13 @@ def main():
                 response, changes = norm[stack].walk(response, since), norm[stack].walk(changes, since)
             elif prod_case:
                 response, changes, oauth_errors = prod_code_outcome(db, name, response, changes, start, end)
+                if previous_user_id is not None:
+                    created_ids = [c["new"]["id"] for c in changes
+                                   if c["tbl"] == "authentik_core_user" and c["op"] == "INSERT"]
+                    if created_ids != [previous_user_id + 1]:
+                        oauth_errors.append("unsupported provider settings consumed an extra user ID before delegation")
+                if PROD_CODE_CASES[name][0]["grant_type"] in {"client_credentials", "password"}:
+                    response, changes = norm[stack].walk(response, since), norm[stack].walk(changes, since)
             elif oauth_code_case:
                 expected_error, overrides = oauth_code_case
                 expected_code = oauth_codes[stack][overrides.get("code", OAUTH_CODE)]
@@ -2292,8 +2470,8 @@ def main():
             diffs.append("User write invariant")
             bucket = "different"
         if oauth_code_case or prod_case:
-            if oauth_django or prod_django:
-                expected_trace, route_error = [], "expected Django redirect fallback"
+            if oauth_django or prod_django or prod_cleanup or name in GENERATED_FALLBACK_CASES:
+                expected_trace, route_error = [], "expected Django OAuth fallback"
             elif prod_revoke:
                 expected_trace, route_error = ["oauth2_revoke"], "expected X-Authentik-Rs: oauth2_revoke"
             else:

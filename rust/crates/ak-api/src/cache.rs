@@ -24,6 +24,24 @@ pub fn make_key(key: &str) -> String {
     format!("public::1:{key}")
 }
 
+/// Read a live encoded value without touching or removing the entry.
+/// # Errors
+/// A database error.
+pub(crate) async fn get_live_encoded(
+    conn: &mut PgConnection,
+    now: DateTime<Utc>,
+    key: &str,
+) -> Result<Option<String>, Decline> {
+    sqlx::query_scalar(
+        "SELECT value FROM django_postgres_cache_cacheentry WHERE cache_key = $1 AND expires >= $2",
+    )
+    .bind(make_key(key))
+    .bind(now)
+    .fetch_optional(conn)
+    .await
+    .map_err(|_| Decline("database error"))
+}
+
 /// A pickled value this module can read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PyValue {

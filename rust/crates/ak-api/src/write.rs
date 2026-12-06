@@ -323,7 +323,7 @@ pub(crate) struct Audit<'a> {
 }
 
 /// `Brand` for the request (`BrandMiddleware`), `None` for the fallback.
-async fn brand(
+pub(crate) async fn brand(
     ctx: &Context<'_>,
     req: &ApiRequest<'_>,
 ) -> Result<Option<ak_events::event::BrandRef>, Decline> {

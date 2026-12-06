@@ -111,31 +111,57 @@ fn access_token(req: &ApiRequest<'_>, query: &QueryDict) -> Result<Option<String
     Ok(query.get("access_token").map(str::to_owned))
 }
 
-/// A managed mapping's value for the user, or `None` (it declines).
-fn mapping_value(
-    digest: &str,
-    user: &(String, String, String),
-    groups: &[String],
-) -> Option<Vec<(String, PyJson)>> {
-    let (username, name, email) = user;
-    match digest {
-        OPENID | OFFLINE_ACCESS | AUTHENTIK_API => Some(Vec::new()),
-        EMAIL => Some(vec![
-            ("email".to_owned(), PyJson::str(email)),
-            ("email_verified".to_owned(), PyJson::Bool(false)),
-        ]),
-        PROFILE => Some(vec![
-            ("name".to_owned(), PyJson::str(name)),
-            ("given_name".to_owned(), PyJson::str(name)),
-            ("preferred_username".to_owned(), PyJson::str(username)),
-            ("nickname".to_owned(), PyJson::str(username)),
-            (
-                "groups".to_owned(),
-                PyJson::List(groups.iter().map(|g| PyJson::str(g)).collect()),
-            ),
-        ]),
-        _ => None,
+pub(super) enum ClaimMapping {
+    Empty,
+    Email,
+    Profile,
+}
+
+impl ClaimMapping {
+    fn parse(expression: &str) -> Result<Self, Decline> {
+        let digest = hex::encode(Sha256::digest(expression.as_bytes()));
+        match digest.as_str() {
+            OPENID | OFFLINE_ACCESS | AUTHENTIK_API => Ok(Self::Empty),
+            EMAIL => Ok(Self::Email),
+            PROFILE => Ok(Self::Profile),
+            _ => Err(Decline("scope mapping not reproduced")),
+        }
     }
+
+    fn value(&self, user: &(String, String, String), groups: &[String]) -> Vec<(String, PyJson)> {
+        let (username, name, email) = user;
+        match self {
+            Self::Empty => Vec::new(),
+            Self::Email => vec![
+                ("email".to_owned(), PyJson::str(email)),
+                ("email_verified".to_owned(), PyJson::Bool(false)),
+            ],
+            Self::Profile => vec![
+                ("name".to_owned(), PyJson::str(name)),
+                ("given_name".to_owned(), PyJson::str(name)),
+                ("preferred_username".to_owned(), PyJson::str(username)),
+                ("nickname".to_owned(), PyJson::str(username)),
+                (
+                    "groups".to_owned(),
+                    PyJson::List(groups.iter().map(|g| PyJson::str(g)).collect()),
+                ),
+            ],
+        }
+    }
+}
+
+pub(super) async fn claim_mappings(
+    conn: &mut sqlx::PgConnection,
+    provider: i32,
+    scopes: &[String],
+) -> Result<Vec<ClaimMapping>, Decline> {
+    let expressions: Vec<String> = sqlx::query_scalar(MAPPINGS_SQL)
+        .bind(provider)
+        .bind(scopes)
+        .fetch_all(conn)
+        .await
+        .map_err(db)?;
+    expressions.iter().map(|expr| ClaimMapping::parse(expr)).collect()
 }
 
 /// `always_merger.merge(base, value)` for the flat values above.
@@ -164,13 +190,17 @@ pub(super) async fn scope_claims(
     user_id: i32,
     user: &(String, String, String),
 ) -> Result<Vec<(String, PyJson)>, Decline> {
-    let expressions: Vec<String> = sqlx::query_scalar(MAPPINGS_SQL)
-        .bind(provider)
-        .bind(scopes)
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(db)?;
-    if expressions.is_empty() {
+    let mappings = claim_mappings(conn, provider, scopes).await?;
+    mapped_claims(conn, &mappings, user_id, user).await
+}
+
+pub(super) async fn mapped_claims(
+    conn: &mut sqlx::PgConnection,
+    mappings: &[ClaimMapping],
+    user_id: i32,
+    user: &(String, String, String),
+) -> Result<Vec<(String, PyJson)>, Decline> {
+    if mappings.is_empty() {
         return Ok(Vec::new());
     }
     // `request.user.groups.all()`, in the relation's row order.
@@ -185,11 +215,8 @@ pub(super) async fn scope_claims(
     .await
     .map_err(db)?;
     let mut final_claims = Vec::new();
-    for expression in &expressions {
-        let digest = hex::encode(Sha256::digest(expression.as_bytes()));
-        let value =
-            mapping_value(&digest, user, &groups).ok_or(Decline("scope mapping not reproduced"))?;
-        merge(&mut final_claims, value);
+    for mapping in mappings {
+        merge(&mut final_claims, mapping.value(user, &groups));
     }
     Ok(final_claims)
 }

@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     Decline, drf::ApiRequest, keys, pyjson::PyJson, session::request_is_secure,
-    views::oauth2_userinfo::scope_claims,
+    views::oauth2_userinfo::{self, ClaimMapping, mapped_claims},
 };
 
 const ACR_AUTHENTIK_DEFAULT: &str = "goauthentik.io/providers/oauth2/default";
@@ -43,6 +43,22 @@ pub(super) struct Provider {
     has_signing_key: bool,
     has_encryption_key: bool,
     slug: Option<String>,
+}
+
+impl Provider {
+    /// Load the configured native claim mappings only when they go in the ID token.
+    pub(super) async fn claim_mappings(
+        &self,
+        conn: &mut PgConnection,
+        provider_id: i32,
+        scopes: &[String],
+    ) -> Result<Vec<ClaimMapping>, Decline> {
+        if self.include_claims_in_id_token {
+            oauth2_userinfo::claim_mappings(conn, provider_id, scopes).await
+        } else {
+            Ok(Vec::new())
+        }
+    }
 }
 
 /// A grant's owner and context: the code or refresh token being exchanged.
@@ -378,6 +394,20 @@ impl<'a> Minter<'a> {
         client_id: &'a str,
         grant: &Grant,
     ) -> Result<Self, Decline> {
+        let mappings = provider.claim_mappings(conn, provider_id, &grant.scopes).await?;
+        Self::with_mappings(conn, provider, signer, issuer, client_id, grant, &mappings).await
+    }
+
+    /// Mint from an already loaded mapping set, even if the request has to create the user first.
+    pub(super) async fn with_mappings(
+        conn: &mut PgConnection,
+        provider: &Provider,
+        signer: &'a Signer,
+        issuer: &'a str,
+        client_id: &'a str,
+        grant: &Grant,
+        mappings: &[ClaimMapping],
+    ) -> Result<Self, Decline> {
         let user: User = sqlx::query_as(
             "SELECT username, name, email, uuid, attributes FROM authentik_core_user WHERE id = $1",
         )
@@ -406,12 +436,8 @@ impl<'a> Minter<'a> {
             }
             _ => return Err(Decline("token sub mode")),
         };
-        let claims = if provider.include_claims_in_id_token {
-            let names = (user.username, user.name, user.email);
-            scope_claims(conn, provider_id, &grant.scopes, grant.user_id, &names).await?
-        } else {
-            Vec::new()
-        };
+        let names = (user.username, user.name, user.email);
+        let claims = mapped_claims(conn, mappings, grant.user_id, &names).await?;
         let now = now()?;
         let (sid, amr) = match grant.session_id.as_deref() {
             Some(key) => (

@@ -89,6 +89,7 @@ enum Route<'a> {
     OidcJwks(&'a str),
     OidcToken,
     ApplicationCheckAccess(&'a str),
+    ApplicationsList,
     OidcIntrospect,
     OidcRevoke,
     OidcUserinfo,
@@ -207,6 +208,9 @@ fn route(path: &str) -> Option<Route<'_>> {
             Viewset::List => Route::FlowsList,
             Viewset::Detail(slug) => Route::FlowsRetrieve(slug),
         });
+    }
+    if path == "/api/v3/core/applications/" {
+        return Some(Route::ApplicationsList);
     }
     if let Some(slug) = views::core_applications_check_access::slug_of(path) {
         return Some(Route::ApplicationCheckAccess(slug));
@@ -405,6 +409,11 @@ async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
             Box::pin(views::oauth2_jwks::jwks(ctx, req, slug)).await,
         ),
         Route::OidcJwks(_) => ("oauth2_jwks", Err(Decline("method"))),
+        Route::ApplicationsList if req.method == "GET" => (
+            "core_applications",
+            Box::pin(views::core_applications::list(ctx, req, &query)).await,
+        ),
+        Route::ApplicationsList => ("core_applications", Err(Decline("method"))),
         Route::ApplicationCheckAccess(slug) => (
             "core_applications_check_access",
             Box::pin(views::core_applications_check_access::check_access(

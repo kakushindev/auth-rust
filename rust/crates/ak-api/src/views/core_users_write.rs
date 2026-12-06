@@ -71,6 +71,45 @@ fn db(_: sqlx::Error) -> Decline {
     Decline("database error")
 }
 
+/// Active-user save receivers shared by the API and the generated OAuth service user.
+pub(super) async fn user_post_save(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    user_id: i32,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), Decline> {
+    sqlx::query(
+        "DELETE FROM \"django_postgres_cache_cacheentry\" WHERE \"cache_key\"::text ~ $1",
+    )
+    .bind(cache::make_key("goauthentik.io/policies/app_access/.*"))
+    .execute(&mut *conn)
+    .await
+    .map_err(db)?;
+    for (table, actor) in SYNC_PROVIDERS {
+        let found: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM \"{table}\")"
+        )))
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db)?;
+        if found {
+            ak_events::task::enqueue(
+                conn,
+                tenant,
+                actor,
+                vec![
+                    Obj::Str("authentik.core.models.User".to_owned()),
+                    Obj::Int(i128::from(user_id)),
+                ],
+                now,
+            )
+            .await
+            .map_err(|_| Decline("task enqueue"))?;
+        }
+    }
+    Ok(())
+}
+
 /// `EmailValidator()`, declining what it does not reproduce.
 fn email(value: &str) -> Result<Option<String>, Decline> {
     match emailvalidator::validate(value) {
@@ -539,43 +578,13 @@ impl Resource for Users {
         if row.get("is_active").and_then(Value::as_bool) != Some(true) {
             return Err(Decline("user deactivation"));
         }
-        sqlx::query(
-            "DELETE FROM \"django_postgres_cache_cacheentry\" WHERE \"cache_key\"::text ~ $1",
-        )
-        .bind(cache::make_key("goauthentik.io/policies/app_access/.*"))
-        .execute(&mut *conn)
-        .await
-        .map_err(db)?;
         let tenant: Uuid = sqlx::query_scalar(
             "SELECT \"tenant_uuid\" FROM \"authentik_tenants_tenant\" WHERE \"schema_name\" = 'public'",
         )
         .fetch_one(&mut *conn)
         .await
         .map_err(db)?;
-        let id = row_id(row)?;
-        for (table, actor) in SYNC_PROVIDERS {
-            let found: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT EXISTS (SELECT 1 FROM \"{table}\")"
-            )))
-            .fetch_one(&mut *conn)
-            .await
-            .map_err(db)?;
-            if found {
-                ak_events::task::enqueue(
-                    conn,
-                    tenant,
-                    actor,
-                    vec![
-                        Obj::Str("authentik.core.models.User".to_owned()),
-                        Obj::Int(i128::from(id)),
-                    ],
-                    ctx.now,
-                )
-                .await
-                .map_err(|_| Decline("task enqueue"))?;
-            }
-        }
-        Ok(())
+        user_post_save(conn, tenant, row_id(row)?, ctx.now).await
     }
 
     /// `validate_roles`: only a newly assigned direct role needs `change_role`.
