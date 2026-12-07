@@ -1,0 +1,53 @@
+# P5 worker differential (differential.py): the workers of the three stacks
+# of tests/differential/http/compose.yml. They are in the `worker` profile,
+# so `up -d` leaves them out; differential.py starts them by name. The
+# candidate's Python worker and its Rust worker (`authentik native-worker`,
+# the ported actors) share cand-db's task queue.
+x-worker: &worker
+  command: worker
+  env_file: "${API_REF_ENV_FILE:?run via tests/api/run.sh}"
+  profiles: [worker]
+  shm_size: 512mb
+
+services:
+  ref-worker:
+    <<: *worker
+    image: ghcr.io/goauthentik/server:2026.2.7
+    depends_on: [ref-db]
+    environment:
+      AUTHENTIK_POSTGRESQL__HOST: ref-db
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__USER: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${PG_PASS}
+  ref2-worker:
+    <<: *worker
+    image: ghcr.io/goauthentik/server:2026.2.7
+    depends_on: [ref2-db]
+    environment:
+      AUTHENTIK_POSTGRESQL__HOST: ref2-db
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__USER: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${PG_PASS}
+  cand-worker:
+    <<: *worker
+    image: ${CANDIDATE_IMAGE:-authentik-rs-candidate:dev}
+    depends_on: [cand-db]
+    environment:
+      AUTHENTIK_POSTGRESQL__HOST: cand-db
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__USER: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${PG_PASS}
+  cand-native:
+    <<: *worker
+    image: ${CANDIDATE_IMAGE:-authentik-rs-candidate:dev}
+    entrypoint: ["/bin/authentik", "native-worker"]
+    command: []
+    depends_on: [cand-db]
+    environment:
+      AUTHENTIK_POSTGRESQL__HOST: cand-db
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__USER: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${PG_PASS}
+      AUTHENTIK_LOG_LEVEL: info
+    volumes:
+      - ${CAND_BINARY:?the worker suite needs CAND_BINARY}:/bin/authentik:ro
