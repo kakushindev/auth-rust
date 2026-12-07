@@ -158,6 +158,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ak-worker"
+version = "2026.2.7"
+dependencies = [
+ "ak-auth",
+ "ak-events",
+ "ak-pickle",
+ "base64 0.23.0",
+ "chrono",
+ "flate2",
+ "hex",
+ "serde_json",
+ "sha2 0.11.0",
+ "sqlx",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "2.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -447,6 +466,7 @@ name = "authentik"
 version = "2026.2.7"
 dependencies = [
  "ak-api",
+ "ak-worker",
  "arc-swap",
  "argh",
  "askama",

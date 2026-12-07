@@ -175,6 +175,7 @@ x509-parser = "= 0.18.1"
 hmac = "= 0.13.0"
 subtle = "= 2.6.1"
 unicode-normalization = "= 0.1.25"
+flate2 = "= 1.1.9"
 ak-passwords = { path = "./crates/ak-passwords" }
 ak-schema-guard = { path = "./crates/ak-schema-guard" }
 
@@ -328,6 +329,7 @@ core = [
   "proxy",
   "ak-common/core",
   "dep:ak-api",
+  "dep:ak-worker",
   "dep:chrono",
   "dep:pyo3",
   "dep:sqlx"]
@@ -352,6 +354,7 @@ pyo3-build-config.workspace = true
 
 [dependencies]
 ak-api = { path = "./crates/ak-api", optional = true }
+ak-worker = { path = "./crates/ak-worker", optional = true }
 chrono = { workspace = true, optional = true }
 ak-axum.workspace = true
 ak-client = { workspace = true, optional = true }

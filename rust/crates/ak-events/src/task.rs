@@ -143,6 +143,48 @@ pub async fn enqueue(
     args: Vec<Obj>,
     now: DateTime<Utc>,
 ) -> Result<Uuid, Error> {
+    enqueue_with(conn, tenant, actor_name, args, None, None, now).await
+}
+
+/// The object a task relates to (`rel_obj=`): its model's content type and
+/// `str(pk)`.
+pub struct RelObj<'a> {
+    pub app_label: &'a str,
+    pub model: &'a str,
+    pub id: String,
+}
+
+/// `actor.send_with_options(args=…, rel_obj=…, uid=…)`: `ModelDataMiddleware`
+/// moves both options onto the row before the message is encoded, so the
+/// message is the one `enqueue` writes.
+///
+/// # Errors
+///
+/// A database error, an unknown content type, or a tenant value this port
+/// does not pickle.
+pub async fn enqueue_with(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    actor_name: &str,
+    args: Vec<Obj>,
+    rel_obj: Option<RelObj<'_>>,
+    uid: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<Uuid, Error> {
+    let (content_type, rel_id) = match rel_obj {
+        Some(rel) => {
+            let id: i32 = sqlx::query_scalar(
+                "SELECT id FROM django_content_type WHERE app_label = $1 AND model = $2",
+            )
+            .bind(rel.app_label)
+            .bind(rel.model)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(Error::Unsupported("content type"))?;
+            (Some(id), Some(rel.id))
+        }
+        None => (None, None),
+    };
     let tenant_obj = tenant_obj(conn, tenant).await?;
     let message_id = Uuid::new_v4();
     let body = dumps(&message(actor_name, args, tenant_obj, message_id, now));
@@ -150,13 +192,16 @@ pub async fn enqueue(
         "INSERT INTO authentik_tasks_task (message_id, queue_name, actor_name, message, state, \
          mtime, retries, eta, result, result_expiry, tenant_id, rel_obj_content_type_id, \
          rel_obj_id, _uid, _messages, _previous_messages, aggregated_status) VALUES ($1, \
-         'default', $2, $3, 'queued', $4, 0, NULL, NULL, NULL, $5, NULL, NULL, NULL, '[]', '[]', '')",
+         'default', $2, $3, 'queued', $4, 0, NULL, NULL, NULL, $5, $6, $7, $8, '[]', '[]', '')",
     )
     .bind(message_id)
     .bind(actor_name)
     .bind(&body)
     .bind(now)
     .bind(tenant)
+    .bind(content_type)
+    .bind(rel_id)
+    .bind(uid)
     .execute(&mut *conn)
     .await?;
     sqlx::query(
