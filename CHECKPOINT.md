@@ -2,7 +2,21 @@
 
 Durable resume point for the authentik → Rust rewrite. Update at the end of every batch.
 
-## Active priority — 2026-12-06
+## Active priority — 2026-12-07
+
+Resume on `main` at `f2dc318` (batches 51–53 committed after a full gate on that exact tree: reads 18,330 equal + 9 Django-served variations of 18,339; writes 544 equal + 5 variations of 549; session, logout and schema guards pass).
+
+### Batch 54 — P3 executor storage decision (characterization, no runtime change)
+
+- **Characterized** the first anonymous `GET /api/v3/flows/executor/default-authentication-flow/?query=next%3D%252F` on the reference. Django sends the identification challenge and creates a session: a new key, an `authentik_session` JWT cookie, and a row with `last_ip` and `last_user_agent`. The pickled data holds `authentik/flows/get` (`QueryDict`), `authentik/flows/history` (`[]`) and `authentik/flows/plan`, 2,913 bytes in total. The planner also writes `goauthentik.io/flows/planner/<flow_pk>#None`, 2,008 bytes; another stored plan is 1,020 bytes.
+- **Finding:** the session's `FlowPlan` pickle is not a pure function of the plan. `FlowStageBinding.stage` (an `InheritanceForeignKey`) and every relation a stage view reads (`password_stage`, `captcha_stage`, `enrollment_flow`, `sources`, ...) populate `_state.fields_cache` during the request, and that cache is pickled with the cyclic `stage_ptr` → subclass references. Byte-for-byte equality would mean reproducing each Django attribute access in each stage view.
+- **Decision (P3):** session and flow-cache pickles written by Rust must be *semantically* equal to Django's, not byte-equal. When unpickled by the reference image they must give the same `FlowPlan` with the same `flow_pk`, binding PKs, stage classes and field values, marker classes and their binding PKs, and the same context, ignoring `_state.fields_cache` and memo identity. Django must also continue the flow from a Rust-written session, and the reverse must hold. Rust then stays free to omit lazily loaded caches. The harness needs a session/cache normalizer that unpickles in the reference image. Model-pickle field order comes from Django metadata (`concrete_fields` attnames), captured by a generator like `/home/coder/.cache/ak-scripts/stage_meta.py` and checked into the repo.
+- **Next action:**
+  1. Add that normalizer to `tests/writes/write_diff.py` (or a new executor harness) and prove it detects seeded plan differences.
+  2. Generate the stage/binding/flow pickle metadata.
+  3. Implement the first slice: an anonymous first `GET` of the default authentication flow (planner without flow policies, `StageMarker`/`ReevaluateMarker`, session creation and cookie, the planner cache write, the identification challenge without sources or passkeys). Everything else declines.
+
+### Batch 53 (Codex) — status
 
 Resume on `main` at `afd2991` with the Batch 50 runtime already in Git. The [production-first order](docs/MIGRATION_PLAN.md#production-first-order-decided-2026-11-30) (blob `5f34bd0`) supersedes the next actions in the historical entries below.
 
