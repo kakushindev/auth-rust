@@ -1,10 +1,39 @@
 # Checkpoint
 
-Durable resume point for the authentik → Rust rewrite. Update at the end of every batch.
+Durable resume point for the authentik → Rust rewrite.
 
 ## Active priority — 2026-12-07
 
-Resume on `main` at `f2dc318` (batches 51–53 committed after a full gate on that exact tree: reads 18,330 equal + 9 Django-served variations of 18,339; writes 544 equal + 5 variations of 549; session, logout and schema guards pass).
+Resume on `main` at `ad0c737`, which records the storage decision after `f2dc318`. Batches 51–53 passed a full gate on `f2dc318`: reads 18,330 equal plus nine Django-served variations out of 18,339, writes 544 equal plus five variations out of 549, with session, logout and schema checks passing.
+
+### Batch 56 — P3 / M9 native password and authenticator-validation skip
+
+- Rust now serves the default authentication flow through the password stage and the validation skip. Every step requires the session to hold exactly the state the previous Rust step wrote; anything else declines, and Django can continue any of these sessions. Steps: password `GET` (`views/flow_password.rs`), password `POST`, and the authenticator-validation `GET` for a user without devices (`views/flow_login.rs`).
+  - Each `GET` and `POST` runs the binding's `ReevaluateMarker`: the blueprint's managed expression policies, recognized by SHA-256, with each `PolicyResult` stored like `PolicyProcess` (`raw_result=True`).
+  - The password `GET` stores the reputation total as the initial score and resolves the avatar through `avatar::resolve`. It declines when a recovery flow is configured.
+  - The password `POST` requires `InbuiltBackend` first and an exact username. It declines a wrong password or an outdated hash before writing, so Django records the failure. It adds `auth_method`, `auth_method_args` and `user_backend` to the context, replaces `pending_user` with a `backend`-annotated user, appends the history entry and pops the binding.
+  - The validation step needs `not_configured_action = skip`, a zero `last_auth_threshold` and no row in any device table. It stores an empty device-challenge list and calls `stage_ok`.
+- `tests/api/run.sh` gains `EXECUTOR_IDENTIFICATION=1`, which runs the login-sequence check with Rust required.
+- **VERIFIED.**
+  - Executor login sequence: all five steps (identification GET/POST, password GET/POST, validation GET) on the Rust route and equal to both Django references in responses and normalized session state, including the initial score.
+  - Default executor suite with `EXECUTOR_REQUIRE_RUST=1`: PASS with 10 seeded differences detected.
+  - Unit tests: 54 ak-api and 7 + 1 ak-pickle pass; strict Clippy on ak-api and the server passes.
+  - Full gate on the preceding Codex identification-POST binary `c0898e042e5b7bec`, which uses the same source except these modules: reads 18,332 equal + 7 Django variations of 18,339, writes 544 + 5, executor PASS, schema guards pass.
+- Next action: the `user_login` GET. `login()` with `cycle_key`, `_auth_user_*` and CSRF rotation; the `user_logged_in` receivers (`last_login`, LOGIN event with method and args stored as `login_event`, `AuthenticatedSession`, reputation +1); `set_session_duration` and `set_session_ip`; then `_flow_done`'s final redirect challenge.
+
+### P3 / M9 — native identification
+
+- **VERIFIED** first GET on candidate `801262d407ec82b3`. [Production-first plan](docs/MIGRATION_PLAN.md#production-first-order-decided-2026-11-30), blob `5f34bd0`. The cold anonymous GET served Rust and produced Django-compatible session and planner state. Django resumed that session. Two simultaneous cold GETs resulted in one Rust response, one Django response and two distinct, equivalent sessions. The low-rate fixture verified the Django error challenge and state after throttle exhaustion. Build, 60 unit tests, strict Clippy, three schema guards, session/logout checks, 2,942 equal reads with three Django variations, and 149 equal writes with one Django variation passed. The job's aggregate failure came from the outdated POST fixture's marker assertion, which is covered by the separate corrected candidate below.
+- The preceding snapshot `5517272710271d32` passed the full API differential with 18,333 equal reads plus six Django variations and 544 equal writes plus five Django variations. The concurrent-flow lock correction followed that snapshot.
+- **VERIFIED** ordinary POST characterization `identification-9b6a1b730345b41c` using the `801262d407ec82b3` binary. Django accepted the Rust session on successful POST, preserved its anonymous identity and history, and continued to the password challenge. `pending-user-56fca4bc7884ff17` independently verified Django can read the Rust representation of all 16 pending-user fields, including UTC timestamps and both last-login states.
+- **IMPLEMENTED_UNVERIFIED** bounded native identification POST in the live tree. RED `identification-native-red-e797bfb104073e9c` produced equivalent POST and password responses but failed the missing native POST route. Retest the strict route and Django password continuation, then run the affected integration checks. Evidence is under `rust/target/m8-jobs/`.
+
+### Batch 55 — P3 / M9 executor semantic oracle and model metadata
+
+- **VERIFIED** candidate `32b497bab256c47f` (base `ad0c737`; [production-first plan](docs/MIGRATION_PLAN.md#production-first-order-decided-2026-11-30), blob `5f34bd0`). All three cases matched both Django references: initial identification challenge and cookie, direct continuation of the untouched session, and continuation that preserves a context marker absent from the planner cache. The state comparator verified the same four stage bindings in session and planner cache. The oracle detected ten seeded differences and all three schema guards passed. All requests exercised Django fallback. Evidence is in `rust/target/m8-jobs/executor-32b497bab256c47f/`.
+- Candidate `20187a855fae99b3` built from the December 7 runtime and passed the initial two-case executor differential, schema guards, ten seeded normalizer checks and pinned metadata regeneration. The final snapshot reuses that binary. Review added a continuation before the oracle rewrites the test session and validates non-object challenge responses before accessing fields.
+- The new oracle compares Django model concrete fields, resolved stage classes, marker classes and binding references, and context without including lazy model caches. Seeded perturbations cover session history and ordered query data as well. The existing metadata generator records the model classes and field ordering for the pinned blueprint's bindings and stages.
+- Next P3 / M9 action: implement the anonymous first executor GET from Batch 54. Use the metadata in `rust/crates/ak-api/src/views/flow_pickle_metadata.json` for model pickles, support `QueryDict` dictionary items in the Rust writer, and run the three-stack executor fixture with `EXECUTOR_REQUIRE_RUST=1` to require Rust on the first GET and Django continuation of its session.
 
 ### Batch 54 — P3 executor storage decision (characterization, no runtime change)
 

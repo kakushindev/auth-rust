@@ -276,6 +276,9 @@ fn route(path: &str) -> Option<Route<'_>> {
 /// Whether `serve` might answer `method path`; cheap, for the server to skip
 /// everything else.
 pub fn handles(method: &str, path: &str) -> bool {
+    if is_initial_flow_executor_path(path) {
+        return matches!(method, "GET" | "POST");
+    }
     match (method, route(path)) {
         // A POST-only action: Django answers the 405.
         (_, Some(Route::NotificationsMarkAllSeen | Route::OidcIntrospect | Route::OidcRevoke)) => {
@@ -337,6 +340,65 @@ pub async fn serve(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         }
     }
     outcome
+}
+
+#[must_use]
+pub fn is_initial_flow_executor_path(path: &str) -> bool {
+    path == "/api/v3/flows/executor/default-authentication-flow/"
+}
+
+/// The public executor uses the backend's anonymous throttle before publishing a plan.
+pub enum ExecutorAdmission {
+    Allowed,
+    Throttled,
+    Unavailable,
+}
+
+/// Serve supported default-flow identification requests after Django checks the throttle.
+pub async fn serve_initial_flow_executor<F: Future<Output = ExecutorAdmission>>(
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    throttle: F,
+) -> Outcome {
+    if !is_initial_flow_executor_path(req.path) {
+        return Outcome::Decline(Decline("executor path"));
+    }
+    let Ok(query) = py::QueryDict::parse(req.query) else {
+        return Outcome::Decline(Decline("too many fields"));
+    };
+    if let Err(reason) = drf::admit(req, &query) {
+        return Outcome::Decline(reason);
+    }
+    let answer = match req.method {
+        "GET" if req.headers.contains_key(http::header::COOKIE) => {
+            Box::pin(views::flow_password::get(ctx, req, &query, throttle)).await
+        }
+        "GET" => {
+            Box::pin(views::flow_executor::initial_get(
+                ctx, req, &query, throttle,
+            ))
+            .await
+        }
+        "POST" if views::flow_password::is_submission(req.body) => {
+            Box::pin(views::flow_password::post(ctx, req, &query, throttle)).await
+        }
+        "POST" => Box::pin(views::flow_submit::post(ctx, req, &query, throttle)).await,
+        _ => return Outcome::Decline(Decline("executor method")),
+    };
+    match answer {
+        Ok(mut answer) => {
+            for (name, value) in &mut answer.headers {
+                if *name == "x-authentik-id" {
+                    value.clone_from(&req.request_id);
+                }
+            }
+            Outcome::Serve {
+                route: "flow_executor",
+                answer,
+            }
+        }
+        Err(reason) => Outcome::Decline(reason),
+    }
 }
 
 async fn serve_inner(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {

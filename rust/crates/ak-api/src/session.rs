@@ -48,7 +48,7 @@ struct Save {
     secure: bool,
 }
 
-fn now_seconds(ctx: &Context<'_>) -> f64 {
+pub(crate) fn now_seconds(ctx: &Context<'_>) -> f64 {
     #[expect(
         clippy::as_conversions,
         clippy::cast_precision_loss,

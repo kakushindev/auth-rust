@@ -3,7 +3,7 @@
 //! Application searches can reuse cached reputation results. The `check_access`
 //! action recomputes and stores those results. Unsupported bindings go to Django.
 
-mod cache_result;
+pub(crate) mod cache_result;
 
 use chrono::{TimeDelta, Utc};
 use sqlx::{Connection as _, PgConnection, Row as _};
@@ -254,6 +254,30 @@ async fn store_result(
     binding: &Binding,
     passing: bool,
 ) -> Result<(), Decline> {
+    store_encoded(conn, ctx, key, cache_result::encode(binding, passing)).await
+}
+
+/// `PolicyProcess.execute`'s `cache.set` of an expression policy's result
+/// (`raw_result` is the expression's boolean return value).
+pub(crate) async fn store_expression_result(
+    conn: &mut PgConnection,
+    ctx: &Context<'_>,
+    key: &str,
+    binding: &Binding,
+    passing: bool,
+    raw_result: bool,
+) -> Result<(), Decline> {
+    let value =
+        cache_result::encode_with(binding, passing, ak_pickle::write::Obj::Bool(raw_result));
+    store_encoded(conn, ctx, key, value).await
+}
+
+async fn store_encoded(
+    conn: &mut PgConnection,
+    ctx: &Context<'_>,
+    key: &str,
+    value: String,
+) -> Result<(), Decline> {
     let timeout = ctx
         .root_config
         .ok_or(Decline("policy cache settings"))?
@@ -269,7 +293,7 @@ async fn store_result(
          ON CONFLICT (cache_key) DO UPDATE SET value = EXCLUDED.value, expires = EXCLUDED.expires",
     )
     .bind(cache::make_key(key))
-    .bind(cache_result::encode(binding, passing))
+    .bind(value)
     .bind(expires)
     .execute(conn)
     .await

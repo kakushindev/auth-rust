@@ -1,0 +1,10 @@
+services:
+  ref:
+    environment:
+      AUTHENTIK_THROTTLE__DEFAULT: 1/hour
+  ref2:
+    environment:
+      AUTHENTIK_THROTTLE__DEFAULT: 1/hour
+  cand:
+    environment:
+      AUTHENTIK_THROTTLE__DEFAULT: 1/hour

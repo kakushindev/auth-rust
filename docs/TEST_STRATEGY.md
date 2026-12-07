@@ -82,6 +82,18 @@ A fixture value referenced wrongly stays a literal mismatch, and a created value
 
 Each group (`roles`, `notifications`, `initial_permissions`, …) needs only the fixture and its own earlier cases, so any group runs alone. The schema guard still runs; reads, session and logout checks do not. A commit still needs the full suite on a release image (`CANDIDATE_IMAGE=… tests/api/run.sh`).
 
+## Executor differential (P3 / M9)
+
+`API_SUITES=executor tests/api/run.sh` builds or restores the standard fixture and runs a cold anonymous identification GET, two continuations, and a fresh anonymous GET against a warm planner cache on all three stacks. The first continuation receives the session written by the preceding request. Before the second continuation, the harness adds a context marker only to the session plan to distinguish resume from replanning. `EXECUTOR_REQUIRE_RUST=1` requires `flow_executor` routing on the cold GET and Django routing on the three follow-up requests.
+
+The oracle compares challenge JSON, session-cookie attributes apart from the time-dependent expiry, and the session and planner-cache state. It loads pickles created by the fixture stacks inside Django. Comparison covers flow identity, concrete model fields, ordered bindings, stage and marker classes, marker binding identity, context, query values and history. It ignores lazy model caches and pickle memo identity. Each run checks that the oracle detects seeded differences and that resolving stages through fresh Django lookups yields the same plan.
+
+`API_SUITES=executor EXECUTOR_THROTTLE_PROBE=1 tests/api/run.sh` runs a separate fixture with one Django worker per stack and a one-request rate limit. The second configuration OPTIONS request must return HTTP 429. The executor then uses Django's HTTP 200 flow-error challenge and persists the same anonymous session and planner state as the reference stacks.
+
+Use the retained three-stack fixture with `tests/executor/differential.py --identification-require-rust` to require native identification GET and POST, then Django password GET. The test checks the redirect, unchanged anonymous session identity, pending user and history, and the initial reputation score recorded at the password stage.
+
+`API_SUITES=invalidation tests/api/run.sh` exercises a local logout through the default invalidation flow and compares the redirect challenge, cookie deletion, session cascade, planner entry, logout event and outpost task. `INVALIDATION_REQUIRE_RUST=1` also requires the native logout route.
+
 ## Rules
 
 - A test that cannot detect a difference does not count. Each differential suite needs at least one seeded-failure check, as the schema guard drift test does.

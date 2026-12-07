@@ -11,6 +11,8 @@
 /tests/differential/http/noise-report.json
 .DS_Store
 /tests/api/last-report.json
+/tests/executor/last-report.json
+/tests/executor/last-invalidation-report.json
 /tests/writes/last-report.json
 __pycache__/
 /.claude/settings.local.json

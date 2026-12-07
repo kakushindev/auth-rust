@@ -9,7 +9,7 @@
 #        [API_FRESH=1] [API_SUITES="reads writes"] [WRITE_ONLY=group,...]
 #        [API_PROJECT=name] [API_PORT_OFFSET=n] [API_REFERENCE_DIR=path] [API_REPORT_DIR=path]
 #        [CAND_BINARY=path] run.sh [--keep]
-# API_SUITES picks the suites; the schema guard always runs. WRITE_ONLY
+# API_SUITES picks the suites (reads, writes, executor, invalidation); the schema guard always runs. WRITE_ONLY
 # runs some write groups (write_diff.py --only); CAND_BINARY runs the
 # candidate image with that binary (tests/writes/quick.sh).
 # API_JOBS (default 8) runs that many tokens concurrently; each token keeps
@@ -22,10 +22,14 @@ cd "$(dirname "$0")/../.."
 here=tests/api
 read_report="$here/last-report.json"
 write_report="tests/writes/last-report.json"
+executor_report="tests/executor/last-report.json"
+invalidation_report="tests/executor/last-invalidation-report.json"
 if [[ -n "${API_REPORT_DIR:-}" ]]; then
   mkdir -p "$API_REPORT_DIR"
   read_report="$API_REPORT_DIR/reads.json"
   write_report="$API_REPORT_DIR/writes.json"
+  executor_report="$API_REPORT_DIR/executor.json"
+  invalidation_report="$API_REPORT_DIR/invalidation.json"
 fi
 export API_PROJECT="${API_PROJECT:-ak-api}"
 offset="${API_PORT_OFFSET:-0}"
@@ -136,6 +140,11 @@ bound_sid="$(sid session-bound)"
 inactive_sid="$(sid session-inactive)"
 export API_SESSIONS="$SNAPSHOT_DIR/sessions.json"
 
+suites=" ${API_SUITES:-reads writes} "
+if [[ "$suites" == *" executor "* && "${EXECUTOR_THROTTLE_PROBE:-0}" == 1 ]]; then
+  export WEB_WORKERS=1
+  compose_files+=(-f tests/executor/throttle.compose.yml)
+fi
 dc down -v >/dev/null
 dc up -d
 for port in "$API_REF_HTTP" "$API_CAND_HTTP" "$API_REF2_HTTP"; do
@@ -148,7 +157,7 @@ done
 
 timing stacks
 status=0
-suites=" ${API_SUITES:-reads writes} "
+record_failure() { if ((status == 0)); then status="$1"; fi; }
 if [[ "$suites" == *" reads "* ]]; then
 python3 -I "$here/api_diff.py" --report "$read_report" ${API_ONLY:+--only "$API_ONLY"} || status=$?
 timing cases
@@ -195,11 +204,30 @@ if [[ "$suites" == *" writes "* ]]; then
   done
   timing writes
 fi
+if [[ "$suites" == *" executor "* ]]; then
+  executor_options=()
+  if [[ "${EXECUTOR_THROTTLE_PROBE:-0}" == 1 ]]; then
+    executor_options+=(--throttle-only)
+  elif [[ "${EXECUTOR_IDENTIFICATION:-0}" == 1 ]]; then
+    # The login sequence (identification, password, validation), Rust required.
+    executor_options+=(--identification-require-rust)
+  elif [[ "${EXECUTOR_REQUIRE_RUST:-0}" == 1 ]]; then
+    executor_options+=(--require-rust)
+  fi
+  python3 -I tests/executor/differential.py --report "$executor_report" "${executor_options[@]}" || record_failure "$?"
+  timing executor
+fi
+if [[ "$suites" == *" invalidation "* ]]; then
+  invalidation_option=--invalidation
+  if [[ "${INVALIDATION_REQUIRE_RUST:-0}" == 1 ]]; then invalidation_option=--invalidation-require-rust; fi
+  python3 -I tests/executor/differential.py "$invalidation_option" --report "$invalidation_report" || record_failure "$?"
+  timing invalidation
+fi
 for port in "$API_REF_PG" "$API_CAND_PG" "$API_REF2_PG"; do
   "${API_SCHEMA_GUARD:-rust/target/debug/ak-schema-guard}" verify --database-url \
     "postgres://authentik:${PG_PASS}@127.0.0.1:${port}/authentik" \
-    --baseline baseline/schema/reference-schema.json || status=1
+    --baseline baseline/schema/reference-schema.json || record_failure "$?"
 done
 timing checks
-if [[ "${1:-}" != "--keep" ]]; then dc down -v >/dev/null; fi
+if [[ "${1:-}" != "--keep" ]]; then dc down -v >/dev/null || record_failure "$?"; fi
 exit $status

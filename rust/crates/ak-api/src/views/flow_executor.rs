@@ -1,0 +1,435 @@
+//! Cold anonymous identification GET for the default authentication flow.
+
+use ak_auth::cookie::{self, SessionResponse};
+use ak_pickle::write::{Obj, dumps};
+use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{SubsecRound as _, TimeDelta};
+use http::header;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::{Value, json};
+use sqlx::{PgConnection, Row as _};
+use uuid::Uuid;
+
+use super::{flow_plan, page_load};
+use crate::{
+    Answer, Decline, ExecutorAdmission, cache,
+    drf::{self, ApiRequest, Context},
+    py::QueryDict,
+    session, write,
+};
+
+fn query_pickle(next: &[&str]) -> Obj {
+    let mut items = Vec::new();
+    let mut data = Vec::new();
+    if let Some((last, preceding)) = next.split_last() {
+        let key = Obj::interned("next");
+        let last = Obj::interned(last);
+        items.push((key.clone(), last.clone()));
+        data.push((
+            key,
+            Obj::List(
+                preceding
+                    .iter()
+                    .map(|value| Obj::str(value))
+                    .chain([last])
+                    .collect(),
+            ),
+        ));
+    }
+    Obj::newobj_with_dict_items(
+        Obj::global("django.http.request", "QueryDict"),
+        Vec::new(),
+        items,
+        Some(Obj::Dict(vec![
+            (Obj::interned("_encoding"), Obj::str("utf-8")),
+            (Obj::interned("_mutable"), Obj::Bool(false)),
+            (Obj::interned("_data"), Obj::Dict(data)),
+        ])),
+    )
+}
+
+pub(super) fn quote_plus(value: &str) -> String {
+    const ESCAPE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+        .remove(b'_')
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'~');
+    utf8_percent_encode(value, ESCAPE)
+        .to_string()
+        .replace("%20", "+")
+}
+
+fn cancel_url(next: Option<&str>) -> String {
+    const URL: &str = "/flows/-/cancel/";
+    next.filter(|value| !value.is_empty()).map_or_else(
+        || URL.to_owned(),
+        |value| format!("{URL}?next={}", quote_plus(value)),
+    )
+}
+
+fn new_session_key() -> Result<String, Decline> {
+    const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let rng = SystemRandom::new();
+    let mut key = String::with_capacity(32);
+    while key.len() < 32 {
+        let mut bytes = [0_u8; 64];
+        rng.fill(&mut bytes)
+            .map_err(|_| Decline("flow session random source"))?;
+        // Rejection sampling keeps the 36-way choice uniform.
+        key.extend(
+            bytes
+                .into_iter()
+                .filter(|n| *n < 252_u8)
+                .take(32 - key.len())
+                .map(|n| char::from(ALPHABET[usize::from(n % 36_u8)])),
+        );
+    }
+    Ok(key)
+}
+
+#[derive(sqlx::FromRow)]
+pub(super) struct Flow {
+    pub(super) flow_uuid: Uuid,
+    title: String,
+    background: String,
+    layout: String,
+}
+
+pub(super) async fn flow(conn: &mut PgConnection) -> Result<Flow, Decline> {
+    sqlx::query_as(
+        "SELECT f.flow_uuid, f.title, f.background, f.layout FROM authentik_flows_flow f \
+         WHERE f.slug = 'default-authentication-flow' AND f.designation = 'authentication' \
+         AND f.authentication IN ('none', 'require_unauthenticated') \
+         AND NOT EXISTS (SELECT 1 FROM authentik_policies_policybinding p \
+                        WHERE p.target_id = f.policybindingmodel_ptr_id AND p.enabled)",
+    )
+    .fetch_optional(conn)
+    .await
+    .map_err(flow_plan::db)?
+    .ok_or(Decline("flow designation or policy"))
+}
+
+pub(super) fn encode_session(query: &QueryDict, history: Vec<Obj>, plan: Obj) -> Vec<u8> {
+    dumps(&Obj::Dict(vec![
+        (
+            Obj::str("authentik/flows/get"),
+            query_pickle(&query.getlist("next")),
+        ),
+        (Obj::str("authentik/flows/history"), Obj::List(history)),
+        (Obj::str("authentik/flows/plan"), plan),
+    ]))
+}
+
+pub(super) fn session_expires(ctx: &Context<'_>) -> Result<chrono::DateTime<chrono::Utc>, Decline> {
+    let settings = ctx.sessions.ok_or(Decline("executor session settings"))?;
+    let ttl = std::time::Duration::try_from_secs_f64(settings.cookie_age)
+        .ok()
+        .filter(|age| !age.is_zero() && age.subsec_nanos() == 0)
+        .and_then(|age| TimeDelta::from_std(age).ok())
+        .ok_or(Decline("executor session expiry"))?;
+    ctx.now
+        .checked_add_signed(ttl)
+        .ok_or(Decline("executor session expiry"))
+}
+
+async fn identification(conn: &mut PgConnection, id: Uuid, info: Value) -> Result<Value, Decline> {
+    let stage = sqlx::query(
+        "SELECT i.user_fields, i.show_source_labels, i.enable_remember_me, i.password_stage_id, \
+         p.allow_show_password FROM authentik_stages_identification_identificationstage i \
+         LEFT JOIN authentik_stages_password_passwordstage p ON p.stage_ptr_id = i.password_stage_id \
+         WHERE i.stage_ptr_id = $1 AND i.captcha_stage_id IS NULL AND i.webauthn_stage_id IS NULL \
+         AND i.enrollment_flow_id IS NULL AND i.recovery_flow_id IS NULL AND i.passwordless_flow_id IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM authentik_stages_identification_identificationstage_sources rel \
+                         JOIN authentik_core_source s ON s.policybindingmodel_ptr_id = rel.source_id \
+                         WHERE rel.identificationstage_id = i.stage_ptr_id AND s.enabled)",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await
+    .map_err(flow_plan::db)?
+    .ok_or(Decline("identification integrations"))?;
+    let fields: Vec<String> = stage.try_get(0).map_err(flow_plan::db)?;
+    let show_source_labels: bool = stage.try_get(1).map_err(flow_plan::db)?;
+    let enable_remember_me: bool = stage.try_get(2).map_err(flow_plan::db)?;
+    let password_stage: Option<Uuid> = stage.try_get(3).map_err(flow_plan::db)?;
+    let show_password: Option<bool> = stage.try_get(4).map_err(flow_plan::db)?;
+    if fields
+        .iter()
+        .any(|field| !matches!(field.as_str(), "email" | "username"))
+        || (password_stage.is_some() && show_password.is_none())
+    {
+        return Err(Decline("identification fields"));
+    }
+    Ok(json!({
+        "component": "ak-stage-identification", "flow_info": info,
+        "user_fields": fields, "password_fields": password_stage.is_some(),
+        "allow_show_password": show_password.unwrap_or(false), "flow_designation": "authentication",
+        "captcha_stage": null, "primary_action": "Log in", "sources": [],
+        "show_source_labels": show_source_labels, "enable_remember_me": enable_remember_me,
+        "passkey_challenge": null, "pending_user_identifier": null,
+    }))
+}
+
+pub(super) async fn flow_info(
+    conn: &mut PgConnection,
+    flow: &Flow,
+    brand: Option<Uuid>,
+    next: Option<&str>,
+) -> Result<Value, Decline> {
+    if flow.title.contains('%') {
+        return Err(Decline("templated flow title"));
+    }
+    let brand_background = if let Some(brand) = brand {
+        let (background, locale): (String, Option<String>) = sqlx::query_as(
+            "SELECT branding_default_flow_background, attributes #>> '{settings,locale}' \
+             FROM authentik_brands_brand WHERE brand_uuid = $1",
+        )
+        .bind(brand)
+        .fetch_one(conn)
+        .await
+        .map_err(flow_plan::db)?;
+        if !matches!(locale.as_deref(), None | Some("" | "en")) {
+            return Err(Decline("executor brand language"));
+        }
+        background
+    } else {
+        "/static/dist/assets/images/flow_background.jpg".to_owned()
+    };
+    let background = if flow.background.is_empty() {
+        &brand_background
+    } else {
+        &flow.background
+    };
+    Ok(json!({
+        "title": flow.title.trim(),
+        "layout": flow.layout,
+        "background": serde_json::from_str::<Value>(&page_load::file_url("/", background)?)
+            .map_err(|_| Decline("flow background URL"))?,
+        "background_themed_urls": serde_json::from_str::<Value>(&page_load::themed_urls("/", background)?)
+            .map_err(|_| Decline("flow background themed URLs"))?,
+        "cancel_url": cancel_url(next),
+    }))
+}
+
+pub(crate) async fn initial_get(
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    query: &QueryDict,
+    throttle: impl Future<Output = ExecutorAdmission>,
+) -> Result<Answer, Decline> {
+    if ctx.web_path != "/"
+        || req.method != "GET"
+        || !req.body.is_empty()
+        || req.headers.contains_key(header::COOKIE)
+        || req.headers.contains_key(header::AUTHORIZATION)
+        || req.headers.contains_key("x-authentik-outpost-token")
+        || !query.contains_only(&["query"])
+    {
+        return Err(Decline("executor request inputs"));
+    }
+    let wrapped = QueryDict::parse(query.get("query").unwrap_or_default())
+        .map_err(|_| Decline("executor wrapped query"))?;
+    if !wrapped.contains_only(&["next"]) {
+        return Err(Decline("executor wrapped query keys"));
+    }
+    drf::tenant(ctx, req).await?;
+    let config = ctx.root_config.ok_or(Decline("executor cache settings"))?;
+    if config.cache_timeout_flows <= 0 {
+        return Err(Decline("executor cache settings"));
+    }
+    let session_expires = session_expires(ctx)?;
+    let cache_expires = ctx
+        .now
+        .checked_add_signed(
+            TimeDelta::try_seconds(config.cache_timeout_flows)
+                .ok_or(Decline("executor cache expiry"))?,
+        )
+        .ok_or(Decline("executor cache expiry"))?
+        .trunc_subsecs(0);
+    let brand = write::brand(ctx, req).await?.map(|brand| brand.uuid);
+    let (ip, user_agent) = write::client(req)?;
+    let mut tx = ctx.pool.begin().await.map_err(flow_plan::db)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .map_err(flow_plan::db)?;
+    // Serialize native planners before the first snapshot read. A second
+    // request waits here and sees the first request's now-warm cache.
+    sqlx::query("SET LOCAL lock_timeout = '750ms'")
+        .execute(&mut *tx)
+        .await
+        .map_err(flow_plan::db)?;
+    let planner_lock =
+        sqlx::query("LOCK TABLE authentik_flows_flowstagebinding IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await;
+    if let Err(error) = planner_lock {
+        if error
+            .as_database_error()
+            .is_some_and(|database| database.code().as_deref() == Some("55P03"))
+        {
+            // Django could otherwise start another cold planner while the
+            // current transaction is still publishing its cache entry.
+            return Ok(unavailable());
+        }
+        return Err(flow_plan::db(error));
+    }
+    // An admin change either precedes the snapshot or subsequently invalidates
+    // the published plan. A busy configuration stays with Django.
+    sqlx::query(
+        "LOCK TABLE authentik_flows_flow, authentik_policies_policybinding IN SHARE MODE NOWAIT",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(flow_plan::db)?;
+    let flow = flow(&mut tx).await?;
+    let key = format!("goauthentik.io/flows/planner/{}#None", flow.flow_uuid);
+    if cache::get_live_encoded(&mut tx, ctx.now, &key)
+        .await?
+        .is_some()
+    {
+        return Err(Decline("warm planner cache"));
+    }
+    let plan = flow_plan::build(&mut tx, flow.flow_uuid).await?;
+    let info = flow_info(&mut tx, &flow, brand, wrapped.get("next")).await?;
+    let challenge = identification(&mut tx, plan.initial_stage, info).await?;
+    let session_key = new_session_key()?;
+    let mut answer = drf::json(200, &challenge, "GET, POST, HEAD, OPTIONS");
+    for (name, value) in &mut answer.headers {
+        if *name == "x-frame-options" {
+            "SAMEORIGIN".clone_into(value);
+        }
+    }
+    add_session_cookie(ctx, req, &mut answer, &session_key, &user_agent, false)?;
+    let plan = plan.pickle(0, Vec::new());
+    let encoded_plan = STANDARD.encode(dumps(&plan));
+    let data = encode_session(&wrapped, Vec::new(), plan);
+    sqlx::query(
+        "INSERT INTO authentik_core_session \
+        (session_key, expires, expiring, session_data, last_ip, last_user_agent, last_used) \
+        VALUES ($1,$2,true,$3,$4::inet,$5,$6)",
+    )
+    .bind(&session_key)
+    .bind(session_expires)
+    .bind(data)
+    .bind(ip)
+    .bind(user_agent)
+    .bind(ctx.now)
+    .execute(&mut *tx)
+    .await
+    .map_err(flow_plan::db)?;
+    // Prepare the session before charging Django's bucket. The cache write
+    // waits until after the probe so it holds no cache writer lock while the
+    // probe accesses the database.
+    match throttle.await {
+        ExecutorAdmission::Allowed => {}
+        ExecutorAdmission::Throttled => {
+            tx.rollback().await.map_err(flow_plan::db)?;
+            return Err(Decline("executor throttle admission"));
+        }
+        ExecutorAdmission::Unavailable => {
+            // The probe could have debited the bucket before the transport failed.
+            let _ = tx.rollback().await;
+            return Ok(unavailable());
+        }
+    }
+    if publish_cache(&mut tx, &key, encoded_plan, cache_expires, ctx.now)
+        .await
+        .is_err()
+    {
+        let _ = tx.rollback().await;
+        return Ok(unavailable());
+    }
+    if tx.commit().await.is_err() {
+        // The commit outcome and rate debit may already have reached their
+        // servers. Do not replay an ambiguous write or send its session cookie.
+        return Ok(Answer {
+            status: 500,
+            headers: vec![("content-type", "text/plain; charset=utf-8".to_owned())],
+            body: b"Internal Server Error".to_vec(),
+        });
+    }
+    Ok(answer)
+}
+
+async fn publish_cache(
+    conn: &mut PgConnection,
+    key: &str,
+    encoded_plan: String,
+    expires: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), sqlx::Error> {
+    // An earlier Django pre_delete reader can be waiting to write a binding.
+    // Bound the cache lock so that conflict fails closed without a long wait.
+    sqlx::query("SET LOCAL lock_timeout = '100ms'")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query("LOCK TABLE django_postgres_cache_cacheentry IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *conn)
+        .await?;
+    sqlx::query(
+        "INSERT INTO django_postgres_cache_cacheentry (cache_key,value,expires) VALUES ($1,$2,$3) \
+         ON CONFLICT (cache_key) DO UPDATE SET value = EXCLUDED.value, expires = EXCLUDED.expires \
+         WHERE django_postgres_cache_cacheentry.expires < $4",
+    )
+    .bind(cache::make_key(key))
+    .bind(encoded_plan)
+    .bind(expires)
+    .bind(now)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub(super) fn unavailable() -> Answer {
+    Answer {
+        status: 503,
+        headers: vec![("content-type", "text/plain; charset=utf-8".to_owned())],
+        body: b"Service Unavailable".to_vec(),
+    }
+}
+
+pub(super) fn add_session_cookie(
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    answer: &mut Answer,
+    key: &str,
+    user_agent: &str,
+    had_cookie: bool,
+) -> Result<(), Decline> {
+    let settings = ctx.sessions.ok_or(Decline("executor session settings"))?;
+    let secure = cookie::session_is_secure(
+        session::request_is_secure(req),
+        req.headers
+            .get(header::HOST)
+            .and_then(|host| host.to_str().ok()),
+        settings.debug,
+        user_agent,
+    );
+    let effect = cookie::session_process_response(
+        &SessionResponse {
+            had_cookie,
+            accessed: true,
+            modified: true,
+            empty: false,
+            session_key: Some(key),
+            user_uid: None,
+            expiry_age: None,
+            status: answer.status,
+            secure,
+            web_path: ctx.web_path,
+            cookie_domain: settings.cookie_domain.as_deref(),
+        },
+        ctx.secret_key,
+        session::now_seconds(ctx),
+    )
+    .map_err(|_| Decline("executor session cookie"))?;
+    answer.headers.extend(
+        effect
+            .cookies
+            .into_iter()
+            .map(|value| ("set-cookie", value)),
+    );
+    Ok(())
+}

@@ -1,0 +1,422 @@
+{
+  "authentik_version": "2026.2.7",
+  "blueprint": "blueprints/default/flow-default-authentication-flow.yaml",
+  "django_version": "5.2.17",
+  "models": {
+    "authentik_flows.Flow": {
+      "app_label": "authentik_flows",
+      "concrete_fields": [
+        [
+          "pbm_uuid",
+          "UUIDField"
+        ],
+        [
+          "policy_engine_mode",
+          "TextField"
+        ],
+        [
+          "policybindingmodel_ptr_id",
+          "OneToOneField"
+        ],
+        [
+          "flow_uuid",
+          "UUIDField"
+        ],
+        [
+          "name",
+          "TextField"
+        ],
+        [
+          "slug",
+          "TextField"
+        ],
+        [
+          "title",
+          "TextField"
+        ],
+        [
+          "layout",
+          "TextField"
+        ],
+        [
+          "designation",
+          "CharField"
+        ],
+        [
+          "background",
+          "TextField"
+        ],
+        [
+          "compatibility_mode",
+          "BooleanField"
+        ],
+        [
+          "denied_action",
+          "TextField"
+        ],
+        [
+          "authentication",
+          "TextField"
+        ]
+      ],
+      "local_concrete_fields": [
+        "policybindingmodel_ptr_id",
+        "flow_uuid",
+        "name",
+        "slug",
+        "title",
+        "layout",
+        "designation",
+        "background",
+        "compatibility_mode",
+        "denied_action",
+        "authentication"
+      ],
+      "object_name": "Flow",
+      "parent_links": {
+        "authentik_policies.PolicyBindingModel": "policybindingmodel_ptr_id"
+      }
+    },
+    "authentik_flows.FlowStageBinding": {
+      "app_label": "authentik_flows",
+      "concrete_fields": [
+        [
+          "pbm_uuid",
+          "UUIDField"
+        ],
+        [
+          "policy_engine_mode",
+          "TextField"
+        ],
+        [
+          "policybindingmodel_ptr_id",
+          "OneToOneField"
+        ],
+        [
+          "fsb_uuid",
+          "UUIDField"
+        ],
+        [
+          "target_id",
+          "ForeignKey"
+        ],
+        [
+          "stage_id",
+          "InheritanceForeignKey"
+        ],
+        [
+          "evaluate_on_plan",
+          "BooleanField"
+        ],
+        [
+          "re_evaluate_policies",
+          "BooleanField"
+        ],
+        [
+          "invalid_response_action",
+          "TextField"
+        ],
+        [
+          "order",
+          "IntegerField"
+        ]
+      ],
+      "local_concrete_fields": [
+        "policybindingmodel_ptr_id",
+        "fsb_uuid",
+        "target_id",
+        "stage_id",
+        "evaluate_on_plan",
+        "re_evaluate_policies",
+        "invalid_response_action",
+        "order"
+      ],
+      "object_name": "FlowStageBinding",
+      "parent_links": {
+        "authentik_policies.PolicyBindingModel": "policybindingmodel_ptr_id"
+      }
+    },
+    "authentik_flows.Stage": {
+      "app_label": "authentik_flows",
+      "concrete_fields": [
+        [
+          "stage_uuid",
+          "UUIDField"
+        ],
+        [
+          "name",
+          "TextField"
+        ]
+      ],
+      "local_concrete_fields": [
+        "stage_uuid",
+        "name"
+      ],
+      "object_name": "Stage",
+      "parent_links": {}
+    },
+    "authentik_policies.PolicyBindingModel": {
+      "app_label": "authentik_policies",
+      "concrete_fields": [
+        [
+          "pbm_uuid",
+          "UUIDField"
+        ],
+        [
+          "policy_engine_mode",
+          "TextField"
+        ]
+      ],
+      "local_concrete_fields": [
+        "pbm_uuid",
+        "policy_engine_mode"
+      ],
+      "object_name": "PolicyBindingModel",
+      "parent_links": {}
+    },
+    "authentik_stages_authenticator_validate.AuthenticatorValidateStage": {
+      "app_label": "authentik_stages_authenticator_validate",
+      "concrete_fields": [
+        [
+          "stage_uuid",
+          "UUIDField"
+        ],
+        [
+          "name",
+          "TextField"
+        ],
+        [
+          "stage_ptr_id",
+          "OneToOneField"
+        ],
+        [
+          "not_configured_action",
+          "TextField"
+        ],
+        [
+          "device_classes",
+          "ArrayField"
+        ],
+        [
+          "last_auth_threshold",
+          "TextField"
+        ],
+        [
+          "webauthn_user_verification",
+          "TextField"
+        ]
+      ],
+      "local_concrete_fields": [
+        "stage_ptr_id",
+        "not_configured_action",
+        "device_classes",
+        "last_auth_threshold",
+        "webauthn_user_verification"
+      ],
+      "object_name": "AuthenticatorValidateStage",
+      "parent_links": {
+        "authentik_flows.Stage": "stage_ptr_id"
+      }
+    },
+    "authentik_stages_identification.IdentificationStage": {
+      "app_label": "authentik_stages_identification",
+      "concrete_fields": [
+        [
+          "stage_uuid",
+          "UUIDField"
+        ],
+        [
+          "name",
+          "TextField"
+        ],
+        [
+          "stage_ptr_id",
+          "OneToOneField"
+        ],
+        [
+          "user_fields",
+          "ArrayField"
+        ],
+        [
+          "password_stage_id",
+          "ForeignKey"
+        ],
+        [
+          "captcha_stage_id",
+          "ForeignKey"
+        ],
+        [
+          "webauthn_stage_id",
+          "ForeignKey"
+        ],
+        [
+          "case_insensitive_matching",
+          "BooleanField"
+        ],
+        [
+          "show_matched_user",
+          "BooleanField"
+        ],
+        [
+          "pretend_user_exists",
+          "BooleanField"
+        ],
+        [
+          "enable_remember_me",
+          "BooleanField"
+        ],
+        [
+          "enrollment_flow_id",
+          "ForeignKey"
+        ],
+        [
+          "recovery_flow_id",
+          "ForeignKey"
+        ],
+        [
+          "passwordless_flow_id",
+          "ForeignKey"
+        ],
+        [
+          "show_source_labels",
+          "BooleanField"
+        ]
+      ],
+      "local_concrete_fields": [
+        "stage_ptr_id",
+        "user_fields",
+        "password_stage_id",
+        "captcha_stage_id",
+        "webauthn_stage_id",
+        "case_insensitive_matching",
+        "show_matched_user",
+        "pretend_user_exists",
+        "enable_remember_me",
+        "enrollment_flow_id",
+        "recovery_flow_id",
+        "passwordless_flow_id",
+        "show_source_labels"
+      ],
+      "object_name": "IdentificationStage",
+      "parent_links": {
+        "authentik_flows.Stage": "stage_ptr_id"
+      }
+    },
+    "authentik_stages_password.PasswordStage": {
+      "app_label": "authentik_stages_password",
+      "concrete_fields": [
+        [
+          "stage_uuid",
+          "UUIDField"
+        ],
+        [
+          "name",
+          "TextField"
+        ],
+        [
+          "stage_ptr_id",
+          "OneToOneField"
+        ],
+        [
+          "configure_flow_id",
+          "ForeignKey"
+        ],
+        [
+          "backends",
+          "ArrayField"
+        ],
+        [
+          "failed_attempts_before_cancel",
+          "IntegerField"
+        ],
+        [
+          "allow_show_password",
+          "BooleanField"
+        ]
+      ],
+      "local_concrete_fields": [
+        "stage_ptr_id",
+        "configure_flow_id",
+        "backends",
+        "failed_attempts_before_cancel",
+        "allow_show_password"
+      ],
+      "object_name": "PasswordStage",
+      "parent_links": {
+        "authentik_flows.Stage": "stage_ptr_id"
+      }
+    },
+    "authentik_stages_user_login.UserLoginStage": {
+      "app_label": "authentik_stages_user_login",
+      "concrete_fields": [
+        [
+          "stage_uuid",
+          "UUIDField"
+        ],
+        [
+          "name",
+          "TextField"
+        ],
+        [
+          "stage_ptr_id",
+          "OneToOneField"
+        ],
+        [
+          "session_duration",
+          "TextField"
+        ],
+        [
+          "network_binding",
+          "TextField"
+        ],
+        [
+          "geoip_binding",
+          "TextField"
+        ],
+        [
+          "terminate_other_sessions",
+          "BooleanField"
+        ],
+        [
+          "remember_me_offset",
+          "TextField"
+        ],
+        [
+          "remember_device",
+          "TextField"
+        ]
+      ],
+      "local_concrete_fields": [
+        "stage_ptr_id",
+        "session_duration",
+        "network_binding",
+        "geoip_binding",
+        "terminate_other_sessions",
+        "remember_me_offset",
+        "remember_device"
+      ],
+      "object_name": "UserLoginStage",
+      "parent_links": {
+        "authentik_flows.Stage": "stage_ptr_id"
+      }
+    }
+  },
+  "stage_bindings": [
+    {
+      "model": "authentik_stages_identification.IdentificationStage",
+      "order": 10
+    },
+    {
+      "model": "authentik_stages_password.PasswordStage",
+      "order": 20
+    },
+    {
+      "model": "authentik_stages_authenticator_validate.AuthenticatorValidateStage",
+      "order": 30
+    },
+    {
+      "model": "authentik_stages_user_login.UserLoginStage",
+      "order": 100
+    }
+  ]
+}

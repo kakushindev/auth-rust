@@ -208,6 +208,7 @@ async fn read_api(
     query: String,
     headers: HeaderMap,
     body: &[u8],
+    backend: &Client<UnixSocketConnector<PathBuf>, Body>,
 ) -> Option<Response> {
     let ipc_key = std::fs::read_to_string(std::env::temp_dir().join(super::IPC_KEY_FILE)).ok();
     let ctx = ak_api::Context {
@@ -231,7 +232,16 @@ async fn read_api(
         session_user: None,
         drf_user: Arc::default(),
     };
-    let outcome = ak_api::serve(&ctx, &req).await;
+    let outcome = if ak_api::is_initial_flow_executor_path(req.path) {
+        Box::pin(ak_api::serve_initial_flow_executor(
+            &ctx,
+            &req,
+            admit_executor_throttle(backend, req.headers),
+        ))
+        .await
+    } else {
+        ak_api::serve(&ctx, &req).await
+    };
     let (route, answer) = match outcome {
         ak_api::Outcome::Serve { route, answer } => (route, answer),
         ak_api::Outcome::Decline(reason) => {
@@ -272,6 +282,43 @@ async fn read_api(
     }
     response.extensions_mut().insert(go_compat::Proxied);
     Some(response)
+}
+
+/// DRF's anonymous throttle counts OPTIONS on the configuration view in the
+/// same worker-local bucket as the executor. Calling Django keeps that gate
+/// in force on the hybrid route, without dispatching a flow as a probe.
+async fn admit_executor_throttle(
+    backend: &Client<UnixSocketConnector<PathBuf>, Body>,
+    original: &HeaderMap,
+) -> ak_api::ExecutorAdmission {
+    let mut probe = Request::new(Body::empty());
+    *probe.method_mut() = Method::OPTIONS;
+    *probe.uri_mut() = Uri::from_static("http://localhost:8000/api/v3/root/config/");
+    for name in [
+        "host",
+        "x-forwarded-for",
+        "x-forwarded-proto",
+        "x-forwarded-host",
+        "accept-language",
+        "user-agent",
+    ] {
+        for value in original.get_all(name) {
+            probe.headers_mut().append(name, value.clone());
+        }
+    }
+    // When a worker's reply is lost, retrying could debit its bucket twice.
+    let Ok(Ok(reply)) = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        backend.request(probe),
+    )
+    .await else {
+        return ak_api::ExecutorAdmission::Unavailable;
+    };
+    match reply.status() {
+        StatusCode::TOO_MANY_REQUESTS => ak_api::ExecutorAdmission::Throttled,
+        status if status.is_success() => ak_api::ExecutorAdmission::Allowed,
+        _ => ak_api::ExecutorAdmission::Unavailable,
+    }
 }
 
 /// authentik-rs (M8): the body of a request `ak_api` may answer, read
@@ -556,6 +603,9 @@ async fn proxy_to_backend(
     // Django unchanged.
     if upgrade.is_empty()
         && let Some(path) = read_api_path(&request)
+        && (!ak_api::is_initial_flow_executor_path(&path)
+            || request.method() == Method::POST
+            || is_replayable(&request))
     {
         let query = request.uri().query().unwrap_or_default().to_owned();
         if let Some(body) = buffered_body(&mut request).await {
@@ -571,6 +621,7 @@ async fn proxy_to_backend(
                 query,
                 request.headers().clone(),
                 &body,
+                &server.client,
             )
             .await
             {

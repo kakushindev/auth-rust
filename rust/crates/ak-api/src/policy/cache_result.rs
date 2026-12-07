@@ -16,7 +16,7 @@ const BINDING_MODEL: &str = "PolicyBinding";
 const BINDING_PK: &str = "policy_binding_uuid";
 const INVALID: Decline = Decline("policy result cache pickle");
 
-pub(super) struct Binding {
+pub(crate) struct Binding {
     pub id: Uuid,
     pub policy_id: Uuid,
     pub target_id: Uuid,
@@ -29,6 +29,11 @@ pub(super) struct Binding {
 }
 
 pub(super) fn encode(binding: &Binding, passing: bool) -> String {
+    encode_with(binding, passing, Obj::None)
+}
+
+/// `encode` with the policy's `raw_result` (an expression's return value).
+pub(super) fn encode_with(binding: &Binding, passing: bool, raw_result: Obj) -> String {
     let source_binding = Obj::model(
         BINDING_APP,
         BINDING_MODEL,
@@ -59,7 +64,7 @@ pub(super) fn encode(binding: &Binding, passing: bool) -> String {
     let slots = Obj::Dict(vec![
         (Obj::interned("passing"), Obj::Bool(passing)),
         (Obj::interned("messages"), Obj::Tuple(Vec::new())),
-        (Obj::interned("raw_result"), Obj::None),
+        (Obj::interned("raw_result"), raw_result),
         (Obj::interned("source_binding"), source_binding),
         (Obj::interned("source_results"), Obj::List(Vec::new())),
         (Obj::interned("log_messages"), Obj::List(Vec::new())),

@@ -41,6 +41,14 @@ pub enum Obj {
         args: Vec<Self>,
         state: Option<Box<Self>>,
     },
+    /// `NEWOBJ`, followed by dictionary items in insertion order, then
+    /// `BUILD` with `state`.
+    NewObjWithDictItems {
+        cls: Box<Self>,
+        args: Vec<Self>,
+        dict_items: Vec<(Self, Self)>,
+        state: Option<Box<Self>>,
+    },
     /// `callable(*args)`, then `BUILD` with `state`.
     Reduce {
         callable: Box<Self>,
@@ -65,6 +73,23 @@ impl Obj {
         Self::Global {
             module: module.to_owned(),
             name: name.to_owned(),
+        }
+    }
+
+    /// Construct a `NEWOBJ` with the `dictitems` from a Python reduction.
+    /// The items are applied in order before the optional state.
+    #[must_use]
+    pub fn newobj_with_dict_items(
+        cls: Self,
+        args: Vec<Self>,
+        dict_items: Vec<(Self, Self)>,
+        state: Option<Self>,
+    ) -> Self {
+        Self::NewObjWithDictItems {
+            cls: Box::new(cls),
+            args,
+            dict_items,
+            state: state.map(Box::new),
         }
     }
 
@@ -237,8 +262,36 @@ impl Pickler {
         }
     }
 
+    fn save_dict_items(&mut self, items: &[(Obj, Obj)], exact_dict: bool) {
+        for chunk in items.chunks(BATCHSIZE) {
+            // CPython's exact dict path uses SETITEMS for a trailing
+            // singleton batch. The reduction's iterator uses SETITEM.
+            if let [(key, value)] = chunk
+                && (!exact_dict || items.len() == 1)
+            {
+                self.save(key);
+                self.save(value);
+                self.out.push(b's');
+            } else {
+                self.out.push(b'(');
+                for (key, value) in chunk {
+                    self.save(key);
+                    self.save(value);
+                }
+                self.out.push(b'u');
+            }
+        }
+    }
+
     fn save_args(&mut self, args: &[Obj]) {
         self.save(&Obj::Tuple(args.to_vec()));
+    }
+
+    fn save_newobj(&mut self, cls: &Obj, args: &[Obj]) {
+        self.save(cls);
+        self.save_args(args);
+        self.out.push(0x81);
+        self.memoize();
     }
 
     fn save_state(&mut self, state: Option<&Obj>) {
@@ -322,31 +375,21 @@ impl Pickler {
             Obj::Dict(items) => {
                 self.out.push(b'}');
                 self.memoize();
-                match items.as_slice() {
-                    [] => {}
-                    [(k, v)] => {
-                        self.save(k);
-                        self.save(v);
-                        self.out.push(b's');
-                    }
-                    _ => {
-                        for chunk in items.chunks(BATCHSIZE) {
-                            self.out.push(b'(');
-                            for (k, v) in chunk {
-                                self.save(k);
-                                self.save(v);
-                            }
-                            self.out.push(b'u');
-                        }
-                    }
-                }
+                self.save_dict_items(items, true);
             }
             Obj::Global { module, name } => self.save_global(module, name),
             Obj::NewObj { cls, args, state } => {
-                self.save(cls);
-                self.save_args(args);
-                self.out.push(0x81);
-                self.memoize();
+                self.save_newobj(cls, args);
+                self.save_state(state.as_deref());
+            }
+            Obj::NewObjWithDictItems {
+                cls,
+                args,
+                dict_items,
+                state,
+            } => {
+                self.save_newobj(cls, args);
+                self.save_dict_items(dict_items, false);
                 self.save_state(state.as_deref());
             }
             Obj::Reduce {
@@ -520,6 +563,56 @@ mod tests {
             "5.2.17",
         );
         check("tenant", &Obj::Dict(vec![(Obj::str("tenant"), tenant)]));
+    }
+
+    #[test]
+    fn query_dict_matches_django_session_storage() {
+        // Pickle protocol 5 from authentik 2026.2.7 (Django 5.2.17).
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/query_dict_vectors.json"))
+                .expect("Django QueryDict fixtures");
+        let check = |name: &str, entries: &[(&str, &[&str])], encoding: &str, mutable| {
+            let (dict_items, data) = entries
+                .iter()
+                .map(|(key, values)| {
+                    // QueryDict shares each key and last value between the
+                    // NEWOBJ dict items and the multivalue lists in _data.
+                    let (last, earlier) = values.split_last().expect("query values");
+                    let key = Obj::interned(key);
+                    let last = Obj::interned(last);
+                    let values = earlier
+                        .iter()
+                        .map(|value| Obj::str(value))
+                        .chain(std::iter::once(last.clone()))
+                        .collect();
+                    ((key.clone(), last), (key, Obj::List(values)))
+                })
+                .unzip();
+            let query = Obj::newobj_with_dict_items(
+                Obj::global("django.http.request", "QueryDict"),
+                Vec::new(),
+                dict_items,
+                Some(Obj::Dict(vec![
+                    (Obj::interned("_encoding"), Obj::str(encoding)),
+                    (Obj::interned("_mutable"), Obj::Bool(mutable)),
+                    (Obj::interned("_data"), Obj::Dict(data)),
+                ])),
+            );
+            let session = Obj::Dict(vec![(Obj::str("authentik/flows/get"), query)]);
+            assert_eq!(
+                hex::encode(dumps(&session)),
+                fixture[name].as_str().expect("pickle hex"),
+                "{name} Django QueryDict",
+            );
+        };
+        check("empty", &[], "utf-8", false);
+        check("next", &[("next", &["/"])], "utf-8", false);
+        check(
+            "multiple",
+            &[("next", &["/"]), ("choice", &["a", "b"]), ("empty", &[""])],
+            "iso-8859-1",
+            true,
+        );
     }
 
     #[test]
