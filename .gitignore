@@ -13,6 +13,7 @@
 /tests/api/last-report.json
 /tests/executor/last-report.json
 /tests/executor/last-invalidation-report.json
+/tests/executor/last-authorize-report.json
 /tests/writes/last-report.json
 __pycache__/
 /.claude/settings.local.json

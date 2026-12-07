@@ -193,6 +193,10 @@ def main():
     modes.add_argument("--invalidation", action="store_true", help="exercise local logout in the default invalidation flow")
     modes.add_argument("--invalidation-require-rust", action="store_true",
                        help="require Rust to serve local logout in the default invalidation flow")
+    modes.add_argument("--authorize", action="store_true",
+                       help="exercise the silent OAuth2 authorize of a logged-in session")
+    modes.add_argument("--authorize-require-rust", action="store_true",
+                       help="require Rust to serve the warm-cache silent OAuth2 authorizes")
     options = parser.parse_args()
     report = {"outcome": "FAILED", "require_rust": options.require_rust, "cases": []}
     try:
@@ -212,6 +216,12 @@ def main():
             if check["compare_invalidation"](
                 report, STACKS, request_challenge, session_key, comparable,
                 require_rust=options.invalidation_require_rust,
+            ):
+                report["outcome"] = "PASS"
+        elif options.authorize or options.authorize_require_rust:
+            check = runpy.run_path(str(Path(__file__).with_name("authorize.py")))
+            if check["compare_authorize"](
+                report, STACKS, session_key, require_rust=options.authorize_require_rust,
             ):
                 report["outcome"] = "PASS"
         else:

@@ -187,14 +187,14 @@ fn accepts_json(headers: &HeaderMap) -> bool {
     any
 }
 
-/// Checks that make Django, not this crate, answer the request.
+/// The middleware checks of a plain Django view (no DRF negotiation): an
+/// invalid `authentik_csrf` cookie, which `CsrfViewMiddleware` replaces
+/// with a new random one on the response, and a language other than `en`.
 ///
 /// # Errors
 ///
 /// The reason the request is left to Django.
-pub fn admit(req: &ApiRequest<'_>, query: &QueryDict) -> Result<(), Decline> {
-    // An invalid `authentik_csrf` cookie: `CsrfViewMiddleware` replaces it
-    // with a new random one on the response.
+pub(crate) fn admit_page(req: &ApiRequest<'_>) -> Result<(), Decline> {
     let csrf = cookie_value(req.headers, ak_auth::csrf::CSRF_COOKIE_NAME)?;
     if ak_auth::csrf::process_request(csrf.as_deref()).needs_update && csrf.is_some() {
         return Err(Decline("invalid csrf cookie"));
@@ -202,6 +202,16 @@ pub fn admit(req: &ApiRequest<'_>, query: &QueryDict) -> Result<(), Decline> {
     if !english(req.headers) {
         return Err(Decline("language other than en"));
     }
+    Ok(())
+}
+
+/// Checks that make Django, not this crate, answer the request.
+///
+/// # Errors
+///
+/// The reason the request is left to Django.
+pub fn admit(req: &ApiRequest<'_>, query: &QueryDict) -> Result<(), Decline> {
+    admit_page(req)?;
     if !accepts_json(req.headers) {
         return Err(Decline("accept header"));
     }
