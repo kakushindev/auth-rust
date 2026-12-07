@@ -18,7 +18,11 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use crate::{
-    Decline, drf::ApiRequest, keys, pyjson::PyJson, session::request_is_secure,
+    Decline,
+    drf::ApiRequest,
+    keys,
+    pyjson::PyJson,
+    session::request_is_secure,
     views::oauth2_userinfo::{self, ClaimMapping, mapped_claims},
 };
 
@@ -394,7 +398,9 @@ impl<'a> Minter<'a> {
         client_id: &'a str,
         grant: &Grant,
     ) -> Result<Self, Decline> {
-        let mappings = provider.claim_mappings(conn, provider_id, &grant.scopes).await?;
+        let mappings = provider
+            .claim_mappings(conn, provider_id, &grant.scopes)
+            .await?;
         Self::with_mappings(conn, provider, signer, issuer, client_id, grant, &mappings).await
     }
 

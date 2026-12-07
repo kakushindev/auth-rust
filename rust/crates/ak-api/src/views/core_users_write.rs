@@ -78,13 +78,11 @@ pub(super) async fn user_post_save(
     user_id: i32,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<(), Decline> {
-    sqlx::query(
-        "DELETE FROM \"django_postgres_cache_cacheentry\" WHERE \"cache_key\"::text ~ $1",
-    )
-    .bind(cache::make_key("goauthentik.io/policies/app_access/.*"))
-    .execute(&mut *conn)
-    .await
-    .map_err(db)?;
+    sqlx::query("DELETE FROM \"django_postgres_cache_cacheentry\" WHERE \"cache_key\"::text ~ $1")
+        .bind(cache::make_key("goauthentik.io/policies/app_access/.*"))
+        .execute(&mut *conn)
+        .await
+        .map_err(db)?;
     for (table, actor) in SYNC_PROVIDERS {
         let found: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT EXISTS (SELECT 1 FROM \"{table}\")"

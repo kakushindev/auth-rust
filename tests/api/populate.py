@@ -12,8 +12,12 @@ a recovery-intent token, and the inactive user's token.
 
 from datetime import timedelta
 
+from django.core.cache import cache
 from django.db import transaction
 from django.utils.timezone import now
+from guardian.shortcuts import get_anonymous_user
+from jwt import encode as sign_fixture_jwt
+from jwt.algorithms import RSAAlgorithm
 
 from authentik.core.models import Token, TokenIntents, User
 
@@ -519,6 +523,95 @@ for case in ("new", "existing", "denied", "unbound", "custom", "fractional"):
             username=f"ak-{provider_name}-client_credentials", name="Prior fixture name",
             email="preserved@example.test", path="prior/path", attributes={"keep": [True, 17]},
             password="!existing-fixture", is_active=True, last_login=past,
+        )
+
+# Signed, stored access tokens for the provider-to-provider assertion path.
+from authentik.sources.oauth.models import OAuthSource  # noqa: E402
+
+for case, upstream_providers in (
+    ("allow", (oidc["rsa"], prod_ec)), ("deny", (oidc["rsa"],)), ("untrusted", (prod_ec,)),
+    ("mixed", (oidc["rsa"],)),
+):
+    slug = f"p3-assert-{case}"
+    recipient = OAuth2Provider.objects.create(
+        name=slug, client_id=slug, issuer_mode=IssuerMode.PER_PROVIDER,
+        sub_mode=SubModes.USER_USERNAME, signing_key=generated[PrivateKeyAlg.RSA],
+        authorization_flow=authz_flow, invalidation_flow=inval_flow,
+        include_claims_in_id_token=False, access_token_validity="hours=1",
+    )
+    recipient.property_mappings.add(code_mappings[0])
+    recipient.jwt_federation_providers.add(*upstream_providers)
+    if case == "mixed":
+        recipient.jwt_federation_sources.add(OAuthSource.objects.get(slug="m4-oauth"))
+    app = Application.objects.create(name=slug, slug=slug, provider=recipient)
+    if case == "deny":
+        PolicyBinding.objects.create(target=app, user=u_child, order=0)
+
+for marker, provider, expiry, not_before in (
+    ("rsa", oidc["rsa"], future, past), ("ec", prod_ec, future, past),
+    ("expired", oidc["rsa"], past, past), ("future", oidc["rsa"], future + timedelta(days=1), future),
+    ("unicode-claim", oidc["rsa"], future, past),
+):
+    claims = {
+        "iss": "https://fixture.example.test/", "aud": "p3-assertion-fixture", "sub": u_none.username,
+        "jti": f"p3-federated-{marker}", "exp": int(expiry.timestamp()),
+        "iat": int(past.timestamp()), "nbf": int(not_before.timestamp()),
+    }
+    if marker == "unicode-claim":
+        # Django's case-insensitive SIGNATURE filter also matches dotted capital I.
+        claims["fixture"] = {"S\u0130GNATURE": "synthetic-value"}
+    key, algorithm = provider.jwt_key
+    AccessToken.objects.create(
+        provider=provider, user=u_none, token=sign_fixture_jwt(claims, key, algorithm=algorithm),
+        _scope=f"p3-federated-fixture-{marker}", auth_time=past, expires=future,
+        _id_token=_json.dumps(claims),
+    )
+
+# Source assertions are signed by the ephemeral fixture certificate and sent
+# by the write harness. The cache markers are fixture input only.
+source_key = generated[PrivateKeyAlg.RSA].private_key
+source_kid = "p3-source-assertion-rsa"
+source_jwk = RSAAlgorithm.to_jwk(source_key.public_key(), as_dict=True)
+jwt_source = OAuthSource.objects.create(
+    name="P3 JWT source", slug="p3-jwt-source", provider_type="openidconnect",
+    oidc_jwks={"keys": [
+        {**source_jwk, "kid": "fixture-retired-key", "alg": "RS256", "use": "sig"},
+        {**source_jwk, "kid": source_kid, "use": "sig"},
+    ]},
+)
+for suffix, bound_user in (("allow", get_anonymous_user()), ("deny", u_none)):
+    slug = f"p3-source-assert-{suffix}"
+    recipient = OAuth2Provider.objects.create(
+        name=slug, client_id=slug, issuer_mode=IssuerMode.PER_PROVIDER,
+        sub_mode=SubModes.USER_USERNAME, signing_key=generated[PrivateKeyAlg.RSA],
+        authorization_flow=authz_flow, invalidation_flow=inval_flow,
+        include_claims_in_id_token=False, access_token_validity="hours=1",
+    )
+    recipient.property_mappings.add(code_mappings[0])
+    recipient.jwt_federation_sources.add(jwt_source)
+    if suffix == "allow":
+        recipient.jwt_federation_providers.add(oidc["rsa"])
+    app = Application.objects.create(name=slug, slug=slug, provider=recipient)
+    PolicyBinding.objects.create(target=app, user=bound_user, order=0)
+
+for marker, subject, expiry in (
+    ("create", "workload", future),
+    ("reuse", "workload", future + timedelta(days=1)),
+    ("deny", u_none.username, future),
+):
+    claims = {
+        "iss": "https://source.fixture.example.test/", "aud": "p3-source-assertion-fixture", "sub": subject,
+        "jti": f"p3-source-assertion-{marker}", "exp": int(expiry.timestamp()),
+        "iat": int(past.timestamp()), "nbf": int(past.timestamp()),
+    }
+    assertion = sign_fixture_jwt(claims, source_key, algorithm="RS256", headers={"kid": source_kid})
+    cache.set(f"p3-source-assertion-fixture/{marker}", assertion, timeout=None)
+    if marker == "create":
+        # This assertion also passes provider signature verification. The
+        # anonymous binding and source-only LOGIN audit pin source precedence.
+        AccessToken.objects.create(
+            provider=oidc["rsa"], user=u_none, token=assertion, _scope="p3-source-assertion-precedence-fixture",
+            auth_time=past, expires=expiry, expiring=True, _id_token=_json.dumps(claims),
         )
 transaction.commit()
 print(f"[populate] tokens for {len(subjects)} subjects")

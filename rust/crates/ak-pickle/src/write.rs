@@ -521,4 +521,124 @@ mod tests {
         );
         check("tenant", &Obj::Dict(vec![(Obj::str("tenant"), tenant)]));
     }
+
+    #[test]
+    fn flow_plan_matches_django_storage() {
+        use crate::Value;
+
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/flow_plan_vectors.json"))
+                .expect("Django flow plan fixtures");
+        let flow_pk = fixture["flow_pk"].as_str().expect("flow PK");
+        let django_version = fixture["django_version"].as_str().expect("Django version");
+        let fields = fixture["binding_fields"]
+            .as_array()
+            .expect("Django binding fields")
+            .iter()
+            .map(|field| {
+                let name = field[0].as_str().expect("binding field name");
+                let value = match &field[1] {
+                    serde_json::Value::String(hex)
+                        if name.ends_with("_id") || name.ends_with("_uuid") =>
+                    {
+                        Obj::uuid(u128::from_str_radix(hex, 16).expect("binding UUID"))
+                    }
+                    serde_json::Value::String(text) => Obj::str(text),
+                    serde_json::Value::Bool(value) => Obj::Bool(*value),
+                    serde_json::Value::Number(number) => {
+                        Obj::Int(i128::from(number.as_i64().expect("binding integer")))
+                    }
+                    _ => panic!("unexpected binding field {name}"),
+                };
+                (name, value)
+            })
+            .collect();
+        let binding = flow_stage_binding(fields, django_version);
+        let marker = Obj::NewObj {
+            cls: Box::new(Obj::global("authentik.flows.markers", "StageMarker")),
+            args: Vec::new(),
+            state: None,
+        };
+
+        for (name, bindings, markers) in [
+            ("empty", vec![], vec![]),
+            ("ordinary", vec![binding], vec![marker]),
+        ] {
+            let expected = hex::decode(fixture[name].as_str().expect("pickle hex"))
+                .expect("reference plan bytes");
+            let decoded = crate::loads(&expected).expect("decode reference plan");
+            let Value::Object(plan) = decoded else {
+                panic!("expected FlowPlan object");
+            };
+            let plan = plan.borrow();
+            assert!(matches!(
+                &plan.callable,
+                Value::Global { module, name }
+                    if module == "authentik.flows.planner" && name == "FlowPlan"
+            ));
+            let Some(Value::Tuple(state)) = plan.state.as_ref() else {
+                panic!("expected FlowPlan slot state");
+            };
+            let [Value::None, slots] = state.as_slice() else {
+                panic!("expected slots without a __dict__");
+            };
+            assert!(matches!(slots.get("flow_pk"), Some(Value::Str(id)) if id == flow_pk));
+            let stored_bindings = slots
+                .get("bindings")
+                .and_then(|v| v.items())
+                .expect("bindings");
+            let stored_markers = slots
+                .get("markers")
+                .and_then(|v| v.items())
+                .expect("markers");
+            assert_eq!(stored_bindings.len(), bindings.len());
+            assert_eq!(stored_markers.len(), markers.len());
+            assert!(
+                matches!(slots.get("context"), Some(Value::Dict(entries)) if entries.borrow().is_empty())
+            );
+
+            let output = Obj::NewObj {
+                cls: Box::new(Obj::global("authentik.flows.planner", "FlowPlan")),
+                args: Vec::new(),
+                state: Some(Box::new(Obj::Tuple(vec![
+                    Obj::None,
+                    Obj::Dict(vec![
+                        (Obj::interned("flow_pk"), Obj::str(flow_pk)),
+                        (Obj::interned("bindings"), Obj::List(bindings)),
+                        (Obj::interned("context"), Obj::Dict(Vec::new())),
+                        (Obj::interned("markers"), Obj::List(markers)),
+                    ]),
+                ]))),
+            };
+            assert_eq!(dumps(&output), expected, "{name} Django plan");
+        }
+    }
+
+    fn flow_stage_binding(fields: Vec<(&str, Obj)>, django_version: &str) -> Obj {
+        let model_state = Obj::NewObj {
+            cls: Box::new(Obj::global("django.db.models.base", "ModelState")),
+            args: Vec::new(),
+            // The foreign-key descriptors initialize the cache during from_db().
+            state: Some(Box::new(Obj::Dict(vec![
+                (Obj::interned("fields_cache"), Obj::Dict(Vec::new())),
+                (Obj::interned("adding"), Obj::Bool(false)),
+                (Obj::interned("db"), Obj::interned("default")),
+            ]))),
+        };
+        let mut state = vec![(Obj::interned("_state"), model_state)];
+        state.extend(
+            fields
+                .into_iter()
+                .map(|(name, value)| (Obj::interned(name), value)),
+        );
+        state.push((Obj::interned("_django_version"), Obj::str(django_version)));
+        Obj::Reduce {
+            callable: Box::new(Obj::global("django.db.models.base", "model_unpickle")),
+            args: vec![Obj::Tuple(vec![
+                Obj::str("authentik_flows"),
+                Obj::str("FlowStageBinding"),
+            ])],
+            state: Some(Box::new(Obj::Dict(state))),
+        }
+    }
 }

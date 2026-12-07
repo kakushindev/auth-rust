@@ -187,7 +187,11 @@ fn cached_application_ids(encoded: &str) -> Result<Vec<Uuid>, Decline> {
             let Value::Object(id) = uuid else {
                 return Err(invalid());
             };
-            let number = id.borrow().state.as_ref().and_then(|state| state.get("int"));
+            let number = id
+                .borrow()
+                .state
+                .as_ref()
+                .and_then(|state| state.get("int"));
             let bits = match number {
                 Some(Value::Int(n)) => u128::try_from(n).map_err(|_| invalid())?,
                 Some(Value::BigInt(n)) if n.len() == 17 && n[16] == 0 => {
@@ -384,7 +388,10 @@ async fn providers(
                     {
                         return Err(Decline("redirect matching mode"));
                     }
-                    redirects.first().map(|r| without_path(&r.url)).transpose()?
+                    redirects
+                        .first()
+                        .map(|r| without_path(&r.url))
+                        .transpose()?
                 } else {
                     None
                 };

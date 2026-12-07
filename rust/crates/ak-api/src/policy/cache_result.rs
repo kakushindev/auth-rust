@@ -218,7 +218,10 @@ mod tests {
         assert_eq!(decode("*", DJANGO_BINDING_ID), Err(INVALID));
         let mut bytes = STANDARD.decode(DJANGO_RESULT).expect("Django fixture");
         bytes.pop();
-        assert_eq!(decode(&STANDARD.encode(bytes), DJANGO_BINDING_ID), Err(INVALID));
+        assert_eq!(
+            decode(&STANDARD.encode(bytes), DJANGO_BINDING_ID),
+            Err(INVALID)
+        );
     }
 
     #[test]
@@ -237,7 +240,10 @@ mod tests {
                 .expect("marker in Django fixture");
             changed[start + offset] = replacement;
             ak_pickle::loads(&changed).expect("structurally valid pickle");
-            assert_eq!(decode(&STANDARD.encode(changed), DJANGO_BINDING_ID), Err(INVALID));
+            assert_eq!(
+                decode(&STANDARD.encode(changed), DJANGO_BINDING_ID),
+                Err(INVALID)
+            );
         }
     }
 }

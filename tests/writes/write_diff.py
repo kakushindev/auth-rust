@@ -1887,6 +1887,26 @@ GENERATED_FALLBACK_CASES = {
 }
 GENERATED_APP_CACHE = "public::1:goauthentik.io/policies/app_access/batch50_generated_fixture"
 GENERATED_ATTRIBUTE = "goauthentik.io/user/generated"
+FEDERATED_SOURCE_FALLBACK = "oauth2 mixed source and provider federation uses Django"
+FEDERATED_UNICODE_FALLBACK = "oauth2 federated RS256 assertion with nested Unicode claim uses Django redaction"
+FEDERATED_GRANTS = {
+    "oauth2 federated RS256 assertion": ("rsa", "m8-oidc-rsa", "allow", "client_credentials", "issue"),
+    "oauth2 federated ES256 assertion in form secret": ("ec", "p2-prod-ec", "allow", "password", "issue"),
+    "oauth2 expired federated assertion": ("expired", "m8-oidc-rsa", "allow", "client_credentials", "invalid_grant"),
+    "oauth2 not-yet-valid federated assertion": ("future", "m8-oidc-rsa", "allow", "client_credentials", "invalid_grant"),
+    "oauth2 federated assertion denied by app policy": ("rsa", "m8-oidc-rsa", "deny", "client_credentials", "invalid_grant"),
+    "oauth2 assertion from untrusted provider": ("rsa", "m8-oidc-rsa", "untrusted", "client_credentials", "invalid_grant"),
+    FEDERATED_SOURCE_FALLBACK: ("rsa", "m8-oidc-rsa", "mixed", "client_credentials", "issue"),
+    FEDERATED_UNICODE_FALLBACK: ("unicode-claim", "m8-oidc-rsa", "allow", "client_credentials", "issue"),
+}
+SOURCE_JWT_GRANTS = {
+    "oauth2 source JWT creates user with anonymous binding": ("create", "allow", "issue"),
+    "oauth2 source JWT reuses user and preserves profile and expiry": ("reuse", "allow", "issue"),
+    "oauth2 source JWT denied by ordinary user binding before allocation": ("deny", "deny", "invalid_grant"),
+}
+SOURCE_JWT_USERNAME = "p3-source-assert-allow-workload"
+SOURCE_JWT_PROFILE_EMAIL = "source-profile@example.test"
+SOURCE_JWT_EXPIRY = "goauthentik.io/user/expires"
 # name -> (form, outcome): "issue", "invalid_grant", "invalid_scope" or "django".
 PROD_CODE_CASES = {
     "oauth2 code RS256 session offline exchange": (RSA_CODE, "issue"),
@@ -1931,6 +1951,20 @@ PROD_CODE_CASES = {
             "grant_type": grant, "scope": "openid",
         }, outcome)
         for name, (case, grant, outcome, _) in GENERATED_GRANTS.items()
+    },
+    **{
+        name: ({
+            "client_id": f"p3-assert-{destination}", "grant_type": grant, "scope": "openid",
+            "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        }, outcome)
+        for name, (_, _, destination, grant, outcome) in FEDERATED_GRANTS.items()
+    },
+    **{
+        name: ({
+            "client_id": f"p3-source-assert-{destination}", "grant_type": "client_credentials", "scope": "openid",
+            "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+        }, outcome)
+        for name, (_, destination, outcome) in SOURCE_JWT_GRANTS.items()
     },
 }
 OAUTH_REVOKE_PATH = "/application/o/revoke/"
@@ -1996,9 +2030,6 @@ def generated_user_changes(changes, case, first_op, check):
     check(len(saves) == 2, "expected update_or_create and generated attribute save")
     if len(saves) != 2:
         return [], changes
-    prefix_end = next((i for i in range(saves[-1] + 1, len(changes))
-                       if changes[i]["tbl"] not in {"authentik_tasks_task", "authentik_tasks_tasklog",
-                                                    "django_postgres_cache_cacheentry"}), len(changes))
     before, after = (changes[index] for index in saves)
     first, final = before["new"], after["new"]
     check(before["op"] == first_op and after["op"] == "UPDATE" and first == after["old"],
@@ -2020,6 +2051,13 @@ def generated_user_changes(changes, case, first_op, check):
         check(all(first[key] == previous[key] for key in first
                   if key not in {"last_login", "name", "path", "type", "last_updated"}),
               "update_or_create overwrote existing user fields")
+    return user_save_prefix(changes, saves, check)
+
+
+def user_save_prefix(changes, saves, check):
+    prefix_end = next((i for i in range(saves[-1] + 1, len(changes))
+                       if changes[i]["tbl"] not in {"authentik_tasks_task", "authentik_tasks_tasklog",
+                                                    "django_postgres_cache_cacheentry"}), len(changes))
     prefix = changes[:prefix_end]
     cache_deletes = [c["old"]["cache_key"] for c in prefix
                      if c["tbl"] == "django_postgres_cache_cacheentry" and c["op"] == "DELETE"]
@@ -2028,8 +2066,9 @@ def generated_user_changes(changes, case, first_op, check):
           "expected service-user save to invalidate the seeded application cache")
     sync_actors = {"authentik.providers.scim.tasks.scim_sync_direct_dispatch",
                    "authentik.enterprise.providers.google_workspace.tasks.google_workspace_sync_direct_dispatch"}
-    for batch in (changes[saves[0] + 1:saves[1]], changes[saves[1] + 1:prefix_end]):
-        actors = [c["new"]["actor_name"] for c in batch if c["tbl"] == "authentik_tasks_task"]
+    for begin, end in zip(saves, [*saves[1:], prefix_end]):
+        actors = [c["new"]["actor_name"] for c in changes[begin + 1:end]
+                  if c["tbl"] == "authentik_tasks_task" and c["op"] == "INSERT"]
         check(all(actors.count(actor) == 1 for actor in sync_actors), "missing user sync dispatch after save")
     check(all(c["tbl"] in {"authentik_core_user", "django_postgres_cache_cacheentry",
                            "authentik_tasks_task", "authentik_tasks_tasklog"} for c in prefix),
@@ -2037,16 +2076,75 @@ def generated_user_changes(changes, case, first_op, check):
     return prefix, changes[prefix_end:]
 
 
+def source_jwt_fixture(db, marker):
+    encoded = psql(db, f"""
+        SELECT value FROM django_postgres_cache_cacheentry
+        WHERE cache_key = 'public::1:p3-source-assertion-fixture/{marker}';
+    """)
+    assert encoded, "missing source JWT fixture marker"
+    # Inspect the cache pickle without executing it.
+    strings = [arg for op, arg, _ in pickletools.genops(base64.b64decode(encoded, validate=True))
+               if op.name in {"SHORT_BINUNICODE", "BINUNICODE"}]
+    assert len(strings) == 1 and OAUTH_JWT_RE.fullmatch(strings[0]), "invalid source JWT fixture marker"
+    assertion, = strings
+    part = assertion.split(".")[1]
+    return assertion, json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
+
+
+def source_jwt_user_changes(changes, marker, exp, start, end, check):
+    saves = [i for i, row in enumerate(changes) if row["tbl"] == USER_TABLE]
+    ops = ["INSERT", "UPDATE", "UPDATE"] if marker == "create" else ["UPDATE", "UPDATE"]
+    rows = [changes[i] for i in saves]
+    if [row["op"] for row in rows] != ops:
+        check(False, "incorrect source JWT user save sequence")
+        return [], changes
+
+    first, generated = (row["new"] for row in rows[:2])
+    check(all(before["new"] == after["old"] for before, after in zip(rows, rows[1:])),
+          "source JWT saves did not update the same user in order")
+    expected = {
+        "username": SOURCE_JWT_USERNAME,
+        "name": "Autogenerated user from application p3-source-assert-allow (client credentials JWT)",
+        "path": "goauthentik.io/sources/p3-jwt-source",
+        "type": "service_account", "is_active": True,
+    }
+    check(all(first.get(key) == value for key, value in expected.items()), "incorrect source JWT user defaults")
+    check(first["last_login"] is not None and start <= datetime.datetime.fromisoformat(first["last_login"]) <= end,
+          "source JWT did not update last_login during the request")
+    check(generated["attributes"] == {**first["attributes"], GENERATED_ATTRIBUTE: True},
+          "incorrect source JWT generated attribute")
+    if marker == "create":
+        final = rows[-1]["new"]
+        check(first["attributes"] == {} and first["password"] == "" and first["email"] == "",
+              "incorrect new source JWT user model defaults")
+        check(final["attributes"] == {**generated["attributes"], SOURCE_JWT_EXPIRY: exp},
+              "source JWT expiry was not saved from the assertion on creation")
+    else:
+        previous = rows[0]["old"]
+        prior_exp = previous["attributes"].get(SOURCE_JWT_EXPIRY)
+        check(type(prior_exp) is int and prior_exp != exp, "reuse fixture must have a different original expiry")
+        check(previous["email"] == SOURCE_JWT_PROFILE_EMAIL and previous["password"] != ""
+              and previous["attributes"].get("keep") == [True, 17], "missing source JWT reuse profile fixture")
+        check(all(first[key] == previous[key] for key in first
+                  if key not in {"last_login", "name", "path", "type", "last_updated"}),
+              "source JWT reuse overwrote the existing profile or expiry")
+    check(all(row["new"][key] == first[key] for row in rows[1:] for key in first
+              if key not in {"attributes", "last_updated"}), "source JWT attribute save changed other fields")
+    return user_save_prefix(changes, saves, check)
+
+
 def generated_username(case):
     provider = "p3-existing-provider-name" if case == "existing" else f"p3-generated-{case}"
     return f"ak-{provider}-client_credentials"
 
 
-def prod_code_outcome(db, name, response, changes, start, end):
+def prod_code_outcome(db, name, response, changes, start, end, source_claims=None):
     form, outcome = PROD_CODE_CASES[name]
     client = form["client_id"]
     app_password = form["grant_type"] in {"client_credentials", "password"}
     generated = GENERATED_GRANTS.get(name)
+    federated = FEDERATED_GRANTS.get(name)
+    source_grant = SOURCE_JWT_GRANTS.get(name)
     status, headers, payload = response
     errors = []
 
@@ -2055,6 +2153,8 @@ def prod_code_outcome(db, name, response, changes, start, end):
             errors.append(message)
 
     cleanup, changes = generated_user_changes(changes, generated[0], generated[3], check) if generated else ([], changes)
+    if source_grant and outcome == "issue":
+        cleanup, changes = source_jwt_user_changes(changes, source_grant[0], source_claims["exp"], start, end, check)
     if outcome in APP_PASSWORD_CLEANUP:
         removed = [i for i, change in enumerate(changes)
                    if change["tbl"] == "authentik_core_token" and change["op"] == "DELETE"]
@@ -2133,7 +2233,40 @@ def prod_code_outcome(db, name, response, changes, start, end):
         if app_password:
             event = safe_changes[0]["new"]
             context = event["context"]
-            if generated:
+            if source_grant:
+                username = SOURCE_JWT_USERNAME
+                user_id = next((c["new"]["id"] for c in cleanup if c["tbl"] == USER_TABLE), None)
+                args = context.get("auth_method_args") or {}
+                source = args.get("source") or {}
+                check(context.get("auth_method") == "jwt" and args.get("jwt") == source_claims
+                      and (source.get("app"), source.get("model_name"), source.get("name"))
+                      == ("authentik_sources_oauth", "oauthsource", "P3 JWT source")
+                      and "provider" not in args and context.get("application", {}).get("name") == client,
+                      "incorrect source JWT login audit context")
+                check(all(values.get("sub") == username for values in claims.values()), "wrong source JWT subject")
+                task, log, access_row = (change["new"] for change in safe_changes[1:4])
+                event_arg = f"uuid:{uuid.UUID(event['event_uuid'])}"
+                check(task["actor_name"] == "authentik.events.tasks.event_trigger_dispatch"
+                      and any(isinstance(op, list) and op[1] == event_arg for op in task["message"] or [])
+                      and log["task_id"] == task["message_id"], "source JWT login dispatch does not reference its event")
+                check(user_id is not None and event["user"]["pk"] == access_row["user_id"] == user_id,
+                      "source JWT audit or access token references the wrong user")
+            elif federated:
+                marker, upstream_provider, _, _, _ = federated
+                username = "m6-none"
+                args = context.get("auth_method_args", {})
+                jwt = args.get("jwt", {})
+                check(context.get("auth_method") == "jwt"
+                      and args.get("provider", {}).get("name") == upstream_provider
+                      and jwt.get("jti") == f"p3-federated-{marker}"
+                      and jwt.get("sub") == username
+                      and context.get("application", {}).get("name") == client,
+                      "incorrect federated login audit context")
+                if name == FEDERATED_UNICODE_FALLBACK:
+                    check(jwt.get("fixture") == {"S\u0130GNATURE": "********************"},
+                          "nested Unicode claim was not redacted in the federated login audit")
+                check(all(values.get("sub") == username for values in claims.values()), "wrong federated JWT subject")
+            elif generated:
                 username = generated_username(generated[0])
                 check(context.get("auth_method") == "oauth_client_secret" and "auth_method_args" not in context
                       and context.get("application", {}).get("name") == f"Generated {generated[0]}",
@@ -2250,6 +2383,7 @@ def main():
         prod_django = prod_case and PROD_CODE_CASES[name][1] == "django"
         prod_cleanup = prod_case and PROD_CODE_CASES[name][1] in APP_PASSWORD_CLEANUP
         prod_revoke = prod_case and PROD_CODE_CASES[name][1] == "revoke"
+        source_grant = SOURCE_JWT_GRANTS.get(name)
         oauth_django = oauth_code_case is not None and oauth_code_case[0] == "invalid_client"
         user_create = USER_CREATE_CASES.get(name)
         user_role_write = USER_ROLE_WRITE_CASES.get(name)
@@ -2258,6 +2392,27 @@ def main():
             base, db = STACKS[stack]
             resolved = resolve(base, path)
             resolved_body = resolve_body(base, body)
+            source_claims = None
+            if name in FEDERATED_GRANTS:
+                marker, _, _, grant, _ = FEDERATED_GRANTS[name]
+                assertion = psql(db, f"SELECT token FROM authentik_providers_oauth2_accesstoken "
+                                     f"WHERE _scope = 'p3-federated-fixture-{marker}';")
+                assert len(assertion.split(".")) == 3, "missing signed fixture assertion"
+                field = "client_secret" if grant == "password" else "client_assertion"
+                resolved_body = urllib.parse.urlencode({**PROD_CODE_CASES[name][0], field: assertion}).encode("ascii")
+            if source_grant:
+                marker = source_grant[0]
+                assertion, source_claims = source_jwt_fixture(db, marker)
+                resolved_body = urllib.parse.urlencode(
+                    {**PROD_CODE_CASES[name][0], "client_assertion": assertion},
+                ).encode("ascii")
+                if marker == "reuse":
+                    psql(db, f"""
+                        UPDATE authentik_core_user SET email = '{SOURCE_JWT_PROFILE_EMAIL}',
+                            password = '!source-profile-fixture',
+                            attributes = attributes || jsonb_build_object('keep', jsonb_build_array(true, 17))
+                        WHERE username = '{SOURCE_JWT_USERNAME}';
+                    """)
             if isinstance(resolved_body, dict):
                 fixture = resolved_body.get("certificate_data")
                 if fixture in (PUBLIC_RSA_FIXTURE, RSA_FIXTURE_EXTRA_ELEMENT):
@@ -2283,7 +2438,7 @@ def main():
                 seed_certificate_outpost_reference(db)
             if name == CERTIFICATE_LEGACY_PATCH:
                 seed_certificate_legacy(db)
-            if name in GENERATED_GRANTS:
+            if name in GENERATED_GRANTS or source_grant:
                 # The read suite may have populated different user-page cache
                 # entries under concurrent sessions. Start each write case
                 # with the same cache state on its three fixture stacks.
@@ -2297,6 +2452,9 @@ def main():
             take_changes(db, background[stack])
             previous_user_id = (int(psql(db, "SELECT last_value FROM authentik_core_user_id_seq;"))
                                 if name in GENERATED_FALLBACK_CASES else None)
+            user_sequence_sql = "SELECT last_value, is_called FROM authentik_core_user_id_seq;"
+            denied_source = source_grant and source_grant[2] == "invalid_grant"
+            user_sequence = psql(db, user_sequence_sql) if denied_source else None
             since = time.time() - 2
             start = token_clock(db) if token_case or oauth_code_case or prod_case else None
             try:
@@ -2363,12 +2521,16 @@ def main():
                     response = [status, headers, {**payload, "request_id": "<request id>"}]
                 response, changes = norm[stack].walk(response, since), norm[stack].walk(changes, since)
             elif prod_case:
-                response, changes, oauth_errors = prod_code_outcome(db, name, response, changes, start, end)
+                response, changes, oauth_errors = prod_code_outcome(
+                    db, name, response, changes, start, end, source_claims,
+                )
                 if previous_user_id is not None:
                     created_ids = [c["new"]["id"] for c in changes
                                    if c["tbl"] == "authentik_core_user" and c["op"] == "INSERT"]
                     if created_ids != [previous_user_id + 1]:
                         oauth_errors.append("unsupported provider settings consumed an extra user ID before delegation")
+                if denied_source and psql(db, user_sequence_sql) != user_sequence:
+                    oauth_errors.append("source JWT policy denial allocated a user ID")
                 if PROD_CODE_CASES[name][0]["grant_type"] in {"client_credentials", "password"}:
                     response, changes = norm[stack].walk(response, since), norm[stack].walk(changes, since)
             elif oauth_code_case:
@@ -2470,7 +2632,8 @@ def main():
             diffs.append("User write invariant")
             bucket = "different"
         if oauth_code_case or prod_case:
-            if oauth_django or prod_django or prod_cleanup or name in GENERATED_FALLBACK_CASES:
+            if (oauth_django or prod_django or prod_cleanup or name in GENERATED_FALLBACK_CASES
+                    or name in {FEDERATED_SOURCE_FALLBACK, FEDERATED_UNICODE_FALLBACK}):
                 expected_trace, route_error = [], "expected Django OAuth fallback"
             elif prod_revoke:
                 expected_trace, route_error = ["oauth2_revoke"], "expected X-Authentik-Rs: oauth2_revoke"

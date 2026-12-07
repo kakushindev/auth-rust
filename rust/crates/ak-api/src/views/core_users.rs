@@ -92,7 +92,7 @@ pub(crate) const SELECT: &str = concat!(
 );
 
 /// `settings.ANONYMOUS_USER_NAME`.
-const ANONYMOUS_USER_NAME: &str = "AnonymousUser";
+pub(super) const ANONYMOUS_USER_NAME: &str = "AnonymousUser";
 
 /// `UserTypes` values.
 const USER_TYPES: &[&str] = &[

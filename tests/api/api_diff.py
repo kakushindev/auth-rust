@@ -1072,7 +1072,14 @@ def oauth2_token_form_results():
          b"client_id=p3-generated-new&client_secret=fixture-wrong-secret&grant_type=client_credentials", False),
         ("client assertion takes precedence over generated service user",
          b"client_id=p3-generated-new&client_secret=fixture-client-secret-p3-generated-new&"
-         b"grant_type=client_credentials&client_assertion_type=unsupported", False),
+         b"grant_type=client_credentials&client_assertion_type=unsupported", True),
+        ("valid assertion type with no assertion",
+         b"client_id=p3-assert-allow&grant_type=client_credentials&"
+         b"client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer", True),
+        ("empty assertion takes precedence over form secret",
+         b"client_id=p3-generated-new&client_secret=fixture-client-secret-p3-generated-new&"
+         b"grant_type=client_credentials&client_assertion=&"
+         b"client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer", True),
     ]
     results = [run_case("oauth2_token", path, None, method="POST", data=body, extra=form,
                         expected=(400, rust), label=label) for label, body, rust in cases]

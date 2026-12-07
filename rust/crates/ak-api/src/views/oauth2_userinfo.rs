@@ -161,7 +161,10 @@ pub(super) async fn claim_mappings(
         .fetch_all(conn)
         .await
         .map_err(db)?;
-    expressions.iter().map(|expr| ClaimMapping::parse(expr)).collect()
+    expressions
+        .iter()
+        .map(|expr| ClaimMapping::parse(expr))
+        .collect()
 }
 
 /// `always_merger.merge(base, value)` for the flat values above.

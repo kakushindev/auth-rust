@@ -1,4 +1,4 @@
-//! Application-password and generated service-user grants for `client_credentials` and `password`.
+//! The shared `client_credentials` and `password` grant flow.
 
 use ak_events::event::{self, Action, HttpRequest, UserRef};
 use chrono::TimeDelta;
@@ -13,12 +13,15 @@ use crate::{
     py::QueryDict,
     pyjson::PyJson,
     views::{
-        oauth2_generated_user,
+        core_users::ANONYMOUS_USER_NAME,
         oauth2_code::{Exchange, commit},
+        oauth2_generated_user,
         oauth2_issue::{
             Grant, GrantTable, Minter, Provider, Signer, db, insert_grant, load_provider, now,
             split_scope, validity,
         },
+        oauth2_provider_assertion::{self, AssertionPrincipal},
+        oauth2_source_assertion::SourceAssertion,
         oauth2_token::{invalid_grant, token_response},
         oauth2_userinfo::ClaimMapping,
     },
@@ -91,6 +94,12 @@ struct Signing {
     mappings: Vec<ClaimMapping>,
 }
 
+enum Principal {
+    Existing(i32, &'static str, serde_json::Value),
+    Source(SourceAssertion),
+    ProviderSecret,
+}
+
 async fn prepare_signing(
     conn: &mut PgConnection,
     req: &ApiRequest<'_>,
@@ -120,19 +129,22 @@ pub(super) async fn exchange(
 ) -> Result<Exchange, Decline> {
     let username = form.get("username").unwrap_or_default();
     let password = form.get("password");
+    let has_assertion = form
+        .get("client_assertion_type")
+        .is_some_and(|value| !value.is_empty());
+    let bad_password_input = !has_assertion
+        && ((username.is_empty() && client_secret.is_empty())
+            || username.contains('\0')
+            || password.is_some_and(|value| value.contains('\0')));
     if !matches!(
         form.get("grant_type"),
         Some("client_credentials" | "password")
-    )
-        || !form.get("client_assertion_type").unwrap_or_default().is_empty()
-        || (username.is_empty() && client_secret.is_empty())
-        || username.contains('\0')
-        || password.is_some_and(|value| value.contains('\0'))
+    ) || bad_password_input
         || req.session_user.is_some()
         || drf::has_session_cookie(req.headers)
         || req.headers.contains_key("x-authentik-outpost-token")
     {
-        return Err(Decline("application password grant inputs"));
+        return Err(Decline("client credentials grant inputs"));
     }
 
     let tenant = drf::tenant(ctx, req).await?;
@@ -160,20 +172,31 @@ pub(super) async fn exchange(
     if id != provider_id || redirects != redirect_uris {
         return Err(Decline("application password provider changed"));
     }
-    let scopes = allowed_scopes(&mut tx, provider_id, form.get("scope").unwrap_or_default()).await?;
-    let explicit = if username.is_empty() {
+    let scopes =
+        allowed_scopes(&mut tx, provider_id, form.get("scope").unwrap_or_default()).await?;
+    let principal = if has_assertion {
+        let Some(assertion) =
+            oauth2_provider_assertion::authenticate(&mut tx, form, provider_id).await?
+        else {
+            return Ok(Exchange::Rejected);
+        };
+        match assertion {
+            AssertionPrincipal::Provider(id, args) => Principal::Existing(id, "jwt", args),
+            AssertionPrincipal::Source(source) => Principal::Source(source),
+        }
+    } else if username.is_empty() {
         let matches = ak_auth::token::compare_digest(&stored_secret, client_secret)
             .map_err(|_| Decline("client secret encoding"))?;
         if !matches {
             // Django also interprets an encoded username/password as the secret.
             return Err(Decline("encoded application password"));
         }
-        None
+        Principal::ProviderSecret
     } else {
-        let Some(user) = credentials(&mut tx, username, password).await? else {
+        let Some((id, token)) = credentials(&mut tx, username, password).await? else {
             return Ok(Exchange::Rejected);
         };
-        Some(user)
+        Principal::Existing(id, "token", json!({"identifier": token}))
     };
     let app: Option<(Uuid, String, String, String, bool)> = sqlx::query_as(
         "SELECT a.policybindingmodel_ptr_id, a.name, a.slug, m.policy_engine_mode, \
@@ -183,7 +206,7 @@ pub(super) async fn exchange(
          ON m.pbm_uuid = a.policybindingmodel_ptr_id WHERE a.provider_id = $1 FOR SHARE OF a, m",
     )
     .bind(provider_id)
-    .bind(explicit.is_none())
+    .bind(matches!(&principal, Principal::ProviderSecret))
     .fetch_optional(&mut *tx)
     .await
     .map_err(db)?;
@@ -193,28 +216,69 @@ pub(super) async fn exchange(
     if generated_dynamic_policy {
         return Err(Decline("generated user dynamic policy"));
     }
-    let signer_inputs = if explicit.is_none() {
-        // Establish native signing support before allocating a new user ID.
-        Some(prepare_signing(&mut tx, req, provider_id, &scopes).await?)
-    } else {
-        None
-    };
-    let (user_id, identifier) = if let Some((id, token)) = explicit {
-        (id, Some(token))
-    } else {
-        let id = oauth2_generated_user::save(&mut tx, tenant.uuid, &provider_name, &app_name, &slug)
-            .await?;
-        (id, None)
-    };
-    if !policy::static_passing(&mut tx, app_id, Mode::parse(&mode)?, user_id).await? {
-        if identifier.is_none() {
-            // The generated user is saved before Django checks policy access.
-            return Ok(commit(tx, invalid_grant(req, redirect_uris)?).await);
+    let mode = Mode::parse(&mode)?;
+    let policy_user = match &principal {
+        Principal::Existing(id, _, _) => Some(*id),
+        Principal::Source(_) => {
+            // Django evaluates source JWT policies as its persisted anonymous user,
+            // even when the username derived from the subject already exists.
+            let id = sqlx::query_scalar(
+                "SELECT id FROM authentik_core_user WHERE username = $1 FOR SHARE",
+            )
+            .bind(ANONYMOUS_USER_NAME)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?
+            .ok_or(Decline("JWT federation anonymous user"))?;
+            Some(id)
         }
+        Principal::ProviderSecret => None,
+    };
+    if let Some(id) = policy_user
+        && !policy::static_passing(&mut tx, app_id, mode, id).await?
+    {
         return Ok(Exchange::Rejected);
     }
+    let signer_inputs = if matches!(&principal, Principal::Existing(..)) {
+        None
+    } else {
+        // Establish native signing support before allocating a new user ID.
+        Some(prepare_signing(&mut tx, req, provider_id, &scopes).await?)
+    };
+    let (user_id, auth_method, method_args) = match principal {
+        Principal::Existing(id, method, args) => (id, method, Some(args)),
+        Principal::Source(source) => {
+            let username = format!("{provider_name}-{}", source.subject);
+            if username.chars().count() > 150 {
+                return Err(Decline("JWT federation username length"));
+            }
+            let id = oauth2_generated_user::save_source_user(
+                &mut tx,
+                tenant.uuid,
+                &username,
+                &app_name,
+                &source.path,
+                source.expiry,
+            )
+            .await?;
+            (id, "jwt", Some(source.args))
+        }
+        Principal::ProviderSecret => {
+            let id =
+                oauth2_generated_user::save(&mut tx, tenant.uuid, &provider_name, &app_name, &slug)
+                    .await?;
+            // The generated user is saved before Django checks policy access.
+            if !policy::static_passing(&mut tx, app_id, mode, id).await? {
+                return Ok(commit(tx, invalid_grant(req, redirect_uris)?).await);
+            }
+            (id, "oauth_client_secret", None)
+        }
+    };
 
-    drf::single_header(req.headers, http::HeaderName::from_static("x-forwarded-for"))?;
+    drf::single_header(
+        req.headers,
+        http::HeaderName::from_static("x-forwarded-for"),
+    )?;
     let (remote_ip, user_agent) = write::client(req)?;
     let geoip = &ctx.sessions.ok_or(Decline("no GeoIP settings"))?.geoip;
     let http = HttpRequest {
@@ -271,7 +335,6 @@ pub(super) async fn exchange(
             ("id_token".to_owned(), PyJson::Str(minter.jwt(&id_token)?)),
         ],
     )?;
-    let auth_method = if identifier.is_some() { "token" } else { "oauth_client_secret" };
     let mut kwargs = Map::from_iter([
         ("auth_method".to_owned(), json!(auth_method)),
         (
@@ -284,8 +347,8 @@ pub(super) async fn exchange(
             ),
         ),
     ]);
-    if let Some(identifier) = identifier {
-        kwargs.insert("auth_method_args".to_owned(), json!({"identifier": identifier}));
+    if let Some(args) = method_args {
+        kwargs.insert("auth_method_args".to_owned(), args);
     }
     event::new_from_http(
         &mut tx,

@@ -454,7 +454,7 @@ Rust issues tokens for `grant_type=authorization_code` when the redirect is a st
 
 ### Explicit application-password grants (P3 / M11, batch 49)
 
-Rust serves `client_credentials` and `password` with an explicit username and an application password for an active user. It checks static application bindings, locks the matched credentials during issuance, and commits the LOGIN event, dispatch task, and access token together. Django handles expired matches, session and outpost requests, dynamic bindings, multiple configured scopes, client assertions, and encoded credentials without an explicit username.
+Rust serves `client_credentials` and `password` with an explicit username and an application password for an active user. It checks static application bindings, locks the matched credentials during issuance, and commits the LOGIN event, dispatch task, and access token together. Django handles expired matches, session and outpost requests, dynamic bindings, multiple configured scopes, and encoded credentials without an explicit username.
 
 The combined gate `79056dd5a083d13e` matched all 1,490 reads and 526 of 531 writes, with five reference variations. It validated signed JWTs, persisted token state, audit events, and authorization denials. `7a6ee18708d44cd0` confirmed 1,098 targeted reads and 44 targeted writes on the same binary with deterministic token fixture order. Django deleted the expired duplicate even when the live token appeared first and still issued a token from the live credential.
 
@@ -463,6 +463,22 @@ The combined gate `79056dd5a083d13e` matched all 1,490 reads and 526 of 531 writ
 For the supported provider-secret path, Rust creates or updates the generated user and saves the generated attribute separately. Both saves run the existing cache invalidation and outgoing sync receivers. Static policy denial retains the user updates. Success writes LOGIN, its dispatch task, and the access token. Signing inputs and mapped claims are selected before allocating the user ID. Custom mappings, fractional token validity, and unsupported user or policy states use Django.
 
 Runtime `f9ce55fcf0cdb518` matched 1,403 of 1,408 reads with five reference variations. Write gate `6ad9f9c16058cd39` used the same binary and matched 100 of 101 OAuth/user writes with one reference variation. The differential covered service-user creation and reuse, preserved profiles, Basic authentication precedence, static policy denial, unbound clients, and fallback before allocation for custom claims and fractional validity.
+
+### Provider-backed JWT client assertions (P3 / M11, batch 51)
+
+The shared `client_credentials` and `password` grants accept a signed JWT that exactly matches a stored access token from a provider trusted by the receiving client. Rust verifies RS256 or ES256 with that provider's configured signing key, checks the claim timestamps, and evaluates the recipient application's static bindings for the existing user. Successful requests write the LOGIN event with JWT claims and the provider reference, enqueue dispatch, and persist the new access token in one transaction.
+
+Unsupported keys or claim shapes, and tokens linked to inactive users or with revoked or expired database state use Django. Non-ASCII and control characters in claim names also use Django's audit path so its redaction rules apply.
+
+Combined candidate `c48fe31bb95ae2d6` passed 1,410 reads with six Django policy diagnostic variations and 42 identical writes. The differential covers both algorithms, assertion input precedence, expired and future claims, an untrusted provider, static denial, source fallback, and nested claim redaction on the Django route.
+
+### OAuthSource-backed JWT client assertions (P3 / M11, batch 52)
+
+With one configured OAuthSource and the default user-path template, Rust checks a unique matching public RS256 key in the source's stored JWKS. The key selection supports rotation with distinct key IDs. A verified source assertion takes precedence over stored-provider federation. The recipient app's static policies run as Django's persisted anonymous user before the service-account write. The account path comes from the source slug. The expiry claim is saved on initial creation, and later grants preserve existing profile fields and expiry. A success records JWT claims and the source in LOGIN and persists the new access token in the same transaction as the user writes.
+
+Multiple sources, ambiguous key matches, unsupported keys or templates, and dynamic policies use Django. It also runs the rest of the federation chain when the native source cannot establish the identity.
+
+Combined candidate `beb4f0a06f62a2b2` passed 1,410 reads with six Django policy diagnostic variations and 45 identical writes. The write cases verify priority over a stored-provider match, key selection from a rotating JWKS with no `alg` on the matching key, existing profile and expiry preservation, and static policy denial before user-ID allocation.
 
 ## Application library (P3 / M9, batch 47)
 

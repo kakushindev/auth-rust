@@ -157,7 +157,8 @@ pub(crate) async fn passing(
     }
     // Without a session cookie, Django has a SessionStore with its key unset.
     // Outpost tokens can modify the client's IP.
-    if drf::has_session_cookie(req.headers) || req.headers.contains_key("x-authentik-outpost-token") {
+    if drf::has_session_cookie(req.headers) || req.headers.contains_key("x-authentik-outpost-token")
+    {
         return Err(Decline("dynamic policy request"));
     }
 
@@ -185,10 +186,15 @@ pub(crate) async fn passing(
                     return Err(Decline("policy execution logging"));
                 }
                 let ip = policy.check_ip.then(|| reputation_ip(req)).transpose()?;
-                let passing =
-                    reputation(&mut tx, user_id, ip, policy.check_username, policy.threshold)
-                        .await?
-                        ^ policy.binding.negate;
+                let passing = reputation(
+                    &mut tx,
+                    user_id,
+                    ip,
+                    policy.check_username,
+                    policy.threshold,
+                )
+                .await?
+                    ^ policy.binding.negate;
                 store_result(&mut tx, ctx, &key, &policy.binding, passing).await?;
                 passing
             }
