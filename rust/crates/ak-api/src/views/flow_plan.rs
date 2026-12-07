@@ -74,7 +74,8 @@ const BINDINGS: &str = "SELECT b.stage_id, b.\"order\", b.evaluate_on_plan, b.re
        CASE WHEN i.stage_ptr_id IS NOT NULL THEN 'authentik_stages_identification.IdentificationStage' END, \
        CASE WHEN w.stage_ptr_id IS NOT NULL THEN 'authentik_stages_password.PasswordStage' END, \
        CASE WHEN a.stage_ptr_id IS NOT NULL THEN 'authentik_stages_authenticator_validate.AuthenticatorValidateStage' END, \
-       CASE WHEN l.stage_ptr_id IS NOT NULL THEN 'authentik_stages_user_login.UserLoginStage' END \
+       CASE WHEN l.stage_ptr_id IS NOT NULL THEN 'authentik_stages_user_login.UserLoginStage' END, \
+       CASE WHEN o.stage_ptr_id IS NOT NULL THEN 'authentik_stages_user_logout.UserLogoutStage' END \
    ], NULL) AS classes \
    FROM authentik_flows_flowstagebinding b \
    JOIN authentik_policies_policybindingmodel p ON p.pbm_uuid = b.policybindingmodel_ptr_id \
@@ -82,6 +83,7 @@ const BINDINGS: &str = "SELECT b.stage_id, b.\"order\", b.evaluate_on_plan, b.re
    LEFT JOIN authentik_stages_password_passwordstage w ON w.stage_ptr_id = b.stage_id \
    LEFT JOIN authentik_stages_authenticator_validate_authenticatorvalida499c a ON a.stage_ptr_id = b.stage_id \
    LEFT JOIN authentik_stages_user_login_userloginstage l ON l.stage_ptr_id = b.stage_id \
+   LEFT JOIN authentik_stages_user_logout_userlogoutstage o ON o.stage_ptr_id = b.stage_id \
    WHERE b.target_id = $1 ORDER BY b.\"order\" LIMIT 5 FOR SHARE OF p NOWAIT";
 
 /// A planned binding's identity, for the stage views.
@@ -134,6 +136,25 @@ pub(super) async fn build(conn: &mut PgConnection, flow: Uuid) -> Result<Plan, D
     let meta = METADATA
         .as_ref()
         .map_err(|_| Decline("flow pickle metadata"))?;
+    let expected: Vec<(Option<i32>, &str)> = meta
+        .stage_bindings
+        .iter()
+        .map(|binding| (Some(binding.order), binding.model.as_str()))
+        .collect();
+    build_expecting(conn, flow, &expected).await
+}
+
+/// A plan whose bindings are exactly `expected` (an order, when given, and
+/// the stage class), in order. Only later bindings may carry policies, and
+/// only ones evaluated when the stage is reached.
+pub(super) async fn build_expecting(
+    conn: &mut PgConnection,
+    flow: Uuid,
+    expected: &[(Option<i32>, &str)],
+) -> Result<Plan, Decline> {
+    let meta = METADATA
+        .as_ref()
+        .map_err(|_| Decline("flow pickle metadata"))?;
     let model = meta
         .models
         .get("authentik_flows.FlowStageBinding")
@@ -143,19 +164,20 @@ pub(super) async fn build(conn: &mut PgConnection, flow: Uuid) -> Result<Plan, D
         .fetch_all(conn)
         .await
         .map_err(db)?;
-    if rows.len() != meta.stage_bindings.len() {
+    if rows.len() != expected.len() {
         return Err(Decline("default flow binding count"));
     }
     let mut bindings = Vec::with_capacity(rows.len());
     let mut markers = Vec::with_capacity(rows.len());
     let mut entries = Vec::with_capacity(rows.len());
-    for (index, (row, expected)) in rows.iter().zip(&meta.stage_bindings).enumerate() {
+    for (index, (row, &(expected_order, expected_model))) in rows.iter().zip(expected).enumerate() {
         let order: i32 = row.try_get("order").map_err(db)?;
         let classes: Vec<String> = row.try_get("classes").map_err(db)?;
         let has_policy: bool = row.try_get("has_policy").map_err(db)?;
         let evaluate_on_plan: bool = row.try_get("evaluate_on_plan").map_err(db)?;
-        if order != expected.order
-            || classes.as_slice() != std::slice::from_ref(&expected.model)
+        if expected_order.is_some_and(|expected| order != expected)
+            || classes.len() != 1
+            || classes.first().map(String::as_str) != Some(expected_model)
             || (has_policy && (index == 0 || evaluate_on_plan))
         {
             return Err(Decline("default flow stage or policy"));

@@ -279,6 +279,9 @@ pub fn handles(method: &str, path: &str) -> bool {
     if is_initial_flow_executor_path(path) {
         return matches!(method, "GET" | "POST");
     }
+    if path == views::flow_logout::PATH {
+        return method == "GET";
+    }
     match (method, route(path)) {
         // A POST-only action: Django answers the 405.
         (_, Some(Route::NotificationsMarkAllSeen | Route::OidcIntrospect | Route::OidcRevoke)) => {
@@ -329,7 +332,11 @@ pub fn handles(method: &str, path: &str) -> bool {
 
 /// Answer `GET path?query` as Django would, or decline.
 pub async fn serve(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
-    let mut outcome = serve_inner(ctx, req).await;
+    let mut outcome = if req.path == views::flow_logout::PATH {
+        serve_invalidation(ctx, req).await
+    } else {
+        serve_inner(ctx, req).await
+    };
     // `RequestIDMiddleware`: `X-authentik-id` is the request's id, which any
     // event the request wrote records too.
     if let Outcome::Serve { answer, .. } = &mut outcome {
@@ -397,6 +404,23 @@ pub async fn serve_initial_flow_executor<F: Future<Output = ExecutorAdmission>>(
                 answer,
             }
         }
+        Err(reason) => Outcome::Decline(reason),
+    }
+}
+
+/// The default invalidation flow for a logged-in session.
+async fn serve_invalidation(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
+    let Ok(query) = py::QueryDict::parse(req.query) else {
+        return Outcome::Decline(Decline("too many fields"));
+    };
+    if let Err(reason) = drf::admit(req, &query) {
+        return Outcome::Decline(reason);
+    }
+    match Box::pin(views::flow_logout::get(ctx, req, &query)).await {
+        Ok(answer) => Outcome::Serve {
+            route: "flow_invalidation",
+            answer,
+        },
         Err(reason) => Outcome::Decline(reason),
     }
 }

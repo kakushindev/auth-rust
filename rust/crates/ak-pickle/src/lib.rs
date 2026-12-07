@@ -176,6 +176,22 @@ fn long(bytes: &[u8]) -> Value {
 /// A truncated or malformed pickle, or an opcode outside protocols 2–5
 /// that Python's own pickler does not emit for them.
 pub fn loads(data: &[u8]) -> Result<Value, Error> {
+    load(data).map(|loaded| loaded.value)
+}
+
+/// A pickle as [`write::edit`] needs it: the value, the memo, the positions
+/// of its `FRAME` headers and of its final `STOP`.
+pub(crate) struct Loaded {
+    pub(crate) value: Value,
+    pub(crate) memo: HashMap<u64, Value>,
+    pub(crate) frames: Vec<usize>,
+    pub(crate) stop: usize,
+    /// Values left on the stack under the result.
+    pub(crate) depth: usize,
+}
+
+pub(crate) fn load(data: &[u8]) -> Result<Loaded, Error> {
+    let mut frames = Vec::new();
     let mut r = Reader { data, pos: 0 };
     let mut stack: Vec<Value> = Vec::new();
     let mut marks: Vec<usize> = Vec::new();
@@ -197,6 +213,7 @@ pub fn loads(data: &[u8]) -> Result<Value, Error> {
                 r.byte()?; // PROTO
             }
             0x95 => {
+                frames.push(r.pos - 1);
                 let len = r.len(8)?;
                 // CPython's accelerated reader checks that the whole frame
                 // is present, then reads opcodes from the byte stream.
@@ -204,7 +221,17 @@ pub fn loads(data: &[u8]) -> Result<Value, Error> {
                     return Err(Error::Truncated);
                 }
             }
-            b'.' => return pop(&mut stack), // STOP
+            b'.' => {
+                // STOP
+                let value = pop(&mut stack)?;
+                return Ok(Loaded {
+                    value,
+                    memo,
+                    frames,
+                    stop: r.pos - 1,
+                    depth: stack.len(),
+                });
+            }
             b'N' => stack.push(Value::None),
             0x88 => stack.push(Value::Bool(true)),
             0x89 => stack.push(Value::Bool(false)),

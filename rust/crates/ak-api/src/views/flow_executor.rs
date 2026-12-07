@@ -353,7 +353,7 @@ pub(crate) async fn initial_get(
     Ok(answer)
 }
 
-async fn publish_cache(
+pub(super) async fn publish_cache(
     conn: &mut PgConnection,
     key: &str,
     encoded_plan: String,

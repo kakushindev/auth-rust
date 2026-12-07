@@ -158,6 +158,8 @@ struct Pickler {
     globals: HashMap<(String, String), u32>,
     modules: HashMap<String, u32>,
     interned: HashMap<String, u32>,
+    /// Whether `FRAME` headers are written (not inside an [`edit`]).
+    framed: bool,
 }
 
 /// `encode_long`: two's complement, little-endian, minimal.
@@ -194,7 +196,7 @@ impl Pickler {
     /// `_Pickler_OpcodeBoundary`: commit the frame once it reaches the
     /// target size.
     fn boundary(&mut self) {
-        if self.out.len() - self.frame_start >= FRAME_SIZE_TARGET {
+        if self.framed && self.out.len() - self.frame_start >= FRAME_SIZE_TARGET {
             self.commit_frame();
             self.frame_start = self.out.len();
         }
@@ -429,6 +431,7 @@ pub fn dumps(obj: &Obj) -> Vec<u8> {
         globals: HashMap::new(),
         modules: HashMap::new(),
         interned: HashMap::new(),
+        framed: true,
     };
     p.save(obj);
     p.out.push(b'.');
@@ -436,8 +439,131 @@ pub fn dumps(obj: &Obj) -> Vec<u8> {
     p.out
 }
 
+/// A change to the top-level dict of a stored pickle, as Python would make
+/// it on the unpickled object.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Edit {
+    /// `d[key].append(item)` for each item (the list must exist).
+    Append { key: String, items: Vec<Obj> },
+    /// `d[key] = value`: a new key is added last, an existing one keeps its
+    /// place.
+    Set { key: String, value: Obj },
+}
+
+/// Why a pickle could not be edited.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditError {
+    Read(crate::Error),
+    /// The pickle is not a dict, or an edited value is not what the edit
+    /// needs (a memoized list for [`Edit::Append`]).
+    Shape(&'static str),
+}
+
+/// Apply `edits` to the dict pickled in `data`, keeping every original
+/// object as it was pickled.
+///
+/// The original opcodes stay (without their optional `FRAME` headers and
+/// `STOP`), so the dict is on top of the stack; the edits follow as opcodes
+/// on it, with memo indices after the original's, and a new `STOP`.
+/// Unpickled, the result is the original dict with the edits applied.
+///
+/// # Errors
+///
+/// [`EditError`] for an unreadable pickle or an edit it cannot express.
+pub fn edit(data: &[u8], edits: &[Edit]) -> Result<Vec<u8>, EditError> {
+    let loaded = crate::load(data).map_err(EditError::Read)?;
+    if !matches!(loaded.value, crate::Value::Dict(_)) || loaded.depth != 0 {
+        return Err(EditError::Shape("not a dict pickle"));
+    }
+    let mut out = Vec::with_capacity(data.len() + 256);
+    let mut pos = 0;
+    for &frame in &loaded.frames {
+        out.extend(&data[pos..frame]);
+        pos = frame + 9;
+    }
+    out.extend(&data[pos..loaded.stop]);
+    let mut p = Pickler {
+        out,
+        frame_start: 0,
+        memo_len: u32::try_from(loaded.memo.len()).map_err(|_| EditError::Shape("memo size"))?,
+        globals: HashMap::new(),
+        modules: HashMap::new(),
+        interned: HashMap::new(),
+        framed: false,
+    };
+    for change in edits {
+        match change {
+            Edit::Append { key, items } => {
+                let Some(crate::Value::List(list)) = loaded.value.get(key) else {
+                    return Err(EditError::Shape("append target is not a list"));
+                };
+                let index = loaded
+                    .memo
+                    .iter()
+                    .filter(|(_, value)| {
+                        matches!(value, crate::Value::List(other) if std::rc::Rc::ptr_eq(other, &list))
+                    })
+                    .map(|(index, _)| *index)
+                    .min()
+                    .ok_or(EditError::Shape("append target is not memoized"))?;
+                p.get(u32::try_from(index).map_err(|_| EditError::Shape("memo index"))?);
+                for item in items {
+                    p.save(item);
+                    p.out.push(b'a');
+                }
+                p.out.push(b'0');
+            }
+            Edit::Set { key, value } => {
+                p.save_str(key);
+                p.save(value);
+                p.out.push(b's');
+            }
+        }
+    }
+    p.out.push(b'.');
+    Ok(p.out)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edit_appends_and_sets_on_the_original_objects() {
+        use super::{Edit, Obj, dumps, edit};
+        let history = Obj::List(vec![Obj::str("first")]);
+        let original = dumps(&Obj::Dict(vec![
+            (Obj::str("authentik/flows/history"), history),
+            (Obj::str("kept"), Obj::Int(1)),
+        ]));
+        let edited = edit(
+            &original,
+            &[
+                Edit::Append {
+                    key: "authentik/flows/history".to_owned(),
+                    items: vec![Obj::str("second"), Obj::global("uuid", "UUID")],
+                },
+                Edit::Set {
+                    key: "kept".to_owned(),
+                    value: Obj::Int(2),
+                },
+                Edit::Set {
+                    key: "new".to_owned(),
+                    value: Obj::None,
+                },
+            ],
+        )
+        .expect("edit");
+        let value = crate::loads(&edited).expect("edited pickle");
+        let history = value
+            .get("authentik/flows/history")
+            .and_then(|h| h.items())
+            .expect("history");
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[1].as_str(), Some("second"));
+        assert!(matches!(value.get("kept"), Some(crate::Value::Int(2))));
+        assert!(matches!(value.get("new"), Some(crate::Value::None)));
+        assert!(matches!(&value, crate::Value::Dict(items) if items.borrow().len() == 4));
+    }
+
     use super::*;
 
     fn vectors() -> serde_json::Value {

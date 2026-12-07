@@ -240,7 +240,68 @@ pub async fn logout(
             );
         }
     }
-    // The flush: `Session.delete()` cascades to the `AuthenticatedSession`.
+    let outpost_task = flush_session(conn, tenant, flush, now).await?;
+    Ok(Written {
+        events,
+        outpost_task,
+    })
+}
+
+/// `UserLogoutStageView`: `logout(request)` with every middleware's
+/// request attributes (brand, request id, the authenticated user), then the
+/// session's flush.
+///
+/// The `flow_pre_user_logout` receivers act only on `OAuth2` access tokens
+/// and SAML sessions of the authenticated session, which
+/// [`check_cascade`] declines.
+///
+/// # Errors
+///
+/// [`Error::Unsupported`] (decline; nothing written yet that the caller
+/// commits) or a database error.
+pub async fn flow_logout(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    flush: &Flush,
+    request: &HttpRequest<'_>,
+    geoip: &GeoIp,
+    now: DateTime<Utc>,
+) -> Result<Written, Error> {
+    let (Some((user, true)), None) = (flush.user, &flush.event_extra) else {
+        return Err(Error::Unsupported("flow logout without an active user"));
+    };
+    check_cascade(conn, tenant, &flush.session_key).await?;
+    if delete_on_logout(conn, user).await? {
+        return Err(Error::Unsupported("delete-on-logout user"));
+    }
+    let event = event::new_from_http(
+        conn,
+        tenant,
+        Action::Known("logout"),
+        "authentik.events.signals",
+        serde_json::Map::new(),
+        None,
+        Some(request),
+        Some(&UserRef::Id(user)),
+        geoip,
+        now,
+    )
+    .await?;
+    let outpost_task = flush_session(conn, tenant, flush, now).await?;
+    Ok(Written {
+        events: vec![event],
+        outpost_task,
+    })
+}
+
+/// The flush: `Session.delete()` cascades to the `AuthenticatedSession`,
+/// whose deletion enqueues `outpost_session_end` when an outpost exists.
+async fn flush_session(
+    conn: &mut PgConnection,
+    tenant: Uuid,
+    flush: &Flush,
+    now: DateTime<Utc>,
+) -> Result<Option<Uuid>, Error> {
     let mut outpost_task = None;
     if flush.user.is_some() {
         let outposts: bool =
@@ -268,8 +329,5 @@ pub async fn logout(
         .bind(&flush.session_key)
         .execute(&mut *conn)
         .await?;
-    Ok(Written {
-        events,
-        outpost_task,
-    })
+    Ok(outpost_task)
 }

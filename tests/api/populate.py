@@ -613,6 +613,20 @@ for marker, subject, expiry in (
             provider=oidc["rsa"], user=u_none, token=assertion, _scope="p3-source-assertion-precedence-fixture",
             auth_time=past, expires=expiry, expiring=True, _id_token=_json.dumps(claims),
         )
+# P3 authorize: a code-flow client on the implicit-consent authorization flow.
+p3_implicit = OAuth2Provider.objects.create(
+    name="p3-implicit", client_id="p3-implicit", client_secret="p3-implicit-fixture-secret",
+    client_type=ClientTypes.CONFIDENTIAL, issuer_mode=IssuerMode.PER_PROVIDER,
+    authorization_flow=Flow.objects.get(slug="default-provider-authorization-implicit-consent"),
+    invalidation_flow=inval_flow, signing_key=None, encryption_key=None,
+)
+p3_implicit.redirect_uris = [RedirectURI(RedirectURIMatchingMode.STRICT, "https://p3-implicit.example.test/cb?x=1")]
+p3_implicit.save()
+p3_implicit.property_mappings.set([
+    ScopeMapping.objects.get(managed=f"goauthentik.io/providers/oauth2/scope-{scope}")
+    for scope in ("openid", "email", "profile")
+])
+Application.objects.create(name="P3 Implicit", slug="p3-implicit", provider=p3_implicit)
 transaction.commit()
 print(f"[populate] tokens for {len(subjects)} subjects")
 print("[populate] ok")
