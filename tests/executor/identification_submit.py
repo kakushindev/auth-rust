@@ -13,8 +13,9 @@ FLOW_SLUG = "default-authentication-flow"
 DESTINATION = "/"
 FLOW_URL = f"/api/v3/flows/executor/{FLOW_SLUG}/?" + urlencode({"query": urlencode({"next": DESTINATION})})
 STACKS = {"ref": "API_REF_HTTP", "ref2": "API_REF2_HTTP", "cand": "API_CAND_HTTP"}
-STEPS = ("identification GET", "identification POST", "password GET", "password POST", "validation GET")
+STEPS = ("identification GET", "identification POST", "password GET", "password POST", "validation GET", "login GET")
 FIXTURE_PASSWORD = "m8-test-password"
+USER_AGENT = "authentik-executor-fixture"
 BLUEPRINT_STAGES = [
     (10, "authentik_stages_identification.IdentificationStage", "ReevaluateMarker"),
     (20, "authentik_stages_password.PasswordStage", "ReevaluateMarker"),
@@ -101,6 +102,74 @@ def django_inspect():
     print("[identification-submit] " + json.dumps(state, allow_nan=False))
 
 
+def django_inspect_login():
+    """Inside the fixture's Django shell: the state `user_login` leaves."""
+    import json
+    import sys
+    from datetime import timedelta
+
+    from django.utils.timezone import now
+
+    from authentik.core.models import AuthenticatedSession, Session, User
+    from authentik.core.sessions import SessionStore
+    from authentik.events.models import Event
+    from authentik.flows.planner import FlowPlan
+    from authentik.policies.reputation.models import Reputation
+
+    old_key, new_key, username, agent = json.load(sys.stdin)
+    user = User.objects.get(username=username)
+    row = Session.objects.get(session_key=new_key)
+    session = SessionStore().decode(row.session_data)
+    history = session.pop("authentik/flows/history")
+    event = session.pop("login_event")
+    if type(event) is not Event or not all(type(plan) is FlowPlan for plan in history):
+        raise ValueError("unexpected login session values")
+    context = dict(event.context)
+    request = dict(context.pop("http_request"))
+    if not request.pop("request_id", None):
+        raise ValueError("login event without request id")
+    stored = Event.objects.get(pk=event.pk)
+    state = {
+        "old_session_exists": Session.objects.filter(session_key=old_key).exists(),
+        "authenticated_session": AuthenticatedSession.objects.filter(session_id=new_key, user=user).exists(),
+        "session_values": {key: value for key, value in session.items()},
+        "session_expires_in_a_day": abs((row.expires - now()) - timedelta(days=1)) < timedelta(minutes=5),
+        "session_client": [row.last_user_agent, row.expiring],
+        "history": [[binding.order for binding in plan.bindings] for plan in history],
+        "last_context": {
+            key: (value if isinstance(value, (bool, int, str, dict, list)) else type(value).__name__)
+            for key, value in history[-1].context.items() if key != "pending_user"
+        },
+        "pending_user_backend": getattr(history[-1].context["pending_user"], "backend", None),
+        "event": {
+            "action": event.action, "app": event.app, "user": event.user, "brand": event.brand,
+            "client_ip": event.client_ip, "context": context, "http_request": request,
+            # `expires` is set when the instance is built, `created` on save.
+            "retention_days": round((event.expires - event.created).total_seconds() / 86400),
+            "stored_equal": [stored.action, stored.context, stored.user] == [event.action, event.context, event.user],
+        },
+        "last_login_recent": user.last_login is not None and now() - user.last_login < timedelta(minutes=5),
+        "reputation": list(Reputation.objects.filter(identifier=username, ip=row.last_ip).values_list("score", flat=True)),
+        "login_events": Event.objects.filter(action="login", user__username=username,
+                                             context__http_request__user_agent=agent).count(),
+    }
+    print("[login-state] " + json.dumps(state, allow_nan=False, sort_keys=True, default=str))
+
+
+def inspect_login(stack, container, old_key, new_key):
+    result = subprocess.run(
+        ["docker", "exec", "-i", container, "python", "-m", "manage", "shell", "-c",
+         inspect.getsource(django_inspect_login) + "\ndjango_inspect_login()"],
+        input=json.dumps([old_key, new_key, FIXTURE_USER["username"], USER_AGENT]),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    lines = [line.removeprefix("[login-state] ") for line in result.stdout.splitlines()
+             if line.startswith("[login-state] ")]
+    if result.returncode or len(lines) != 1:
+        raise RuntimeError(f"{stack} could not inspect the login session: {result.stderr[-2000:]}")
+    return json.loads(lines[0])
+
+
 def fixture_container(stack, port):
     container = f"{os.environ['API_PROJECT']}-{stack}-1"
     # Project only Compose metadata and the published test port, never the container environment.
@@ -135,13 +204,44 @@ def inspect_session(stack, container, session_id):
     return json.loads(lines[0])
 
 
+def whoami(port, session_cookie):
+    """`GET /api/v3/core/users/me/` with the logged-in session."""
+    import http.client
+
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    try:
+        connection.request("GET", "/api/v3/core/users/me/", headers={
+            "Host": "authentik.test", "User-Agent": USER_AGENT, "X-Forwarded-For": "192.0.2.9",
+            "Accept": "application/json", "Cookie": f"authentik_session={session_cookie}",
+        })
+        response = connection.getresponse()
+        body = json.loads(response.read() or b"null")
+        user = body.get("user", {}) if isinstance(body, dict) else {}
+        return [response.status, user.get("username"), user.get("is_superuser")]
+    finally:
+        connection.close()
+
+
+def warm_avatar(stack, container):
+    """Resolve the fixture user's avatar once, as any earlier page would, so
+    its availability check is cached on every stack alike."""
+    result = subprocess.run(
+        ["docker", "exec", "-i", container, "python", "-m", "manage", "shell", "-c",
+         "from authentik.core.models import User\nfrom authentik.lib.avatars import get_avatar\n"
+         f"get_avatar(User.objects.get(username={FIXTURE_USER['username']!r}))\nprint('[avatar-warm] ok')"],
+        capture_output=True, text=True, timeout=120, check=False,
+    )
+    assert "[avatar-warm] ok" in result.stdout, f"{stack} could not warm the avatar cache"
+
+
 def exercise(stack, port, probe, request_challenge, session_key):
     container = fixture_container(stack, port)
+    warm_avatar(stack, container)
     assert probe(stack, "prepare")["cache_empty"], f"{stack} executor started with cached planner state"
     steps = {}
     routes = {}
     cookie = key = None
-    for step, method in zip(STEPS, ("GET", "POST", "GET", "POST", "GET"), strict=True):
+    for step, method in zip(STEPS, ("GET", "POST", "GET", "POST", "GET", "GET"), strict=True):
         submission = None
         if step == STEPS[1]:
             submission = {"component": "ak-stage-identification", "uid_field": FIXTURE_USER["username"]}
@@ -152,6 +252,23 @@ def exercise(stack, port, probe, request_challenge, session_key):
         expected_status = 302 if method == "POST" or step == STEPS[4] else 200
         assert response["status"] == expected_status, f"{stack} {step} returned HTTP {response['status']}"
         current_key = session_key(cookie)
+        if step == STEPS[5]:
+            # `login()` cycles the session key.
+            assert response["body"] == {"component": "xak-flow-redirect", "to": DESTINATION, "final_redirect": True}, (
+                f"{stack} login GET did not finish the flow"
+            )
+            assert current_key != key, f"{stack} login kept the anonymous session key"
+            state = inspect_login(stack, container, key, current_key)
+            assert not state["old_session_exists"] and state["authenticated_session"], f"{stack} login session rows"
+            assert state["history"] == [[10, 20, 30, 100], [20, 30, 100], [30, 100], [100]], f"{stack} login history"
+            assert state["last_login_recent"] and state["login_events"] == 1, f"{stack} login side effects"
+            assert [name for name, _ in response["set_cookies"]] == [
+                "authentik_device", "authentik_csrf", "authentik_session"], f"{stack} login cookies"
+            state["me"] = whoami(port, cookie)
+            assert state["me"] == [200, FIXTURE_USER["username"], False], f"{stack} login session is not usable"
+            steps[step] = {"response": response, "state": state}
+            routes[step] = routes.get(step)
+            continue
         if key is None:
             key = current_key
         assert current_key == key, f"{stack} {step} replaced the anonymous session"

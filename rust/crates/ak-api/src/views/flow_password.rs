@@ -296,6 +296,12 @@ pub(crate) async fn get<F: Future<Output = ExecutorAdmission>>(
             ))
             .await;
         }
+        1 => {
+            return Box::pin(super::flow_login::login_get(
+                ctx, req, tx, request, data, user_id, username, throttle,
+            ))
+            .await;
+        }
         _ => return Err(Decline("executor plan position")),
     }
     let flow = flow_executor::flow(&mut tx).await?;

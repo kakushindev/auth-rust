@@ -93,6 +93,11 @@ def request_challenge(port, destination, session_cookie=None, *, submission=None
             "frame_options": response.headers.get("X-Frame-Options"),
             "cookie_attributes": {key: value for key, value in morsel.items() if key != "expires"}
             if morsel is not None else None,
+            # Every cookie the response sets, in order, without values or dates.
+            "set_cookies": [
+                (name, {key: value for key, value in item.items() if key != "expires"})
+                for name, item in cookies.items()
+            ],
         }, cookie
     finally:
         connection.close()

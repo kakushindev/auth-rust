@@ -139,7 +139,7 @@ pub(super) async fn lookup_with(
     ))
 }
 
-fn utc_datetime(value: DateTime<Utc>) -> Result<Obj, Decline> {
+pub(super) fn utc_datetime(value: DateTime<Utc>) -> Result<Obj, Decline> {
     let invalid = Decline("pending user datetime");
     let year = u16::try_from(value.year()).map_err(|_| invalid)?;
     let nanos = value.nanosecond();

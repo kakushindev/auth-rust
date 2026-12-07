@@ -68,7 +68,7 @@ fn cancel_url(next: Option<&str>) -> String {
     )
 }
 
-fn new_session_key() -> Result<String, Decline> {
+pub(super) fn new_session_key() -> Result<String, Decline> {
     const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
     let rng = SystemRandom::new();
     let mut key = String::with_capacity(32);
