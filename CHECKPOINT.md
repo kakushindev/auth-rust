@@ -6,6 +6,50 @@ Durable resume point for the authentik → Rust rewrite.
 
 Resume on `main` at `ad0c737`, which records the storage decision after `f2dc318`. Batches 51–53 passed a full gate on `f2dc318`: reads 18,330 equal plus nine Django-served variations out of 18,339, writes 544 equal plus five variations out of 549, with session, logout and schema checks passing.
 
+### P5 / M13 — native worker for the hot actors (branch `claude/p5-worker-actors-8ddc29`)
+
+- **`authentik native-worker`** (`rust/src/native_worker.rs`, crate `rust/crates/ak-worker`) is a Rust consumer of the Postgres task broker. It runs next to the Python worker (`ak worker`), in its own container: it binds the worker metrics and health ports.
+  - It claims only the ported actors, and only for the public tenant. Claim, lock and ack follow `django_dramatiq_postgres`: the `UPDATE … pg_try_advisory_lock` claim on a dedicated locks connection, `pglock` lock ids, and the `done` ack with `message = b""`, `eta = NULL`, `result = pickle(None)`, result expiry +10 min.
+  - Each message runs in one transaction that also writes the middleware's task logs ("Task is being processed", the actor's own logs, "Task finished processing without errors").
+  - **Decline principle:** a message an actor cannot reproduce exactly is rolled back. While the lock is still held it is set back to `queued`, the id is notified again for the Python worker, and Rust ignores it for 10 minutes.
+  - `AUTHENTIK_RS_WORKER_ACTORS` restricts the worker to some of the ported actors.
+- **Ported actors:**
+  - `event_trigger_dispatch`.
+  - `event_trigger_handler`: the policy engine with mode `any` and no cache read. Event-matcher policies only, with `negate` and static user/group bindings; each `PolicyResult` is written to the policy cache like `PolicyProcess`.
+  - `notification_transport`: local delivery only.
+  - `notification_cleanup`.
+  - `outpost_session_end`: channel-layer `group_send` (msgpack + zlib).
+  - The SCIM `scim_sync_{direct,m2m,delete}_dispatch` actors (`enqueue_with` gained `rel_obj` and `uid`).
+- **Declined by design** (Python runs them):
+  - Policies other than event matchers, or with execution logging.
+  - Email and webhook transports, and local transports with a body mapping.
+  - Notifications for a user with an open websocket: the Python message carries `NotificationSerializer` data.
+  - An event `user.pk` that is not an int.
+  - `str(context)` follows CPython: floats are formatted like `float.__repr__`, and printability comes from a table generated from the image's CPython 3.14.5 (Unicode 16, `ak-worker/src/printable.rs`).
+- **Not ported:**
+  - `outpost_send_update`: it rebuilds outpost tokens and permissions.
+  - The Enterprise providers' dispatchers: Enterprise is excluded.
+  - All other actors.
+- **Harness:** `API_SUITES=worker` in `tests/api/run.sh` (needs `CAND_BINARY`; `WORKER_REQUIRE_RUST=1`) runs `tests/worker/differential.py`. The three server-only stacks get worker services from `tests/worker/compose.yml`, and the run goes in four phases:
+  1. `prepare.py` removes the brands API's 500s (fixture brands with ints above 64 bits). `capture.sql` keeps every task message and logs every policy-cache and channel-layer write. `scenario.py` then queues the same work on every stack: 8 fixed-UUID events, P5 rules, transports, users and group, a backchannel SCIM provider, deletions with mappings, explicit m2m/delete dispatches, a schedule-sent cleanup, outpost session end, and seeded websocket channels.
+  2. `cand-native` runs alone until every ported task is done or declined.
+  3. The three Python workers run, plus `cand-native`, until no ported task is runnable.
+  4. `probe.py` compares, per stack:
+     - Ported tasks: state, retries, result, logs and arguments. Random UUIDs are mapped to natural names.
+     - SCIM syncs and network transports: by what was enqueued only.
+     - Notifications, policy-cache writes (unpickled), channel messages (decompressed) and new events.
+- **VERIFIED** (`rust/target/p5-run3`, debug binary):
+  - `WORKER_REQUIRE_RUST=1` PASS. ref vs ref2 equal, ref vs cand equal.
+  - Compared: 6,628 tasks, 1,747 notifications, 3,729 policy-cache writes, 689 channel messages, new events by action.
+  - Rust processed 5,315 messages natively and declined 758 for the designed reasons only.
+  - Schema guards pass on all three databases. Strict Clippy (authentik, ak-worker, ak-events) and unit tests pass.
+- **Throughput:** the debug build processes about 6 tasks/s on one core. The fixture's backlog (~400 queued ported tasks, ~7k with their children) makes the suite take about 19 minutes. A release build should be measured before production use.
+- **Next actions:**
+  - Seeded-difference self-test for the worker probe.
+  - `outpost_send_update` (permission rebuild via `build_user_permissions`).
+  - Local notifications for connected users: needs `NotificationSerializer` data in Rust.
+  - Schedules: the scheduler stays on Python.
+
 ### Batch 57 — P3 / M9 native `user_login` and default invalidation flow
 
 - Environment moved to the owner's macOS arm64 host (Docker 8 CPU / 7.7 GiB). Host `cargo` lacks `cmake`, so builds, Clippy and unit tests run in `authentik-rs-toolchain:2026.2.7` (`docker build --target rust-toolchain -t authentik-rs-toolchain:2026.2.7 -f candidate/Dockerfile rust`, then `scripts/rust-check.sh`). The fast candidate is the pinned image retagged `authentik-rs-candidate:2026.2.7` with `CAND_BINARY=rust/.cand/authentik` mounted. The reference stack (`reference/compose.yml`) was bootstrapped fresh; only its PostgreSQL must run for `tests/api/run.sh`. The host-built `rust/target/debug/ak-schema-guard` is passed as `API_SCHEMA_GUARD`.
