@@ -571,7 +571,7 @@ pub async fn resolve(
     }
     let expiry_age = expiry_age(get(SESSION_KEY_EXPIRY).as_ref(), cookie_age, now)?;
     let plan = |ip: &String| {
-        let data = data.as_ref()?;
+        let data: &ak_pickle::Value = data.as_ref()?;
         let ak_pickle::Value::Dict(items) = data else {
             return None;
         };

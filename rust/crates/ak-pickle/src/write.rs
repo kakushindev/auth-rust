@@ -561,7 +561,7 @@ mod tests {
         assert_eq!(history[1].as_str(), Some("second"));
         assert!(matches!(value.get("kept"), Some(crate::Value::Int(2))));
         assert!(matches!(value.get("new"), Some(crate::Value::None)));
-        assert!(matches!(&value, crate::Value::Dict(items) if items.borrow().len() == 4));
+        assert!(matches!(&*value, crate::Value::Dict(items) if items.borrow().len() == 4));
     }
 
     use super::*;
@@ -786,7 +786,7 @@ mod tests {
             let expected = hex::decode(fixture[name].as_str().expect("pickle hex"))
                 .expect("reference plan bytes");
             let decoded = crate::loads(&expected).expect("decode reference plan");
-            let Value::Object(plan) = decoded else {
+            let Value::Object(plan) = &*decoded else {
                 panic!("expected FlowPlan object");
             };
             let plan = plan.borrow();

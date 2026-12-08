@@ -162,7 +162,8 @@ fn cached_application_ids(encoded: &str) -> Result<Vec<Uuid>, Decline> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| invalid())?;
-    let Value::List(items) = ak_pickle::loads(&bytes).map_err(|_| invalid())? else {
+    let pickle = ak_pickle::loads(&bytes).map_err(|_| invalid())?;
+    let Value::List(items) = &*pickle else {
         return Err(invalid());
     };
     items

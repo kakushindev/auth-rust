@@ -35,6 +35,7 @@ export const options = {
         vus: VUS,
         duration: `${SECONDS}s`,
         startTime: `${index * (SECONDS + PAUSE)}s`,
+        gracefulStop: "5s",
         exec: "hit",
         env: { BENCH_PATH: path, BENCH_AUTH: auth ? "1" : "" },
         tags: { endpoint: name },
@@ -53,6 +54,6 @@ export const options = {
 export function hit() {
   const headers = { Host: "authentik.test", Accept: "application/json" };
   if (__ENV.BENCH_AUTH) headers.Authorization = `Bearer ${TOKEN}`;
-  const res = http.get(`${BASE}${__ENV.BENCH_PATH}`, { headers, redirects: 0 });
+  const res = http.get(`${BASE}${__ENV.BENCH_PATH}`, { headers, redirects: 0, timeout: "15s" });
   check(res, { "status 200": (r) => r.status === 200 });
 }

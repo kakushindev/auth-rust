@@ -6,6 +6,12 @@
 //! what Python would construct. Containers are shared (`Rc<RefCell<…>>`)
 //! because pickles fill them after memoizing them, and the memo must see the
 //! filled container, as Python's object identity does.
+//!
+//! Pickles can be cyclic (Django models' `fields_cache` pointing back at
+//! their owner), and `Rc` never frees a cycle. [`loads`] therefore returns a
+//! [`Pickle`] guard: when it is dropped, the containers that only the
+//! pickle's own graph still refers to are emptied, as `CPython`'s cycle
+//! collector would free them. Values cloned out of it stay intact.
 
 pub mod write;
 
@@ -175,8 +181,149 @@ fn long(bytes: &[u8]) -> Value {
 ///
 /// A truncated or malformed pickle, or an opcode outside protocols 2–5
 /// that Python's own pickler does not emit for them.
-pub fn loads(data: &[u8]) -> Result<Value, Error> {
-    load(data).map(|loaded| loaded.value)
+pub fn loads(data: &[u8]) -> Result<Pickle, Error> {
+    load(data).map(Pickle)
+}
+
+/// A read pickle: derefs to its [`Value`]. Dropping it frees the cycles in
+/// its graph that nothing outside the graph refers to.
+pub struct Pickle(Loaded);
+
+impl std::ops::Deref for Pickle {
+    type Target = Value;
+
+    fn deref(&self) -> &Value {
+        &self.0.value
+    }
+}
+
+impl std::fmt::Debug for Pickle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.value.fmt(f)
+    }
+}
+
+/// A shared container of the graph, identified by its allocation.
+fn node_id(value: &Value) -> Option<usize> {
+    match value {
+        Value::Tuple(rc) | Value::FrozenSet(rc) => Some(Rc::as_ptr(rc).cast::<()>().addr()),
+        Value::List(rc) | Value::Set(rc) => Some(Rc::as_ptr(rc).cast::<()>().addr()),
+        Value::Dict(rc) => Some(Rc::as_ptr(rc).cast::<()>().addr()),
+        Value::Object(rc) => Some(Rc::as_ptr(rc).cast::<()>().addr()),
+        _ => None,
+    }
+}
+
+fn strong_count(value: &Value) -> usize {
+    match value {
+        Value::Tuple(rc) | Value::FrozenSet(rc) => Rc::strong_count(rc),
+        Value::List(rc) | Value::Set(rc) => Rc::strong_count(rc),
+        Value::Dict(rc) => Rc::strong_count(rc),
+        Value::Object(rc) => Rc::strong_count(rc),
+        _ => 0,
+    }
+}
+
+/// The direct children of a container.
+fn children(value: &Value, visit: &mut dyn FnMut(&Value)) {
+    match value {
+        Value::Tuple(items) | Value::FrozenSet(items) => items.iter().for_each(visit),
+        Value::List(items) | Value::Set(items) => items.borrow().iter().for_each(visit),
+        Value::Dict(items) => items.borrow().iter().for_each(|(k, v)| {
+            visit(k);
+            visit(v);
+        }),
+        Value::Object(object) => {
+            let object = object.borrow();
+            visit(&object.callable);
+            visit(&object.args);
+            if let Some(kwargs) = &object.kwargs {
+                visit(kwargs);
+            }
+            if let Some(state) = &object.state {
+                visit(state);
+            }
+            object.list_items.iter().for_each(&mut *visit);
+            object.dict_items.iter().for_each(|(k, v)| {
+                visit(k);
+                visit(v);
+            });
+        }
+        _ => {}
+    }
+}
+
+/// Empties a mutable container (tuples cannot hold a cycle on their own).
+fn clear(value: &Value) {
+    match value {
+        Value::List(items) | Value::Set(items) => drop(std::mem::take(&mut *items.borrow_mut())),
+        Value::Dict(items) => drop(std::mem::take(&mut *items.borrow_mut())),
+        Value::Object(object) => {
+            let mut object = object.borrow_mut();
+            let taken = (
+                std::mem::replace(&mut object.callable, Value::None),
+                std::mem::replace(&mut object.args, Value::None),
+                object.kwargs.take(),
+                object.state.take(),
+                std::mem::take(&mut object.list_items),
+                std::mem::take(&mut object.dict_items),
+            );
+            drop(object);
+            drop(taken);
+        }
+        _ => {}
+    }
+}
+
+#[expect(clippy::missing_trait_methods, reason = "pin_drop is not used")]
+impl Drop for Loaded {
+    /// `CPython`'s trial deletion over the memo: a container whose references
+    /// are all from inside the graph (and the memo) is garbage unless a
+    /// referenced-from-outside container reaches it.
+    fn drop(&mut self) {
+        // Every container that can be part of a cycle is in the memo: a
+        // back reference is a memo `GET`.
+        drop(std::mem::replace(&mut self.value, Value::None));
+        let memo: Vec<Value> = self.memo.drain().map(|(_, v)| v).collect();
+        let nodes: HashMap<usize, &Value> = memo
+            .iter()
+            .filter_map(|v| node_id(v).map(|id| (id, v)))
+            .collect();
+        if nodes.is_empty() {
+            return;
+        }
+        let mut internal: HashMap<usize, usize> = HashMap::new();
+        for node in nodes.values() {
+            children(node, &mut |child| {
+                if let Some(id) = node_id(child).filter(|id| nodes.contains_key(id)) {
+                    *internal.entry(id).or_default() += 1;
+                }
+            });
+        }
+        // Each memo entry is one reference of its own.
+        let mut reachable: Vec<usize> = nodes
+            .iter()
+            .filter(|(id, node)| {
+                strong_count(node) > 1 + internal.get(*id).copied().unwrap_or_default()
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        let mut kept: std::collections::HashSet<usize> = reachable.iter().copied().collect();
+        while let Some(id) = reachable.pop() {
+            children(nodes[&id], &mut |child| {
+                if let Some(child) = node_id(child).filter(|c| nodes.contains_key(c))
+                    && kept.insert(child)
+                {
+                    reachable.push(child);
+                }
+            });
+        }
+        for (id, node) in &nodes {
+            if !kept.contains(id) {
+                clear(node);
+            }
+        }
+    }
 }
 
 /// A pickle as [`write::edit`] needs it: the value, the memo, the positions
@@ -598,6 +745,44 @@ pub fn describe(value: &Value) -> (String, Option<String>, Option<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_a_pickle_frees_its_cycles() {
+        // l = []; l.append(l)
+        let pickle = loads(&unhex("80059506000000000000005d946800612e")).expect("cyclic list");
+        let Value::List(list) = &*pickle else {
+            panic!("expected a list");
+        };
+        let weak = Rc::downgrade(list);
+        drop(pickle);
+        assert!(weak.upgrade().is_none(), "the self-referencing list leaked");
+    }
+
+    #[test]
+    fn values_cloned_out_survive_the_pickle() {
+        // a = []; b = {"back": a, "name": "b"}; a.append(b); {"x": a}
+        let pickle = loads(&unhex(
+            "80059523000000000000007d948c0178945d947d94288c046261636b9468028c046e616d65948c0162947561732e",
+        ))
+        .expect("cyclic dict");
+        let Some(Value::List(a)) = pickle.get("x") else {
+            panic!("expected x");
+        };
+        let b = a.borrow()[0].clone();
+        let weak_a = Rc::downgrade(&a);
+        drop(a);
+        drop(pickle);
+        // b is still referenced, and so is everything it reaches.
+        assert_eq!(b.get("name").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("b"));
+        let Some(Value::List(back)) = b.get("back") else {
+            panic!("b lost its back reference");
+        };
+        assert_eq!(back.borrow().len(), 1);
+        drop(back);
+        // Once the outside reference goes, the cycle is not freed again by
+        // anyone: that is the caller's clone, as with any `Rc` graph.
+        assert!(weak_a.upgrade().is_some());
+    }
 
     fn unhex(s: &str) -> Vec<u8> {
         (0..s.len())

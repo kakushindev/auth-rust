@@ -268,7 +268,8 @@ fn login_event_created(session: &Pickle) -> Result<DateTime<Utc>, Decline> {
 fn empty_cached_plan(encoded: &str, flow: Uuid) -> Result<(), Decline> {
     let invalid = Decline("authorize cached plan");
     let data = STANDARD.decode(encoded).map_err(|_| invalid)?;
-    let Pickle::Object(plan) = ak_pickle::loads(&data).map_err(|_| invalid)? else {
+    let pickle = ak_pickle::loads(&data).map_err(|_| invalid)?;
+    let Pickle::Object(plan) = &*pickle else {
         return Err(invalid);
     };
     let plan = plan.borrow();
