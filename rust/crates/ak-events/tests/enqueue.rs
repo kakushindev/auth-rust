@@ -6,7 +6,10 @@
     clippy::tests_outside_test_module,
     reason = "an integration test file is its own test crate"
 )]
-#[expect(clippy::print_stdout, reason = "the id is the output, for the Python side")]
+#[expect(
+    clippy::print_stdout,
+    reason = "the id is the output, for the Python side"
+)]
 #[tokio::test]
 async fn enqueue_event_dispatch() {
     let Ok(url) = std::env::var("AK_EVENTS_DATABASE_URL") else {

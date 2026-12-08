@@ -5,8 +5,14 @@ use ak_pickle::{
 use serde_json::json;
 
 #[test]
-#[expect(clippy::tests_outside_test_module, reason = "an integration test file is its own test crate")]
-#[expect(clippy::print_stdout, reason = "wire input for the pinned Django fixture verifier")]
+#[expect(
+    clippy::tests_outside_test_module,
+    reason = "an integration test file is its own test crate"
+)]
+#[expect(
+    clippy::print_stdout,
+    reason = "wire input for the pinned Django fixture verifier"
+)]
 fn pending_user_matches_django_storage() {
     let fixture: serde_json::Value =
         serde_json::from_str(include_str!("../testdata/pending_user_vectors.json"))
@@ -35,7 +41,10 @@ fn pending_user_matches_django_storage() {
             ("name", Obj::str("Fixture Example")),
             ("path", Obj::str("users")),
             ("type", Obj::str("internal")),
-            ("password_change_date", utc_datetime(3, 1, [1, 2, 3], 123_456)),
+            (
+                "password_change_date",
+                utc_datetime(3, 1, [1, 2, 3], 123_456),
+            ),
             ("last_updated", utc_datetime(3, 3, [4, 5, 6], 7)),
         ];
         assert_eq!(
@@ -111,8 +120,16 @@ fn expanded(value: &Value) -> Obj {
             let callable = Box::new(expanded(&object.callable));
             let state = object.state.as_ref().map(|state| Box::new(expanded(state)));
             match object.construct {
-                Construct::Reduce => Obj::Reduce { callable, args, state },
-                Construct::NewObj => Obj::NewObj { cls: callable, args, state },
+                Construct::Reduce => Obj::Reduce {
+                    callable,
+                    args,
+                    state,
+                },
+                Construct::NewObj => Obj::NewObj {
+                    cls: callable,
+                    args,
+                    state,
+                },
             }
         }
         value => panic!("unexpected value in User fixture: {value:?}"),

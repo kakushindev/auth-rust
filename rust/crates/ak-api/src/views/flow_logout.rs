@@ -184,9 +184,16 @@ pub(crate) async fn get(
         session_data,
         event_extra: None,
     };
-    if ak_events::logout::flow_logout(&mut tx, tenant.uuid, &flush, &http, &settings.geoip, ctx.now)
-        .await
-        .is_err()
+    if ak_events::logout::flow_logout(
+        &mut tx,
+        tenant.uuid,
+        &flush,
+        &http,
+        &settings.geoip,
+        ctx.now,
+    )
+    .await
+    .is_err()
     {
         let _ = tx.rollback().await;
         return Err(Decline("logout not reproduced"));
@@ -204,9 +211,7 @@ pub(crate) async fn get(
     }
     let secure = ak_auth::cookie::session_is_secure(
         session::request_is_secure(req),
-        req.headers
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok()),
+        req.headers.get(header::HOST).and_then(|h| h.to_str().ok()),
         settings.debug,
         &agent,
     );
@@ -230,9 +235,12 @@ pub(crate) async fn get(
         let _ = tx.rollback().await;
         return Err(Decline("logout session cookie"));
     };
-    answer
-        .headers
-        .extend(effect.cookies.into_iter().map(|value| ("set-cookie", value)));
+    answer.headers.extend(
+        effect
+            .cookies
+            .into_iter()
+            .map(|value| ("set-cookie", value)),
+    );
     let encoded_plan = STANDARD.encode(ak_pickle::write::dumps(&plan.pickle(0, Vec::new())));
     if flow_executor::publish_cache(&mut tx, &cache_key, encoded_plan, cache_expires, ctx.now)
         .await

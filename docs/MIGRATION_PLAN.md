@@ -52,7 +52,7 @@ Owner: "terapin prioritas buat yang untuk production dulu, mana yang harus 100% 
 
 **Test cadence** (owner, 2026-11-30): compile once per few units, one fast differential (`tests/writes/quick.sh` / `API_ONLY`) per 3–5 units, and the full `tests/api/run.sh` gate at the end of each phase. A unit is not accepted without its differential, but units are batched.
 
-**Open (R6) — hybrid canary.** The production-first order makes an earlier canary of the hybrid image (Rust for the phases done, Django fallback for the rest) possible, for example after P3. That changes R5, which deploys only after M17, so it needs the owner's decision; until then P9 stands.
+**R6 — hybrid canary. DECIDED 2026-12-08** (owner: "kita dahulukan canary dulu hybrid buat ngejer production"): the hybrid image (Rust for the verified paths, Django and the Python worker for the rest) goes to production before M17. This amends R5: M19 (CI/CD) and M20 (deploy to apps.mysoc.id) are pulled forward for the hybrid image, and M18 (Gapura rebrand) stays after M17, so the canary still presents itself as authentik. Canary prerequisites, in order: (1) a per-route switch to turn native paths off without a redeploy, and served/declined metrics per route; (2) a release-build benchmark against the plain 2026.2.7 image; (3) the CI pipeline building and pushing `ghcr.io/kakushindev/auth-rust`; (4) a staged deploy (staging or a small traffic share) with a rollback drill back to the stock image. Porting resumes after the canary is live; each later phase ships through the same pipeline.
 
 ## Risks and decisions needing the project owner
 

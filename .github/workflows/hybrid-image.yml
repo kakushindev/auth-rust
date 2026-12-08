@@ -1,0 +1,113 @@
+# Hybrid canary image (R6): the pinned authentik 2026.2.7 image with
+# /bin/authentik replaced by the Rust front server, which answers the verified
+# native paths and forwards everything else to Django. See
+# docs/MIGRATION_PLAN.md (R6, M19) and docs/CANARY.md.
+#
+# The three-stack differential gate (tests/api/run.sh) needs the reference
+# snapshot and is still run before a merge to main, not here.
+name: hybrid-image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hybrid-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REFERENCE_IMAGE: ghcr.io/goauthentik/server:2026.2.7
+  TOOLCHAIN_IMAGE: authentik-rs-toolchain:ci
+  IMAGE: ghcr.io/kakushindev/auth-rust
+
+jobs:
+  check:
+    name: fmt, clippy, unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      # The exact candidate build environment: the reference image's Python
+      # (pyo3) and the aws-lc FIPS toolchain.
+      - name: Build the toolchain image
+        uses: docker/build-push-action@v6
+        with:
+          context: rust
+          file: candidate/Dockerfile
+          target: rust-toolchain
+          build-args: REFERENCE_IMAGE=${{ env.REFERENCE_IMAGE }}
+          tags: ${{ env.TOOLCHAIN_IMAGE }}
+          load: true
+          cache-from: type=gha,scope=toolchain
+          cache-to: type=gha,scope=toolchain,mode=max
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/cargo-registry
+            ~/cargo-target
+          key: cargo-${{ hashFiles('rust/Cargo.lock', 'rust/rust-toolchain.toml') }}
+          restore-keys: cargo-
+      - name: fmt, clippy and unit tests
+        run: |
+          mkdir -p ~/cargo-registry ~/cargo-target
+          cargo() {
+            docker run --rm -v "$PWD/rust:/build" -v ~/cargo-registry:/root/.cargo/registry \
+              -v ~/cargo-target:/target -e CARGO_TARGET_DIR=/target -w /build \
+              --entrypoint cargo "$TOOLCHAIN_IMAGE" "$@"
+          }
+          # The project's own crates; packages/client-rust is generated
+          # upstream code. The minimal toolchain profile has no rustfmt.
+          docker run --rm -v "$PWD/rust:/build" -w /build --entrypoint sh "$TOOLCHAIN_IMAGE" -c \
+            'rustup component add rustfmt >/dev/null 2>&1 && cargo fmt --check -p authentik -p ak-api \
+             -p ak-worker -p ak-events -p ak-pickle -p ak-auth -p ak-models -p ak-rbac -p ak-passwords \
+             -p ak-geoip -p ak-schema-guard'
+          cargo clippy --package authentik --no-default-features --features core --all-targets --locked -- -D warnings
+          cargo clippy -p ak-api -p ak-worker -p ak-events -p ak-pickle -p ak-auth -p ak-models -p ak-rbac \
+            --all-targets --locked -- -D warnings
+          cargo test --package authentik --no-default-features --features core --locked --bins
+          cargo test -p ak-api -p ak-worker -p ak-events -p ak-pickle -p ak-auth -p ak-models -p ak-rbac \
+            -p ak-passwords --lib --locked
+          # The registry and target belong to root inside the container.
+          sudo chown -R "$(id -u):$(id -g)" ~/cargo-registry ~/cargo-target
+
+  image:
+    name: build and push the hybrid image
+    needs: check
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # main-<run number> is what the Flux ImagePolicy orders by (M20).
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: rust
+          file: candidate/Dockerfile
+          build-args: REFERENCE_IMAGE=${{ env.REFERENCE_IMAGE }}
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:main-${{ github.run_number }}
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/kakushindev/auth-rust
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.description=authentik 2026.2.7 hybrid: native Rust paths with Django fallback
+          cache-from: type=gha,scope=image
+          cache-to: type=gha,scope=image,mode=max

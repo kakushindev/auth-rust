@@ -11,6 +11,8 @@ families. Django's appended families are compared as a set, since their
 order differs between two reference processes too. Values are runtime state
 and are not compared. `go_*` families come from Go's runtime collector,
 which has no Rust equivalent. They are listed, not counted as differences.
+`authentik_rs_*` families are the hybrid's own canary metrics (native routes
+served and declined); they exist only in the candidate and are listed too.
 Standard library only.
 """
 
@@ -92,8 +94,9 @@ def main():
         for key in ("help", "type", "labels"):
             if rf[name][key] != cf[name][key]:
                 diffs.append(f"family {name} {key}: {rf[name][key]} != {cf[name][key]}")
+    hybrid = sorted(n for n in cf if n.startswith("authentik_rs_"))
     for name in cf:
-        if name not in rf:
+        if name not in rf and not name.startswith("authentik_rs_"):
             diffs.append(f"family {name} only in candidate")
     # The front server's own families come first, sorted by name. Django's
     # appended families are ordered by its multiprocess collector, which
@@ -111,6 +114,7 @@ def main():
         "families_compared": len([n for n in rf if not n.startswith("go_")]),
         "front_server_families": front,
         "go_runtime_families_not_emitted": len(go_runtime),
+        "hybrid_families_added": hybrid,
         "differences": diffs,
     }, indent=2))
     sys.exit(1 if diffs else 0)

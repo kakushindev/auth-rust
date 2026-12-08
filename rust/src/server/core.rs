@@ -30,7 +30,7 @@ use hyper::{body::Incoming, upgrade::OnUpgrade};
 use hyper_unix_socket::UnixSocketConnector;
 use hyper_util::{client::legacy::Client, rt::TokioIo};
 use serde_json::json;
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::server::{GUNICORN_READY, Server, go_compat};
 
@@ -76,14 +76,79 @@ fn is_django_http_method(method: &Method) -> bool {
     )
 }
 
+/// authentik-rs (R6 canary): which native paths are switched on, read once
+/// at startup. `AUTHENTIK_RS_API=off` sends every request to Django;
+/// `AUTHENTIK_RS_API_DISABLE` lists path prefixes (comma separated) that
+/// always go to Django. Changing either takes a restart, not a new image.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct NativeSwitch {
+    off: bool,
+    disabled_prefixes: Vec<String>,
+}
+
+impl NativeSwitch {
+    fn parse(api: Option<&str>, disable: Option<&str>) -> Self {
+        let off = api.is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "off" | "false" | "0" | "no" | "disabled"
+            )
+        });
+        let disabled_prefixes = disable
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|prefix| !prefix.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Self {
+            off,
+            disabled_prefixes,
+        }
+    }
+
+    fn allows(&self, path: &str) -> bool {
+        !self.off
+            && !self
+                .disabled_prefixes
+                .iter()
+                .any(|prefix| path.starts_with(prefix.as_str()))
+    }
+
+    fn get() -> &'static Self {
+        static SWITCH: LazyLock<NativeSwitch> = LazyLock::new(|| {
+            metrics::describe_counter!(
+                "authentik_rs_api_served",
+                "Requests answered natively in Rust, by route"
+            );
+            metrics::describe_counter!(
+                "authentik_rs_api_declined",
+                "Requests a native route declined and forwarded to Django, by reason"
+            );
+            let switch = NativeSwitch::parse(
+                std::env::var("AUTHENTIK_RS_API").ok().as_deref(),
+                std::env::var("AUTHENTIK_RS_API_DISABLE").ok().as_deref(),
+            );
+            info!(
+                off = switch.off,
+                disabled_prefixes = ?switch.disabled_prefixes,
+                "native API paths"
+            );
+            switch
+        });
+        &SWITCH
+    }
+}
+
 /// authentik-rs (M7): the decoded path of a request `ak_api` might answer,
-/// under the default `web.path` only.
+/// under the default `web.path` only, unless the canary switch turned it off.
 fn read_api_path(request: &Request) -> Option<String> {
     if config::get().web.path != "/" {
         return None;
     }
     let path = go_compat::decoded_path(request.uri().path());
-    ak_api::handles(request.method().as_str(), &path).then_some(path)
+    (ak_api::handles(request.method().as_str(), &path) && NativeSwitch::get().allows(&path))
+        .then_some(path)
 }
 
 /// authentik-rs (M7): `ak_api::serve`. Responses look proxied
@@ -243,8 +308,13 @@ async fn read_api(
         ak_api::serve(&ctx, &req).await
     };
     let (route, answer) = match outcome {
-        ak_api::Outcome::Serve { route, answer } => (route, answer),
+        ak_api::Outcome::Serve { route, answer } => {
+            metrics::counter!("authentik_rs_api_served", "route" => route).increment(1);
+            (route, answer)
+        }
         ak_api::Outcome::Decline(reason) => {
+            // Decline reasons are static strings: a bounded label set.
+            metrics::counter!("authentik_rs_api_declined", "reason" => reason.0).increment(1);
             // The differential harness (trace mode) reads the reasons from
             // the candidate's log.
             if std::env::var_os("AUTHENTIK_RS_API_TRACE").is_some_and(|v| !v.is_empty()) {
@@ -311,7 +381,8 @@ async fn admit_executor_throttle(
         std::time::Duration::from_millis(250),
         backend.request(probe),
     )
-    .await else {
+    .await
+    else {
         return ak_api::ExecutorAdmission::Unavailable;
     };
     match reply.status() {
@@ -1352,5 +1423,37 @@ mod websockets {
 
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
+    }
+}
+
+#[cfg(test)]
+mod native_switch_tests {
+    use super::NativeSwitch;
+
+    #[test]
+    fn default_allows_every_path() {
+        let switch = NativeSwitch::parse(None, None);
+        assert_eq!(switch, NativeSwitch::default());
+        assert!(switch.allows("/api/v3/core/users/me/"));
+    }
+
+    #[test]
+    fn off_values_send_everything_to_django() {
+        for value in ["off", "OFF", " false ", "0", "no", "disabled"] {
+            assert!(!NativeSwitch::parse(Some(value), None).allows("/application/o/token/"));
+        }
+        assert!(NativeSwitch::parse(Some("on"), None).allows("/application/o/token/"));
+    }
+
+    #[test]
+    fn disabled_prefixes_match_from_the_start() {
+        let switch = NativeSwitch::parse(
+            None,
+            Some(" /api/v3/flows/executor/ ,,/application/o/token/"),
+        );
+        assert!(!switch.allows("/api/v3/flows/executor/default-authentication-flow/"));
+        assert!(!switch.allows("/application/o/token/"));
+        assert!(switch.allows("/application/o/userinfo/"));
+        assert!(switch.allows("/x/api/v3/flows/executor/"));
     }
 }
