@@ -8,10 +8,13 @@
 # Usage: CANDIDATE_IMAGE=... [API_ONLY=endpoint,...] [API_JOBS=n] [WEB_WORKERS=n]
 #        [API_FRESH=1] [API_SUITES="reads writes"] [WRITE_ONLY=group,...]
 #        [API_PROJECT=name] [API_PORT_OFFSET=n] [API_REFERENCE_DIR=path] [API_REPORT_DIR=path]
-#        [CAND_BINARY=path] run.sh [--keep]
-# API_SUITES picks the suites (reads, writes, executor, invalidation, authorize); the schema guard always runs. WRITE_ONLY
+#        [CAND_BINARY=path] [WORKER_REQUIRE_RUST=1] run.sh [--keep]
+# API_SUITES picks the suites (reads, writes, executor, invalidation, authorize, worker); the schema guard always runs. WRITE_ONLY
 # runs some write groups (write_diff.py --only); CAND_BINARY runs the
-# candidate image with that binary (tests/writes/quick.sh).
+# candidate image with that binary (tests/writes/quick.sh). The worker suite
+# (tests/worker, needs CAND_BINARY) runs the stacks' workers after the other
+# suites; WORKER_REQUIRE_RUST=1 also requires the Rust worker to have run
+# the ported actors.
 # API_JOBS (default 8) runs that many tokens concurrently; each token keeps
 # the suite order, and 1 is the fully sequential run. Each case asks the
 # three stacks at once. WEB_WORKERS sets gunicorn's workers on every stack
@@ -25,6 +28,7 @@ write_report="tests/writes/last-report.json"
 executor_report="tests/executor/last-report.json"
 invalidation_report="tests/executor/last-invalidation-report.json"
 authorize_report="tests/executor/last-authorize-report.json"
+worker_report="tests/worker/last-report.json"
 if [[ -n "${API_REPORT_DIR:-}" ]]; then
   mkdir -p "$API_REPORT_DIR"
   read_report="$API_REPORT_DIR/reads.json"
@@ -32,6 +36,7 @@ if [[ -n "${API_REPORT_DIR:-}" ]]; then
   executor_report="$API_REPORT_DIR/executor.json"
   invalidation_report="$API_REPORT_DIR/invalidation.json"
   authorize_report="$API_REPORT_DIR/authorize.json"
+  worker_report="$API_REPORT_DIR/worker.json"
 fi
 export API_PROJECT="${API_PROJECT:-ak-api}"
 offset="${API_PORT_OFFSET:-0}"
@@ -147,6 +152,9 @@ if [[ "$suites" == *" executor "* && "${EXECUTOR_THROTTLE_PROBE:-0}" == 1 ]]; th
   export WEB_WORKERS=1
   compose_files+=(-f tests/executor/throttle.compose.yml)
 fi
+if [[ "$suites" == *" worker "* ]]; then
+  compose_files+=(-f tests/worker/compose.yml)
+fi
 dc down -v >/dev/null
 dc up -d
 for port in "$API_REF_HTTP" "$API_CAND_HTTP" "$API_REF2_HTTP"; do
@@ -230,6 +238,13 @@ if [[ "$suites" == *" authorize "* ]]; then
   if [[ "${AUTHORIZE_REQUIRE_RUST:-0}" == 1 ]]; then authorize_option=--authorize-require-rust; fi
   python3 -I tests/executor/differential.py "$authorize_option" --report "$authorize_report" || record_failure "$?"
   timing authorize
+fi
+if [[ "$suites" == *" worker "* ]]; then
+  worker_options=()
+  if [[ "${WORKER_REQUIRE_RUST:-0}" == 1 ]]; then worker_options+=(--require-rust); fi
+  WORKER_COMPOSE="docker compose -p $API_PROJECT ${compose_files[*]}" \
+    python3 -I tests/worker/differential.py --report "$worker_report" "${worker_options[@]}" || record_failure "$?"
+  timing worker
 fi
 for port in "$API_REF_PG" "$API_CAND_PG" "$API_REF2_PG"; do
   "${API_SCHEMA_GUARD:-rust/target/debug/ak-schema-guard}" verify --database-url \
