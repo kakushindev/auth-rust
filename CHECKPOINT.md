@@ -13,11 +13,28 @@ Resume on `main` after merging P3 Batch 58 (`claude/p3-oauth2-authorize-73bfa8`,
 - **Harness lesson**: in one combined run the executor suite failed ("executor did not populate the planner cache", 937 s) and the worker suite never settled (1,128 queued ported tasks instead of 403), because reads and writes had already spent the anonymous throttle and filled the event backlog. `tests/api/run.sh` now refuses executor or worker together with reads/writes, and worker with anything; `scripts/full-gate.sh` runs the four groups (api, flows, identification, worker) on fresh stacks under the Docker lock.
 - The reference PostgreSQL (`reference-postgresql-1`) was found stopped twice (clean shutdown, cause unknown); `scripts/full-gate.sh` and `scripts/bench-hybrid.sh` start it.
 
+### Canary benchmark and the pickle-cycle leak (`77ba958`), 2026-12-08
+
+- **Leak found by the benchmark, not by any differential**: the release hybrid server grew from 108 MiB to 6.7 GiB after 8,206 `GET /api/v3/core/applications/` (`rust/target/bench/mem-3`). Django's `app_access` cache pickles models whose `fields_cache` points back at the owner; `ak_pickle` read them into `Rc` graphs that never freed. `ak_pickle::loads` now returns a `Pickle` guard (Deref to `Value`) whose drop runs CPython-style trial deletion over the memo and empties only containers no outside reference reaches (2 unit tests with CPython vectors: a self-referencing list is freed; a value cloned out keeps its subgraph).
+- **After the fix** (`rust/target/bench/canary-3`, one stack loaded at a time, k6 16 VUs × 20 s per endpoint, Django with the default 2 gunicorn workers): hybrid peak 736 MiB vs Django 740 MiB (the last step on both is Django warming up on `admin_version`).
+
+  | endpoint | Django p50 / p95 ms | hybrid p50 / p95 ms | Django req/s | hybrid req/s |
+  | --- | --- | --- | --- | --- |
+  | oauth2_discovery | 2,525 / 3,467 | 10.6 / 14.4 | 1 | 214 |
+  | root_config | 140 / 214 | 7.8 / 13.7 | 16 | 269 |
+  | brands_current | 157 / 242 | 9.5 / 13.2 | 14 | 236 |
+  | users_me | 218 / 280 | 15.5 / 19.5 | 11 | 146 |
+  | applications_list | 996 / 1,544 | 20.4 / 26.1 | 2 | 112 |
+  | admin_version (Django on both) | 841 / 1,106 | 960 / 1,468 | 3 | 2 |
+
+  `admin_version` is forwarded on the hybrid; across three runs its p50 was within ±15 % either way (999/984, 841/960), so the forward adds no measurable cost at this resolution.
+- **Full gate PASSED on the fix** (`scripts/full-gate.sh rust/target/m8-jobs/gate-pickle`): api (reads 18,331 equal + 8 nondeterministic, writes 545 + 4, 0 different), flows (executor, invalidation, authorize with `*_REQUIRE_RUST=1`), identification, worker (ref = ref2 = cand, require-rust PASS).
+
 ### R6 hybrid canary (decided 2026-12-08), `28f9751`
 
 - Owner: "kita dahulukan canary dulu hybrid buat ngejer production". Recorded in `docs/MIGRATION_PLAN.md` (R6) and runbook `docs/CANARY.md`.
 - Done: `AUTHENTIK_RS_API=off` / `AUTHENTIK_RS_API_DISABLE` (path prefixes) in `rust/src/server/core.rs` (3 unit tests); counters `authentik_rs_api_served_total{route}` and `authentik_rs_api_declined_total{reason}` (metrics differential lists `authentik_rs_*` as hybrid-only); `.github/workflows/hybrid-image.yml` (fmt, Clippy, unit tests, push `ghcr.io/kakushindev/auth-rust:main-<n>`; not pushed, so never run); `scripts/bench-hybrid.sh` + `tests/bench/hybrid.js` (k6, stock vs release hybrid).
-- Next: benchmark result, then push (owner's OK), CI green, then the deploy change in `omb-ipb-si/infrastructure` `apps/mysoc/authentik/` (owner's OK; `secret_key` there is plaintext, move it to SOPS first).
+- Next: push (owner's OK), CI green, then the deploy change in `omb-ipb-si/infrastructure` `apps/mysoc/authentik/` (owner's OK; `secret_key` there is plaintext, move it to SOPS first).
 
 ### Batch 58 — P3 / M11 native silent `OAuth2` `authorize`
 
