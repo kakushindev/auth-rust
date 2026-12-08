@@ -9,7 +9,7 @@
 #        [API_FRESH=1] [API_SUITES="reads writes"] [WRITE_ONLY=group,...]
 #        [API_PROJECT=name] [API_PORT_OFFSET=n] [API_REFERENCE_DIR=path] [API_REPORT_DIR=path]
 #        [CAND_BINARY=path] run.sh [--keep]
-# API_SUITES picks the suites (reads, writes, executor, invalidation); the schema guard always runs. WRITE_ONLY
+# API_SUITES picks the suites (reads, writes, executor, invalidation, authorize); the schema guard always runs. WRITE_ONLY
 # runs some write groups (write_diff.py --only); CAND_BINARY runs the
 # candidate image with that binary (tests/writes/quick.sh).
 # API_JOBS (default 8) runs that many tokens concurrently; each token keeps
@@ -24,12 +24,14 @@ read_report="$here/last-report.json"
 write_report="tests/writes/last-report.json"
 executor_report="tests/executor/last-report.json"
 invalidation_report="tests/executor/last-invalidation-report.json"
+authorize_report="tests/executor/last-authorize-report.json"
 if [[ -n "${API_REPORT_DIR:-}" ]]; then
   mkdir -p "$API_REPORT_DIR"
   read_report="$API_REPORT_DIR/reads.json"
   write_report="$API_REPORT_DIR/writes.json"
   executor_report="$API_REPORT_DIR/executor.json"
   invalidation_report="$API_REPORT_DIR/invalidation.json"
+  authorize_report="$API_REPORT_DIR/authorize.json"
 fi
 export API_PROJECT="${API_PROJECT:-ak-api}"
 offset="${API_PORT_OFFSET:-0}"
@@ -222,6 +224,12 @@ if [[ "$suites" == *" invalidation "* ]]; then
   if [[ "${INVALIDATION_REQUIRE_RUST:-0}" == 1 ]]; then invalidation_option=--invalidation-require-rust; fi
   python3 -I tests/executor/differential.py "$invalidation_option" --report "$invalidation_report" || record_failure "$?"
   timing invalidation
+fi
+if [[ "$suites" == *" authorize "* ]]; then
+  authorize_option=--authorize
+  if [[ "${AUTHORIZE_REQUIRE_RUST:-0}" == 1 ]]; then authorize_option=--authorize-require-rust; fi
+  python3 -I tests/executor/differential.py "$authorize_option" --report "$authorize_report" || record_failure "$?"
+  timing authorize
 fi
 for port in "$API_REF_PG" "$API_CAND_PG" "$API_REF2_PG"; do
   "${API_SCHEMA_GUARD:-rust/target/debug/ak-schema-guard}" verify --database-url \

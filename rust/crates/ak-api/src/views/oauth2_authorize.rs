@@ -1,17 +1,719 @@
-//! `OAuth2` `authorize` for a logged-in session (P3 / M11), silent path:
-//! `AuthorizationFlowInitView` → `FlowPlan.to_redirect` with the in-memory
-//! `OAuthFulfillmentStage`. See CHECKPOINT Batch 57 for the
-//! characterization; the view itself is not wired yet.
+//! `OAuth2` `authorize` for a logged-in session (P3 / M11), silent path.
 //!
-//! This module holds the session history entries `stage_ok()` appends.
+//! `AuthorizationFlowInitView` (a `BufferedPolicyAccessView`) for
+//! `response_type=code` in query mode: the parameters, the provider and its
+//! application, `user_has_access` (static bindings, no cache), the login
+//! event, the scope descriptions and `FlowPlanner.plan` of the provider's
+//! authorization flow, served only from a warm planner cache whose plan has
+//! no binding (so the planner writes nothing), then `plan.to_redirect` with
+//! the in-memory `OAuthFulfillmentStage` as the only, silent stage:
+//! the `AUTHORIZE_APPLICATION` event, the `AuthorizationCode`, and the
+//! redirect to the client. `stage_ok()` runs twice (in the stage's
+//! `redirect()` and in `to_redirect`), so two plans join the session's
+//! history; `cancel()` deletes the `plan` key `to_redirect` set. See
+//! CHECKPOINT Batch 57 for the characterization.
+//!
+//! Everything else (consent, `prompt`, PKCE, `max_age`, other response
+//! types and modes, regex redirect URIs, a cold planner cache, policies,
+//! another language, a session holding a plan) declines to Django.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the authorize view that calls these lands next")
-)]
-
-use ak_pickle::write::Obj;
+use ak_auth::session::{RequestUser, SESSION_COOKIE_NAME};
+use ak_events::event::{Action, HttpRequest, SessionUsers, UserRef};
+use ak_pickle::{
+    Value as Pickle,
+    write::{Edit, Obj},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+use http::header;
+use serde_json::{Map, json};
+use sqlx::Row as _;
 use uuid::Uuid;
+
+use super::{flow_executor, flow_plan};
+use crate::{
+    Answer, Decline, cache,
+    drf::{self, ApiRequest, Context},
+    policy::{self, Mode},
+    py::QueryDict,
+    session, write,
+};
+
+/// The path `AuthorizationFlowInitView` answers.
+pub(crate) const PATH: &str = "/application/o/authorize/";
+
+/// The parameters this port reproduces; any other one (`prompt`,
+/// `max_age`, `code_challenge`, `response_mode`, `request`, `ui_locales`,
+/// `login_hint`, the policy buffer's) declines.
+const PARAMS: &[&str] = &[
+    "client_id",
+    "redirect_uri",
+    "response_type",
+    "scope",
+    "state",
+    "nonce",
+];
+
+/// `SCOPE_GITHUB`: these get extra, untranslated scope descriptions.
+const GITHUB_SCOPES: &[&str] = &["user", "read:user", "user:email", "read:org"];
+
+/// The module `Event.new` records for the authorization event.
+const EVENT_APP: &str = "authentik.providers.oauth2.views.authorize";
+
+const SESSION_KEY_PLAN: &str = "authentik/flows/plan";
+const SESSION_KEY_GET: &str = "authentik/flows/get";
+const SESSION_KEY_HISTORY: &str = "authentik/flows/history";
+const SESSION_LOGIN_EVENT: &str = "login_event";
+
+/// The request's `OAuthAuthorizationParams`, as far as reproduced.
+struct Params {
+    client_id: String,
+    redirect_uri: String,
+    scope: String,
+    state: Option<String>,
+    nonce: Option<String>,
+}
+
+fn params(query: &QueryDict) -> Result<Params, Decline> {
+    if !query.contains_only(PARAMS) {
+        return Err(Decline("authorize parameters"));
+    }
+    let single = |key: &str| -> Result<Option<String>, Decline> {
+        match query.getlist(key).as_slice() {
+            [] => Ok(None),
+            [value] => Ok(Some((*value).to_owned())),
+            _ => Err(Decline("authorize repeated parameter")),
+        }
+    };
+    if single("response_type")?.as_deref() != Some("code") {
+        return Err(Decline("authorize response type"));
+    }
+    Ok(Params {
+        client_id: single("client_id")?
+            .filter(|id| !id.is_empty())
+            .ok_or(Decline("authorize client id"))?,
+        redirect_uri: single("redirect_uri")?
+            .filter(|uri| !uri.is_empty())
+            .ok_or(Decline("authorize redirect uri"))?,
+        scope: single("scope")?.unwrap_or_default(),
+        state: single("state")?,
+        nonce: single("nonce")?,
+    })
+}
+
+/// `set(scope.split())`, for scopes of printable ASCII and spaces only
+/// (where `str.split()` and an ASCII split agree), deduplicated.
+fn requested_scopes(scope: &str) -> Result<Vec<String>, Decline> {
+    if !scope.chars().all(|c| c == ' ' || c.is_ascii_graphic()) {
+        return Err(Decline("authorize scope characters"));
+    }
+    let mut scopes: Vec<String> = Vec::new();
+    for item in scope.split(' ').filter(|s| !s.is_empty()) {
+        if !scopes.iter().any(|s| s == item) {
+            scopes.push(item.to_owned());
+        }
+    }
+    Ok(scopes)
+}
+
+/// `check_scope`: no scope asks for every configured one, others are cut
+/// down to the configured ones. Sorted: Python's set order is per process.
+fn granted_scopes(requested: Vec<String>, configured: &[String]) -> Vec<String> {
+    let mut scopes = if requested.is_empty() {
+        configured.to_vec()
+    } else {
+        requested
+            .into_iter()
+            .filter(|s| configured.contains(s))
+            .collect()
+    };
+    scopes.sort();
+    scopes.dedup();
+    scopes
+}
+
+/// `create_response_uri` in query mode: `urlunsplit` of the redirect URI
+/// with `urlencode(parse_qs(query) | {"code": code, "state": [state]},
+/// doseq=True)`, and `iri_to_uri` for `Location`. Only URIs whose parts
+/// these leave as they are (no percent-encoding, no fragment) are served.
+fn response_uri(redirect_uri: &str, code: &str, state: &str) -> Result<String, Decline> {
+    let invalid = Decline("authorize redirect uri shape");
+    let (base, query) = redirect_uri.split_once('?').unwrap_or((redirect_uri, ""));
+    let (scheme, rest) = base.split_once("://").ok_or(invalid)?;
+    let netloc = rest.split('/').next().unwrap_or_default();
+    let safe = |c: char, extra: &str| c.is_ascii_alphanumeric() || extra.contains(c);
+    if !matches!(scheme, "http" | "https")
+        || netloc.is_empty()
+        || !rest.chars().all(|c| safe(c, "-._~/:@!$&'()*+,;="))
+        || !query.chars().all(|c| safe(c, "-._~=&"))
+    {
+        return Err(invalid);
+    }
+    // `parse_qs` without blank values: fields without `=` or a value go.
+    let mut fields: Vec<(String, Vec<String>)> = Vec::new();
+    for field in query.split('&') {
+        let Some((name, value)) = field.split_once('=') else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        match fields.iter_mut().find(|(n, _)| n == name) {
+            Some((_, values)) => values.push(value.to_owned()),
+            None => fields.push((name.to_owned(), vec![value.to_owned()])),
+        }
+    }
+    for (name, value) in [("code", code), ("state", state)] {
+        match fields.iter_mut().find(|(n, _)| n == name) {
+            Some((_, values)) => *values = vec![value.to_owned()],
+            None => fields.push((name.to_owned(), vec![value.to_owned()])),
+        }
+    }
+    let encoded: Vec<String> = fields
+        .iter()
+        .flat_map(|(name, values)| {
+            values.iter().map(move |value| {
+                format!(
+                    "{}={}",
+                    flow_executor::quote_plus(name),
+                    flow_executor::quote_plus(value)
+                )
+            })
+        })
+        .collect();
+    Ok(format!("{scheme}://{rest}?{}", encoded.join("&")))
+}
+
+fn is_global(value: &Pickle, module: &str, name: &str) -> bool {
+    matches!(value, Pickle::Global { module: m, name: n } if m == module && n == name)
+}
+
+/// A `datetime` in UTC as `datetime.__reduce_ex__` pickles it: the packed
+/// bytes and `timezone(timedelta(0))`.
+fn utc_datetime(value: &Pickle) -> Result<DateTime<Utc>, Decline> {
+    let invalid = Decline("login event created");
+    let Pickle::Object(object) = value else {
+        return Err(invalid);
+    };
+    let object = object.borrow();
+    if !is_global(&object.callable, "datetime", "datetime") || object.state.is_some() {
+        return Err(invalid);
+    }
+    let args = object.args.items().ok_or(invalid)?;
+    let [Pickle::Bytes(packed), Pickle::Object(tz)] = args.as_slice() else {
+        return Err(invalid);
+    };
+    let tz = tz.borrow();
+    let offset = tz.args.items().ok_or(invalid)?;
+    let [Pickle::Object(delta)] = offset.as_slice() else {
+        return Err(invalid);
+    };
+    let delta = delta.borrow();
+    let zero = delta
+        .args
+        .items()
+        .is_some_and(|parts| parts.iter().all(|p| matches!(p, Pickle::Int(0))));
+    if !is_global(&tz.callable, "datetime", "timezone")
+        || !is_global(&delta.callable, "datetime", "timedelta")
+        || !zero
+    {
+        return Err(invalid);
+    }
+    let [y0, y1, month, day, hour, minute, second, m0, m1, m2] = packed.as_slice() else {
+        return Err(invalid);
+    };
+    let year = i32::from(u16::from_be_bytes([*y0, *y1]));
+    let micros = u32::from_be_bytes([0, *m0, *m1, *m2]);
+    Utc.with_ymd_and_hms(
+        year,
+        u32::from(*month),
+        u32::from(*day),
+        u32::from(*hour),
+        u32::from(*minute),
+        u32::from(*second),
+    )
+    .single()
+    .and_then(|t| t.checked_add_signed(TimeDelta::microseconds(i64::from(micros))))
+    .filter(|_| micros < 1_000_000)
+    .ok_or(invalid)
+}
+
+/// `get_login_event(request).created`: the session's pickled `Event`.
+fn login_event_created(session: &Pickle) -> Result<DateTime<Utc>, Decline> {
+    let invalid = Decline("session login event");
+    let Some(Pickle::Object(event)) = session.get(SESSION_LOGIN_EVENT) else {
+        return Err(invalid);
+    };
+    let event = event.borrow();
+    let label = event
+        .args
+        .items()
+        .and_then(|args| args.first().and_then(Pickle::items))
+        .ok_or(invalid)?;
+    let is_event = matches!(label.as_slice(),
+        [Pickle::Str(app), Pickle::Str(model)] if app == "authentik_events" && model == "Event");
+    if !is_global(&event.callable, "django.db.models.base", "model_unpickle") || !is_event {
+        return Err(invalid);
+    }
+    let created = event
+        .state
+        .as_ref()
+        .and_then(|state| state.get("created"))
+        .ok_or(invalid)?;
+    utc_datetime(&created)
+}
+
+/// The cached plan `FlowPlanner.plan` returns: one for `flow` without
+/// bindings or markers, so the plan is the fulfillment stage alone.
+fn empty_cached_plan(encoded: &str, flow: Uuid) -> Result<(), Decline> {
+    let invalid = Decline("authorize cached plan");
+    let data = STANDARD.decode(encoded).map_err(|_| invalid)?;
+    let Pickle::Object(plan) = ak_pickle::loads(&data).map_err(|_| invalid)? else {
+        return Err(invalid);
+    };
+    let plan = plan.borrow();
+    if !is_global(&plan.callable, "authentik.flows.planner", "FlowPlan") {
+        return Err(invalid);
+    }
+    let state = plan.state.as_ref().and_then(Pickle::items).ok_or(invalid)?;
+    let [_, slots] = state.as_slice() else {
+        return Err(invalid);
+    };
+    let empty = |key: &str| {
+        slots
+            .get(key)
+            .and_then(|v| v.items())
+            .is_some_and(|items| items.is_empty())
+    };
+    let flow_pk = slots.get("flow_pk");
+    if flow_pk.as_ref().and_then(Pickle::as_str) != Some(flow.simple().to_string().as_str())
+        || !empty("bindings")
+        || !empty("markers")
+    {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+/// The provider for `client_id` and its application.
+struct Provider {
+    id: i32,
+    redirect_uris: String,
+    access_code_validity: String,
+    authorization_flow: Uuid,
+    application: Uuid,
+    application_name: String,
+    policy_engine_mode: String,
+}
+
+async fn provider(conn: &mut sqlx::PgConnection, client_id: &str) -> Result<Provider, Decline> {
+    // `filter(...).first()` and `get_object_or_404(...)`: a second provider
+    // with this client id makes Django answer 500.
+    let rows = sqlx::query(
+        "SELECT o.provider_ptr_id, o._redirect_uris::text, o.access_code_validity, \
+         p.authorization_flow_id, a.policybindingmodel_ptr_id, a.name, m.policy_engine_mode \
+         FROM authentik_providers_oauth2_oauth2provider o \
+         JOIN authentik_core_provider p ON p.id = o.provider_ptr_id \
+         LEFT JOIN authentik_core_application a ON a.provider_id = p.id \
+         LEFT JOIN authentik_policies_policybindingmodel m ON m.pbm_uuid = a.policybindingmodel_ptr_id \
+         WHERE o.client_id = $1",
+    )
+    .bind(client_id)
+    .fetch_all(conn)
+    .await
+    .map_err(flow_plan::db)?;
+    let [row] = rows.as_slice() else {
+        return Err(Decline("authorize provider"));
+    };
+    let some = |value: Option<Uuid>| value.ok_or(Decline("authorize provider application"));
+    Ok(Provider {
+        id: row.try_get(0).map_err(flow_plan::db)?,
+        redirect_uris: row.try_get(1).map_err(flow_plan::db)?,
+        access_code_validity: row.try_get(2).map_err(flow_plan::db)?,
+        authorization_flow: some(row.try_get(3).map_err(flow_plan::db)?)?,
+        application: some(row.try_get(4).map_err(flow_plan::db)?)?,
+        application_name: row
+            .try_get::<Option<String>, _>(5)
+            .map_err(flow_plan::db)?
+            .ok_or(Decline("authorize provider application"))?,
+        policy_engine_mode: row
+            .try_get::<Option<String>, _>(6)
+            .map_err(flow_plan::db)?
+            .ok_or(Decline("authorize provider application"))?,
+    })
+}
+
+/// `check_redirect_uri` against strict entries only: a regex entry is
+/// declined, whatever its place.
+fn redirect_allowed(redirect_uris: &str, redirect_uri: &str) -> Result<(), Decline> {
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_str(redirect_uris).map_err(|_| Decline("authorize redirect uris"))?;
+    let mut found = false;
+    for entry in &entries {
+        let mode = entry
+            .get("matching_mode")
+            .and_then(serde_json::Value::as_str);
+        let url = entry.get("url").and_then(serde_json::Value::as_str);
+        match (mode, url) {
+            (Some("strict"), Some(url)) => found |= url == redirect_uri,
+            _ => return Err(Decline("authorize redirect uri mode")),
+        }
+    }
+    if found {
+        Ok(())
+    } else {
+        Err(Decline("authorize redirect uri mismatch"))
+    }
+}
+
+/// The provider's scope mappings: `(scope_name, description)` by name.
+async fn scope_mappings(
+    conn: &mut sqlx::PgConnection,
+    provider: i32,
+) -> Result<Vec<(String, String)>, Decline> {
+    sqlx::query_as(
+        "SELECT s.scope_name, s.description FROM authentik_core_provider_property_mappings r \
+         JOIN authentik_providers_oauth2_scopemapping s ON s.propertymapping_ptr_id = r.propertymapping_id \
+         WHERE r.provider_id = $1 ORDER BY s.scope_name",
+    )
+    .bind(provider)
+    .fetch_all(conn)
+    .await
+    .map_err(flow_plan::db)
+}
+
+/// The authorization flow `FlowPlanner` plans without a policy.
+async fn authorization_flow(conn: &mut sqlx::PgConnection, flow: Uuid) -> Result<(), Decline> {
+    let found: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM authentik_flows_flow f WHERE f.flow_uuid = $1 \
+         AND f.designation = 'authorization' \
+         AND f.authentication IN ('none', 'require_authenticated') \
+         AND NOT EXISTS (SELECT 1 FROM authentik_policies_policybinding p \
+                         WHERE p.target_id = f.policybindingmodel_ptr_id AND p.enabled))",
+    )
+    .bind(flow)
+    .fetch_one(conn)
+    .await
+    .map_err(flow_plan::db)?;
+    if found {
+        Ok(())
+    } else {
+        Err(Decline("authorize flow designation or policy"))
+    }
+}
+
+/// The session the middlewares resolve to the user, with what saving it
+/// after the view needs.
+struct LiveSession {
+    key: String,
+    user_id: i32,
+    data: Vec<u8>,
+    save: ak_auth::session::SessionSave,
+    expiry_age: Option<f64>,
+}
+
+async fn live_session(
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    tx: &mut sqlx::PgConnection,
+    client_ip: &str,
+) -> Result<LiveSession, Decline> {
+    let settings = ctx.sessions.ok_or(Decline("sessions not configured"))?;
+    let cookie = drf::cookie_value(req.headers, SESSION_COOKIE_NAME)?
+        .ok_or(Decline("authorize without a session cookie"))?;
+    let key = ak_auth::session::session_key(Some(&cookie), ctx.secret_key, ctx.now)
+        .map_err(|_| Decline("authorize session cookie"))?
+        .ok_or(Decline("authorize session cookie"))?;
+    // Locked first: the middlewares then read the row as it stays.
+    let row: Option<(Vec<u8>, i32)> = sqlx::query_as(
+        "SELECT s.session_data, a.user_id FROM authentik_core_session s \
+         JOIN authentik_core_authenticatedsession a ON a.session_id = s.session_key \
+         WHERE s.session_key = $1 AND s.expires > $2 FOR UPDATE OF s NOWAIT",
+    )
+    .bind(&key)
+    .bind(ctx.now)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(flow_plan::db)?;
+    let (data, user_id) = row.ok_or(Decline("authorize session"))?;
+    let resolved = ak_auth::session::resolve(
+        ctx.pool,
+        Some(&cookie),
+        client_ip,
+        ctx.secret_key,
+        &settings.geoip,
+        settings.cookie_age,
+        ctx.now,
+    )
+    .await
+    .map_err(|_| Decline("session middleware raised"))?;
+    if resolved.user != RequestUser::User(user_id)
+        || resolved.session_key.as_deref() != Some(key.as_str())
+        || resolved.set_last_ip.is_some()
+    {
+        return Err(Decline("authorize session user"));
+    }
+    let save = resolved
+        .save_if_modified
+        .ok_or(Decline("authorize session save not reproduced"))?;
+    Ok(LiveSession {
+        key,
+        user_id,
+        data,
+        save,
+        expiry_age: resolved.expiry_age,
+    })
+}
+
+/// `GET /application/o/authorize/` for a logged-in session.
+///
+/// # Errors
+///
+/// A [`Decline`] for what is not reproduced, before anything is written.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one Django request, kept in its order"
+)]
+pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answer, Decline> {
+    if ctx.web_path != "/"
+        || req.method != "GET"
+        || !req.body.is_empty()
+        || req.headers.contains_key(header::AUTHORIZATION)
+    {
+        return Err(Decline("authorize request inputs"));
+    }
+    drf::admit_page(req)?;
+    let query = QueryDict::parse(req.query).map_err(|_| Decline("too many fields"))?;
+    let params = params(&query)?;
+    let tenant = drf::tenant(ctx, req).await?;
+    let brand = write::brand(ctx, req).await?;
+    let (ip, agent) = write::client(req)?;
+    let settings = ctx.sessions.ok_or(Decline("authorize session settings"))?;
+
+    let mut tx = ctx.pool.begin().await.map_err(flow_plan::db)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .map_err(flow_plan::db)?;
+    // A busy configuration stays with Django.
+    sqlx::query(
+        "LOCK TABLE authentik_flows_flow, authentik_flows_flowstagebinding, \
+         authentik_policies_policybinding, authentik_policies_policybindingmodel, \
+         authentik_core_application, authentik_core_provider, \
+         authentik_providers_oauth2_oauth2provider, authentik_core_provider_property_mappings, \
+         authentik_providers_oauth2_scopemapping IN SHARE MODE NOWAIT",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(flow_plan::db)?;
+    let live = live_session(ctx, req, &mut tx, &ip).await?;
+    let (auth_time, session_users) = {
+        let pickled = ak_pickle::loads(&live.data).map_err(|_| Decline("session pickle"))?;
+        // `cancel()` would delete these; `history.append` needs the list.
+        if pickled.get(SESSION_KEY_PLAN).is_some()
+            || pickled.get(SESSION_KEY_GET).is_some()
+            || !matches!(pickled.get(SESSION_KEY_HISTORY), Some(Pickle::List(_)))
+        {
+            return Err(Decline("authorize session flow state"));
+        }
+        (
+            login_event_created(&pickled)?,
+            SessionUsers::from_session(&pickled).map_err(|_| Decline("authorize session users"))?,
+        )
+    };
+
+    let provider = provider(&mut tx, &params.client_id).await?;
+    redirect_allowed(&provider.redirect_uris, &params.redirect_uri)?;
+    let mappings = scope_mappings(&mut tx, provider.id).await?;
+    let configured: Vec<String> = mappings.iter().map(|(name, _)| name.clone()).collect();
+    let scopes = granted_scopes(requested_scopes(&params.scope)?, &configured);
+    if scopes.iter().any(|s| GITHUB_SCOPES.contains(&s.as_str())) {
+        return Err(Decline("authorize github scopes"));
+    }
+    let permissions: Vec<(String, String)> = mappings
+        .into_iter()
+        .filter(|(name, _)| scopes.contains(name))
+        .collect();
+    let mode = Mode::parse(&provider.policy_engine_mode)?;
+    if !policy::static_passing(&mut tx, provider.application, mode, live.user_id).await? {
+        return Err(Decline("authorize access denied"));
+    }
+    authorization_flow(&mut tx, provider.authorization_flow).await?;
+    let cache_key = format!(
+        "goauthentik.io/flows/planner/{}#{}",
+        provider.authorization_flow, live.user_id
+    );
+    let cached = cache::get_live_encoded(&mut tx, ctx.now, &cache_key)
+        .await?
+        .ok_or(Decline("cold authorization planner cache"))?;
+    empty_cached_plan(&cached, provider.authorization_flow)?;
+    let validity = ak_auth::python::timedelta_seconds(&provider.access_code_validity)
+        .filter(|s| s.is_finite() && *s >= 0.0_f64 && s.fract() == 0.0_f64)
+        .ok_or(Decline("authorize access code validity"))?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::as_conversions,
+        reason = "a whole, checked number of seconds"
+    )]
+    let expires = ctx
+        .now
+        .checked_add_signed(TimeDelta::try_seconds(validity as i64).ok_or(Decline("validity"))?)
+        .ok_or(Decline("authorize code expiry"))?;
+    // `InitialPermissionsMiddleware` on the code, the event and its task.
+    let subject = ak_rbac::Subject::load(ctx.pool, live.user_id, None)
+        .await
+        .map_err(|_| Decline("authorize user"))?;
+    let mut created_models = vec![("authentik_providers_oauth2", "authorizationcode")];
+    created_models.extend_from_slice(write::SIDE_EFFECT_MODELS);
+    if write::initial_permissions_apply(ctx, &drf::User::Authenticated(subject), &created_models)
+        .await?
+    {
+        return Err(Decline("authorize initial permissions"));
+    }
+    let install_id = ak_auth::session::install_id(ctx.pool)
+        .await
+        .map_err(|_| Decline("install id"))?;
+
+    let code = Uuid::new_v4().simple().to_string();
+    let location = response_uri(
+        &params.redirect_uri,
+        &code,
+        params.state.as_deref().unwrap_or_default(),
+    )?;
+    let context = fulfilled_context(&provider.application_name, &permissions);
+    let history = history_entries(
+        provider.authorization_flow,
+        &context,
+        ak_events::DJANGO_VERSION,
+    );
+    let data = ak_pickle::write::edit(
+        &live.data,
+        &[Edit::Append {
+            key: SESSION_KEY_HISTORY.to_owned(),
+            items: history,
+        }],
+    )
+    .map_err(|_| Decline("authorize session edit"))?;
+    let secure = ak_auth::cookie::session_is_secure(
+        session::request_is_secure(req),
+        req.headers.get(header::HOST).and_then(|h| h.to_str().ok()),
+        settings.debug,
+        &agent,
+    );
+    let uid = ak_auth::cookie::user_uid(live.user_id, &install_id);
+    let effect = ak_auth::cookie::session_process_response(
+        &ak_auth::cookie::SessionResponse {
+            had_cookie: true,
+            accessed: true,
+            modified: true,
+            empty: false,
+            session_key: Some(&live.key),
+            user_uid: Some(&uid),
+            expiry_age: live.expiry_age,
+            status: 302,
+            secure,
+            web_path: ctx.web_path,
+            cookie_domain: settings.cookie_domain.as_deref(),
+        },
+        ctx.secret_key,
+        session::now_seconds(ctx),
+    )
+    .map_err(|_| Decline("authorize session cookie"))?;
+
+    let http = HttpRequest {
+        path: req.path,
+        method: req.method,
+        query_string: req.query,
+        user_agent: &agent,
+        request_id: Some(&req.request_id),
+        brand,
+        user: Some(UserRef::Id(live.user_id)),
+        session: Some(session_users),
+        client_ip: &ip,
+    };
+    let kwargs = Map::from_iter([
+        (
+            "authorized_application".to_owned(),
+            write::model_dict(
+                "authentik_core",
+                "application",
+                &json!(provider.application.simple().to_string()),
+                &provider.application_name,
+            ),
+        ),
+        (
+            "flow".to_owned(),
+            json!(provider.authorization_flow.simple().to_string()),
+        ),
+        ("scopes".to_owned(), json!(scopes.join(" "))),
+    ]);
+    if ak_events::event::new_from_http(
+        &mut tx,
+        tenant.uuid,
+        Action::Known("authorize_application"),
+        EVENT_APP,
+        kwargs,
+        None,
+        Some(&http),
+        Some(&UserRef::Id(live.user_id)),
+        &settings.geoip,
+        ctx.now,
+    )
+    .await
+    .is_err()
+    {
+        let _ = tx.rollback().await;
+        return Err(Decline("authorize event not reproduced"));
+    }
+    sqlx::query(
+        "INSERT INTO authentik_providers_oauth2_authorizationcode (expires, expiring, _scope, \
+         code, nonce, code_challenge, code_challenge_method, provider_id, user_id, revoked, \
+         auth_time, session_id) VALUES ($1, true, $2, $3, $4, NULL, NULL, $5, $6, false, $7, $8)",
+    )
+    .bind(expires)
+    .bind(scopes.join(" "))
+    .bind(&code)
+    .bind(params.nonce.as_deref())
+    .bind(provider.id)
+    .bind(live.user_id)
+    .bind(auth_time)
+    .bind(&live.key)
+    .execute(&mut *tx)
+    .await
+    .map_err(flow_plan::db)?;
+    let saved = sqlx::query(
+        "UPDATE authentik_core_session SET session_data = $1, expires = $2, expiring = true, \
+         last_ip = $3::inet, last_used = $4 WHERE session_key = $5",
+    )
+    .bind(data)
+    .bind(live.save.expires)
+    .bind(&live.save.last_ip)
+    .bind(ctx.now)
+    .bind(&live.key)
+    .execute(&mut *tx)
+    .await
+    .map_err(flow_plan::db)?;
+    if saved.rows_affected() != 1 {
+        let _ = tx.rollback().await;
+        return Err(Decline("authorize session changed"));
+    }
+    if tx.commit().await.is_err() {
+        return Ok(flow_executor::unavailable());
+    }
+    let mut headers = drf::view_headers();
+    for (name, value) in &mut headers {
+        if *name == "content-type" {
+            "text/html; charset=utf-8".clone_into(value);
+        }
+    }
+    headers.push(("location", location));
+    headers.extend(effect.cookies.into_iter().map(|c| ("set-cookie", c)));
+    Ok(Answer {
+        status: 302,
+        headers,
+        body: Vec::new(),
+    })
+}
 
 /// `model_unpickle` for an unsaved instance whose relation was assigned:
 /// `ModelState` has no `adding` and `db = "default"`.
@@ -111,7 +813,10 @@ pub(super) fn fulfillment_binding(stage: Uuid, pbm: Uuid, fsb: Uuid, django_vers
 
 /// The authorization flow's context after the stage popped its params and
 /// application.
-pub(super) fn fulfilled_context(app_name: &str, permissions: &[(String, String)]) -> Vec<(Obj, Obj)> {
+pub(super) fn fulfilled_context(
+    app_name: &str,
+    permissions: &[(String, String)],
+) -> Vec<(Obj, Obj)> {
     vec![
         (Obj::str("is_sso"), Obj::Bool(true)),
         (
@@ -136,14 +841,22 @@ pub(super) fn fulfilled_context(app_name: &str, permissions: &[(String, String)]
 }
 
 /// A `FlowPlan` as its dataclass `__reduce_ex__` pickles it.
-pub(super) fn flow_plan(flow: Uuid, bindings: Vec<Obj>, context: Vec<(Obj, Obj)>, markers: Vec<Obj>) -> Obj {
+pub(super) fn flow_plan(
+    flow: Uuid,
+    bindings: Vec<Obj>,
+    context: Vec<(Obj, Obj)>,
+    markers: Vec<Obj>,
+) -> Obj {
     Obj::NewObj {
         cls: Box::new(Obj::global("authentik.flows.planner", "FlowPlan")),
         args: Vec::new(),
         state: Some(Box::new(Obj::Tuple(vec![
             Obj::None,
             Obj::Dict(vec![
-                (Obj::interned("flow_pk"), Obj::Str(flow.simple().to_string())),
+                (
+                    Obj::interned("flow_pk"),
+                    Obj::Str(flow.simple().to_string()),
+                ),
                 (Obj::interned("bindings"), Obj::List(bindings)),
                 (Obj::interned("context"), Obj::Dict(context)),
                 (Obj::interned("markers"), Obj::List(markers)),
@@ -178,6 +891,93 @@ pub(super) fn history_entries(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn response_uri_matches_urlencode_of_parse_qs() {
+        // `urlunsplit(...)` as CPython computes it for these inputs.
+        assert_eq!(
+            super::response_uri("https://a.test/cb?x=1", "c0de", "s1").ok(),
+            Some("https://a.test/cb?x=1&code=c0de&state=s1".to_owned())
+        );
+        assert_eq!(
+            super::response_uri("https://a.test/cb?x=1", "c0de", "a b/\u{fc}&").ok(),
+            Some("https://a.test/cb?x=1&code=c0de&state=a+b%2F%C3%BC%26".to_owned())
+        );
+        // Blank values go; an existing `code` keeps its place.
+        assert_eq!(
+            super::response_uri("http://a.test/cb?code=old&y=&z&w=2&w=3", "n", "").ok(),
+            Some("http://a.test/cb?code=n&w=2&w=3&state=".to_owned())
+        );
+        assert_eq!(
+            super::response_uri("https://a.test", "n", "").ok(),
+            Some("https://a.test?code=n&state=".to_owned())
+        );
+        for declined in [
+            "https://a.test/cb#f",
+            "https://a.test/c%20b",
+            "HTTPS://a.test/cb",
+            "app://cb",
+            "https:///cb",
+            "https://a.test/cb?x=%41",
+        ] {
+            assert_eq!(
+                super::response_uri(declined, "n", "").ok(),
+                None,
+                "{declined}"
+            );
+        }
+    }
+
+    #[test]
+    fn scopes_follow_check_scope() {
+        let configured = [
+            "email".to_owned(),
+            "openid".to_owned(),
+            "profile".to_owned(),
+        ];
+        let requested = super::requested_scopes("profile  openid offline_access openid").ok();
+        assert_eq!(
+            requested.map(|r| super::granted_scopes(r, &configured)),
+            Some(vec!["openid".to_owned(), "profile".to_owned()])
+        );
+        assert_eq!(
+            super::requested_scopes("")
+                .ok()
+                .map(|r| super::granted_scopes(r, &configured)),
+            Some(configured.to_vec())
+        );
+        assert_eq!(super::requested_scopes("openid\temail").ok(), None);
+    }
+
+    #[test]
+    fn login_event_created_reads_a_pickled_datetime() {
+        use chrono::TimeZone as _;
+        let created = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 7, 11, 6, 11)
+            .single()
+            .and_then(|t| t.checked_add_signed(chrono::TimeDelta::microseconds(405_353)));
+        let Some(created) = created else {
+            panic!("a valid date");
+        };
+        let Ok(date) = super::super::flow_pending_user::utc_datetime(created) else {
+            panic!("a pickled date");
+        };
+        let event = ak_pickle::write::Obj::model(
+            "authentik_events",
+            "Event",
+            vec![("created", date)],
+            "5.2.17",
+        );
+        let session = ak_pickle::write::dumps(&ak_pickle::write::Obj::Dict(vec![(
+            ak_pickle::write::Obj::str("login_event"),
+            event,
+        )]));
+        let value = ak_pickle::loads(&session).ok();
+        assert_eq!(
+            value.and_then(|v| super::login_event_created(&v).ok()),
+            Some(created)
+        );
+    }
+
+    #[test]
     fn history_entries_read_back_as_two_plans() {
         let flow = uuid::Uuid::from_u128(7);
         let context = super::fulfilled_context("P3 Implicit", &[("email".into(), "Email".into())]);
@@ -186,6 +986,9 @@ mod tests {
         let value = ak_pickle::loads(&data).expect("pickle");
         let plans = value.items().expect("list");
         assert_eq!(plans.len(), 2);
-        assert_eq!(ak_pickle::type_name(&plans[0]), "authentik.flows.planner.FlowPlan");
+        assert_eq!(
+            ak_pickle::type_name(&plans[0]),
+            "authentik.flows.planner.FlowPlan"
+        );
     }
 }

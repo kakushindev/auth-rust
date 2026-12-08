@@ -279,7 +279,7 @@ pub fn handles(method: &str, path: &str) -> bool {
     if is_initial_flow_executor_path(path) {
         return matches!(method, "GET" | "POST");
     }
-    if path == views::flow_logout::PATH {
+    if path == views::flow_logout::PATH || path == views::oauth2_authorize::PATH {
         return method == "GET";
     }
     match (method, route(path)) {
@@ -334,6 +334,14 @@ pub fn handles(method: &str, path: &str) -> bool {
 pub async fn serve(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
     let mut outcome = if req.path == views::flow_logout::PATH {
         serve_invalidation(ctx, req).await
+    } else if req.path == views::oauth2_authorize::PATH {
+        match Box::pin(views::oauth2_authorize::get(ctx, req)).await {
+            Ok(answer) => Outcome::Serve {
+                route: "oauth2_authorize",
+                answer,
+            },
+            Err(reason) => Outcome::Decline(reason),
+        }
     } else {
         serve_inner(ctx, req).await
     };
