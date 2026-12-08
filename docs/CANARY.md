@@ -14,9 +14,9 @@ and the unit tests pass.
 
 ## Before an image goes out
 
-1. The full differential gate passes on the commit:
-   `API_SUITES="reads writes executor invalidation authorize worker" EXECUTOR_REQUIRE_RUST=1 INVALIDATION_REQUIRE_RUST=1 AUTHORIZE_REQUIRE_RUST=1 WORKER_REQUIRE_RUST=1 tests/api/run.sh`,
-   then `EXECUTOR_IDENTIFICATION=1 API_SUITES=executor tests/api/run.sh`.
+1. The full differential gate passes on the commit: `scripts/full-gate.sh <report-dir>`
+   (reads and writes, the flow suites with every `*_REQUIRE_RUST=1`, the
+   identification run, and the worker suite, each group on fresh stacks).
    CI does not run it yet, because it needs the reference snapshot.
 2. The benchmark (`scripts/bench-hybrid.sh`) shows no endpoint slower than
    the stock image beyond noise.

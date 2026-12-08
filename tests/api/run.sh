@@ -38,6 +38,20 @@ if [[ -n "${API_REPORT_DIR:-}" ]]; then
   authorize_report="$API_REPORT_DIR/authorize.json"
   worker_report="$API_REPORT_DIR/worker.json"
 fi
+# The executor and worker suites need stacks fresh from the snapshot: after
+# reads and writes, the anonymous throttle and the planner cache are spent
+# and the event backlog is three times larger (merge gate, 2026-12-08).
+# scripts/full-gate.sh runs every suite in the groups this allows.
+requested=" ${API_SUITES:-reads writes} "
+if [[ "$requested" == *" reads "* || "$requested" == *" writes "* ]] \
+  && [[ "$requested" == *" executor "* || "$requested" == *" worker "* ]]; then
+  echo 'run the executor and worker suites without reads/writes (see scripts/full-gate.sh)' >&2
+  exit 2
+fi
+if [[ "$requested" == *" worker "* && "$(echo $requested)" != worker ]]; then
+  echo 'run the worker suite on its own (see scripts/full-gate.sh)' >&2
+  exit 2
+fi
 export API_PROJECT="${API_PROJECT:-ak-api}"
 offset="${API_PORT_OFFSET:-0}"
 if [[ ! "$offset" =~ ^(0|[1-9][0-9]{0,4})$ ]] || ((offset > 35892)); then
