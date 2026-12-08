@@ -773,7 +773,12 @@ mod tests {
         drop(a);
         drop(pickle);
         // b is still referenced, and so is everything it reaches.
-        assert_eq!(b.get("name").and_then(|v| v.as_str().map(str::to_owned)).as_deref(), Some("b"));
+        assert_eq!(
+            b.get("name")
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .as_deref(),
+            Some("b")
+        );
         let Some(Value::List(back)) = b.get("back") else {
             panic!("b lost its back reference");
         };
