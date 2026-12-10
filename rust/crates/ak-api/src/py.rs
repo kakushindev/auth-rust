@@ -74,6 +74,17 @@ impl QueryDict {
             .collect()
     }
 
+    /// The keys, in order of first appearance.
+    pub(crate) fn keys(&self) -> Vec<&str> {
+        let mut keys: Vec<&str> = Vec::new();
+        for (key, _) in &self.items {
+            if !keys.contains(&key.as_str()) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
     pub fn contains(&self, key: &str) -> bool {
         self.items.iter().any(|(k, _)| k == key)
     }

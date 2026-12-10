@@ -1,5 +1,5 @@
 //! The password GET of the default authentication flow (P3 / M9), for a
-//! session whose stored state is exactly the Rust identification POST's.
+//! session at the plan the identification POST leaves.
 //!
 //! `FlowExecutorView.dispatch` with an existing plan: `plan.next()` runs the
 //! password binding's `ReevaluateMarker` (a `PolicyEngine` with
@@ -19,7 +19,7 @@ use serde_json::json;
 use sqlx::{PgConnection, Row as _};
 use uuid::Uuid;
 
-use super::{flow_executor, flow_pending_user, flow_plan};
+use super::{flow_executor, flow_pending_user, flow_plan, flow_session::Origin};
 use crate::{
     Answer, Decline, ExecutorAdmission, avatar,
     drf::{self, ApiRequest, Context},
@@ -164,7 +164,7 @@ pub(super) fn session_request(
     }
     let wrapped = QueryDict::parse(query.get("query").unwrap_or_default())
         .map_err(|_| Decline("executor wrapped query"))?;
-    if !wrapped.contains_only(&["next"]) {
+    if wrapped.contains(flow_executor::FLOW_TOKEN) {
         return Err(Decline("executor wrapped query keys"));
     }
     let cookie = drf::cookie_value(req.headers, SESSION_COOKIE_NAME)?;
@@ -365,8 +365,15 @@ pub(crate) async fn get<F: Future<Output = ExecutorAdmission>>(
     .await
     .map_err(flow_plan::db)?;
     let data = session_data(&mut tx, ctx, &request, false).await?;
+    let remaining = remaining_bindings(&data)?;
+    if remaining == 4 {
+        return Box::pin(flow_executor::resumed_get(
+            ctx, req, tx, request, data, brand, throttle,
+        ))
+        .await;
+    }
     let (user_id, username) = pending_user(&data)?;
-    match remaining_bindings(&data)? {
+    match remaining {
         3 => {}
         2 => {
             return Box::pin(super::flow_login::mfa_get(
@@ -385,13 +392,18 @@ pub(crate) async fn get<F: Future<Output = ExecutorAdmission>>(
     let flow = flow_executor::flow(&mut tx).await?;
     let plan = flow_plan::build(&mut tx, flow.flow_uuid).await?;
     let user = flow_pending_user::lookup(&mut tx, &username, user_id).await?;
-    let identified = vec![(Obj::str("pending_user"), user.clone())];
-    let expected = flow_executor::encode_session(
-        &request.wrapped,
-        vec![plan.pickle(0, identified.clone())],
-        plan.pickle(1, identified.clone()),
-    );
-    if data != expected {
+    let origin = Origin::read(&data)?;
+    let identified = origin.context(vec![(Obj::str("pending_user"), user)]);
+    let history = vec![plan.pickle(0, identified.clone())];
+    // `get_challenge` keeps the score of an earlier GET.
+    let stored_score = initial_score(&data).ok();
+    let scored = |score: i64| {
+        let mut context = identified.clone();
+        context.push((Obj::str(INITIAL_SCORE), Obj::Int(i128::from(score))));
+        context
+    };
+    let context = stored_score.map_or_else(|| identified.clone(), scored);
+    if !origin.is_at(&data, history.clone(), plan.pickle(1, context)) {
         return Err(Decline("password session state"));
     }
     let entry = *plan.entries.get(1).ok_or(Decline("password binding"))?;
@@ -408,13 +420,15 @@ pub(crate) async fn get<F: Future<Output = ExecutorAdmission>>(
         &mut writes,
     )
     .await?;
-    let score = reputation_total(&mut tx, &username).await?;
+    let score = match stored_score {
+        Some(score) => score,
+        None => reputation_total(&mut tx, &username).await?,
+    };
 
     // Charge Django's throttle before anything is written.
     let mut tx = flow_executor::admit(tx, throttle).await?;
     let written = async {
-        let current = session_data(&mut tx, ctx, &request, true).await?;
-        if current != expected {
+        if session_data(&mut tx, ctx, &request, true).await? != data {
             return Err(Decline("password session changed"));
         }
         let facts = PlanFacts {
@@ -428,13 +442,7 @@ pub(crate) async fn get<F: Future<Output = ExecutorAdmission>>(
             return Err(Decline("password binding removed"));
         }
         crate::cache::apply(&mut tx, &writes).await?;
-        let mut context = identified.clone();
-        context.push((Obj::str(INITIAL_SCORE), Obj::Int(i128::from(score))));
-        let data = flow_executor::encode_session(
-            &request.wrapped,
-            vec![plan.pickle(0, identified.clone())],
-            plan.pickle(1, context),
-        );
+        let data = origin.session(&request.wrapped, history, plan.pickle(1, scored(score)));
         save_session(&mut tx, ctx, &request.key, data).await
     }
     .await;
@@ -448,8 +456,9 @@ pub(crate) async fn get<F: Future<Output = ExecutorAdmission>>(
 /// A password the inbuilt backend refused.
 struct Attempt {
     request: SessionRequest,
-    /// The session's data, which a failure leaves as it is.
-    expected: Vec<u8>,
+    data: Vec<u8>,
+    /// What a failure saves: the same plan and history.
+    kept: Vec<u8>,
     user_id: i32,
     username: String,
     initial_score: i64,
@@ -508,7 +517,8 @@ async fn wrong_password<F: Future<Output = ExecutorAdmission>>(
     use ak_events::event::{Action, HttpRequest, UserRef};
     let Attempt {
         request,
-        expected,
+        data,
+        kept,
         user_id,
         username,
         initial_score,
@@ -554,7 +564,7 @@ async fn wrong_password<F: Future<Output = ExecutorAdmission>>(
 
     let mut tx = flow_executor::admit(tx, throttle).await?;
     let written = async {
-        if session_data(&mut tx, ctx, request, true).await? != *expected {
+        if session_data(&mut tx, ctx, request, true).await? != *data {
             return Err(Decline("password session changed"));
         }
         let facts = PlanFacts {
@@ -612,7 +622,7 @@ async fn wrong_password<F: Future<Output = ExecutorAdmission>>(
             return Err(Decline("password attempts exceeded"));
         }
         crate::cache::apply(&mut tx, &writes).await?;
-        save_session(&mut tx, ctx, &request.key, expected.clone()).await
+        save_session(&mut tx, ctx, &request.key, kept.clone()).await
     }
     .await;
     if let Err(reason) = written {
@@ -767,15 +777,13 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
     let flow = flow_executor::flow(&mut tx).await?;
     let plan = flow_plan::build(&mut tx, flow.flow_uuid).await?;
     let (user, hash) = flow_pending_user::lookup_with(&mut tx, &username, user_id, None).await?;
-    let identified = vec![(Obj::str("pending_user"), user)];
+    let origin = Origin::read(&data)?;
+    let identified = origin.context(vec![(Obj::str("pending_user"), user)]);
+    let history = vec![plan.pickle(0, identified.clone())];
     let mut scored = identified.clone();
     scored.push((Obj::str(INITIAL_SCORE), Obj::Int(i128::from(score))));
-    let expected = flow_executor::encode_session(
-        &request.wrapped,
-        vec![plan.pickle(0, identified.clone())],
-        plan.pickle(1, scored.clone()),
-    );
-    if data != expected {
+    let current = || plan.pickle(1, scored.clone());
+    if !origin.is_at(&data, history.clone(), current()) {
         return Err(Decline("password session state"));
     }
     let entry = *plan.entries.get(1).ok_or(Decline("password binding"))?;
@@ -811,8 +819,9 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
     .map_err(|_| Decline("password verification"))?;
     if !verification.is_correct {
         let attempt = Attempt {
+            kept: origin.session(&request.wrapped, history, current()),
             request,
-            expected,
+            data,
             user_id,
             username,
             initial_score: score,
@@ -830,8 +839,7 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
 
     let mut tx = flow_executor::admit(tx, throttle).await?;
     let written = async {
-        let current = session_data(&mut tx, ctx, &request, true).await?;
-        if current != expected {
+        if session_data(&mut tx, ctx, &request, true).await? != data {
             return Err(Decline("password session changed"));
         }
         let facts = PlanFacts {
@@ -846,15 +854,10 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
         let (authenticated, _) =
             flow_pending_user::lookup_with(&mut tx, &username, user_id, Some(INBUILT_BACKEND))
                 .await?;
-        let context = authenticated_context(authenticated, score);
-        let data = flow_executor::encode_session(
-            &request.wrapped,
-            vec![
-                plan.pickle(0, identified.clone()),
-                plan.pickle(1, context.clone()),
-            ],
-            plan.pickle(2, context),
-        );
+        let context = origin.context(authenticated_context(authenticated, score));
+        let mut history = history;
+        history.push(plan.pickle(1, context.clone()));
+        let data = origin.session(&request.wrapped, history, plan.pickle(2, context));
         save_session(&mut tx, ctx, &request.key, data).await
     }
     .await;

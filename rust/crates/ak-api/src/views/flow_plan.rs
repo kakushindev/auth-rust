@@ -107,14 +107,15 @@ pub(super) struct Plan {
 impl Plan {
     /// Whether the planner cache entry is this plan. Django shares objects
     /// its pickle memoizes and orders `_state` otherwise, so the values are
-    /// compared, not the bytes.
+    /// compared, not the bytes. The context is the one of the request that
+    /// filled the cache, and `FlowPlanner.plan` replaces it.
     pub(super) fn is_cached_as(&self, encoded: &str) -> bool {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
         let own = ak_pickle::write::dumps(&self.pickle(0, Vec::new()));
         let Ok(cached) = STANDARD.decode(encoded) else {
             return false;
         };
-        cached == own || same_values(&cached, &own)
+        cached == own || same_values(&cached, &own, &["_state", "context"])
     }
 
     pub(super) fn pickle(&self, start: usize, context: Vec<(Obj, Obj)>) -> Obj {
@@ -147,31 +148,35 @@ impl Plan {
 /// deeper value (a cycle through a cached relation) is no plan of ours.
 const PLAN_DEPTH: usize = 24;
 
-/// A pickled value as text, without the models' `_state` (the database
-/// alias and cached relations) and with dicts ordered by key.
-fn canonical(value: &ak_pickle::Value, depth: usize) -> Option<String> {
+/// A pickled value as text, without the dict entries in `skip` and with
+/// dicts ordered by key.
+fn canonical(value: &ak_pickle::Value, skip: &[&str], depth: usize) -> Option<String> {
     use ak_pickle::Value as P;
     let depth = depth.checked_sub(1)?;
     let list = |items: &[P]| -> Option<String> {
-        let items: Option<Vec<_>> = items.iter().map(|item| canonical(item, depth)).collect();
+        let items: Option<Vec<_>> = items
+            .iter()
+            .map(|item| canonical(item, skip, depth))
+            .collect();
         Some(format!("[{}]", items?.join(",")))
     };
     let dict = |items: &[(P, P)]| -> Option<String> {
         let mut entries = items
             .iter()
-            .filter(|(key, _)| key.as_str() != Some("_state"))
+            .filter(|(key, _)| !key.as_str().is_some_and(|key| skip.contains(&key)))
             .map(|(key, item)| {
                 Some(format!(
                     "{}:{}",
-                    canonical(key, depth)?,
-                    canonical(item, depth)?
+                    canonical(key, skip, depth)?,
+                    canonical(item, skip, depth)?
                 ))
             })
             .collect::<Option<Vec<_>>>()?;
         entries.sort();
         Some(format!("{{{}}}", entries.join(",")))
     };
-    let optional = |value: Option<&P>| value.map_or(Some(String::new()), |v| canonical(v, depth));
+    let optional =
+        |value: Option<&P>| value.map_or(Some(String::new()), |v| canonical(v, skip, depth));
     Some(match value {
         P::None => "None".to_owned(),
         P::Bool(b) => b.to_string(),
@@ -188,23 +193,27 @@ fn canonical(value: &ak_pickle::Value, depth: usize) -> Option<String> {
             format!(
                 "{:?} {}({})({}) {} {}{}",
                 object.construct,
-                canonical(&object.callable, depth)?,
-                canonical(&object.args, depth)?,
+                canonical(&object.callable, skip, depth)?,
+                canonical(&object.args, skip, depth)?,
                 optional(object.kwargs.as_ref())?,
                 optional(object.state.as_ref())?,
                 list(&object.list_items)?,
                 dict(&object.dict_items)?,
             )
         }
+        // A datetime's packed fields.
+        P::Bytes(bytes) => format!("b{bytes:?}"),
         // No plan field holds these.
-        P::Float(_) | P::Bytes(_) | P::ByteArray(_) | P::Set(_) | P::FrozenSet(_) => {
+        P::Float(_) | P::ByteArray(_) | P::Set(_) | P::FrozenSet(_) => {
             return None;
         }
     })
 }
 
-fn same_values(left: &[u8], right: &[u8]) -> bool {
-    let text = |data: &[u8]| canonical(&*ak_pickle::loads(data).ok()?, PLAN_DEPTH);
+/// Whether two pickles hold the same values, apart from the dict entries in
+/// `skip`: a model's `_state` is its database alias and cached relations.
+pub(super) fn same_values(left: &[u8], right: &[u8], skip: &[&str]) -> bool {
+    let text = |data: &[u8]| canonical(&*ak_pickle::loads(data).ok()?, skip, PLAN_DEPTH);
     matches!((text(left), text(right)), (Some(left), Some(right)) if left == right)
 }
 
@@ -319,7 +328,7 @@ mod tests {
         let django = decode(include_str!("testdata/planner_cache_django.b64"));
         let rust = decode(include_str!("testdata/planner_cache_rust.b64"));
         assert_ne!(django, rust);
-        assert!(super::same_values(&django, &rust));
+        assert!(super::same_values(&django, &rust, &["_state"]));
         // Another order on the last stage binding is another plan.
         let mut changed = rust;
         let order = changed
@@ -327,6 +336,6 @@ mod tests {
             .rposition(|bytes| bytes == [b'K', 100])
             .expect("BININT1 100");
         changed[order + 1] = 99;
-        assert!(!super::same_values(&django, &changed));
+        assert!(!super::same_values(&django, &changed, &["_state"]));
     }
 }

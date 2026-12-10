@@ -1,4 +1,4 @@
-//! The ordinary identification POST for a Rust-written default flow session.
+//! The ordinary identification POST of the default authentication flow.
 
 use ak_auth::session::{SESSION_COOKIE_NAME, session_key};
 use ak_pickle::write::Obj;
@@ -7,7 +7,7 @@ use serde::Deserialize;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{flow_executor, flow_pending_user, flow_plan};
+use super::{flow_executor, flow_pending_user, flow_plan, flow_session::Origin};
 use crate::{
     Answer, Decline, ExecutorAdmission,
     drf::{self, ApiRequest, Context},
@@ -88,7 +88,7 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
         return Err(Decline("identification request query encoding"));
     }
     let wrapped = QueryDict::parse(params).map_err(|_| Decline("executor wrapped query"))?;
-    if !wrapped.contains_only(&["next"]) {
+    if wrapped.contains(flow_executor::FLOW_TOKEN) {
         return Err(Decline("identification query parameters"));
     }
     drf::tenant(ctx, req).await?;
@@ -125,8 +125,12 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
     .ok_or(Decline("identification live anonymous session"))?;
     let flow = flow_executor::flow(&mut tx).await?;
     let plan = flow_plan::build(&mut tx, flow.flow_uuid).await?;
-    let initial = flow_executor::encode_session(&wrapped, Vec::new(), plan.pickle(0, Vec::new()));
-    if data != initial {
+    let origin = Origin::read(&data)?;
+    if !origin.is_at(
+        &data,
+        Vec::new(),
+        plan.pickle(0, origin.context(Vec::new())),
+    ) {
         return Err(Decline("identification session plan"));
     }
     ordinary_stage(&mut tx, plan.initial_stage).await?;
@@ -147,14 +151,14 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
         .fetch_one(&mut *tx)
         .await
         .map_err(flow_plan::db)?;
-        if current != initial {
+        if current != data {
             return Err(Decline("identification session changed"));
         }
         let pending = flow_pending_user::lookup(&mut tx, input.uid_field, user_id).await?;
-        let context = vec![(Obj::str("pending_user"), pending)];
+        let context = origin.context(vec![(Obj::str("pending_user"), pending)]);
         let history = plan.pickle(0, context.clone());
         let remaining = plan.pickle(1, context);
-        let data = flow_executor::encode_session(&wrapped, vec![history], remaining);
+        let data = origin.session(&wrapped, vec![history], remaining);
         let saved = sqlx::query(
             "UPDATE authentik_core_session SET expires = $1, session_data = $2, last_used = $3
              WHERE session_key = $4 AND NOT EXISTS (

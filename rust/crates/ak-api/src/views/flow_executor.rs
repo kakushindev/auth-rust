@@ -1,7 +1,7 @@
 //! Anonymous identification GET for the default authentication flow.
 
 use ak_auth::cookie::{self, SessionResponse};
-use ak_pickle::write::{Obj, dumps};
+use ak_pickle::write::dumps;
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use chrono::{SubsecRound as _, TimeDelta};
@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row as _, Transaction};
 use uuid::Uuid;
 
-use super::{flow_plan, page_load};
+use super::{core_applications, flow_password, flow_plan, flow_session, page_load};
 use crate::{
     Answer, Decline, ExecutorAdmission, cache,
     drf::{self, ApiRequest, Context},
@@ -19,35 +19,8 @@ use crate::{
     session, write,
 };
 
-fn query_pickle(next: &[&str]) -> Obj {
-    let mut items = Vec::new();
-    let mut data = Vec::new();
-    if let Some((last, preceding)) = next.split_last() {
-        let key = Obj::interned("next");
-        let last = Obj::interned(last);
-        items.push((key.clone(), last.clone()));
-        data.push((
-            key,
-            Obj::List(
-                preceding
-                    .iter()
-                    .map(|value| Obj::str(value))
-                    .chain([last])
-                    .collect(),
-            ),
-        ));
-    }
-    Obj::newobj_with_dict_items(
-        Obj::global("django.http.request", "QueryDict"),
-        Vec::new(),
-        items,
-        Some(Obj::Dict(vec![
-            (Obj::interned("_encoding"), Obj::str("utf-8")),
-            (Obj::interned("_mutable"), Obj::Bool(false)),
-            (Obj::interned("_data"), Obj::Dict(data)),
-        ])),
-    )
-}
+/// `QS_KEY_TOKEN`: the query key that restores a stored plan.
+pub(super) const FLOW_TOKEN: &str = "flow_token";
 
 pub(super) fn quote_plus(value: &str) -> String {
     const ESCAPE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
@@ -108,17 +81,6 @@ pub(super) async fn flow(conn: &mut PgConnection) -> Result<Flow, Decline> {
     .await
     .map_err(flow_plan::db)?
     .ok_or(Decline("flow designation or policy"))
-}
-
-pub(super) fn encode_session(query: &QueryDict, history: Vec<Obj>, plan: Obj) -> Vec<u8> {
-    dumps(&Obj::Dict(vec![
-        (
-            Obj::str("authentik/flows/get"),
-            query_pickle(&query.getlist("next")),
-        ),
-        (Obj::str("authentik/flows/history"), Obj::List(history)),
-        (Obj::str("authentik/flows/plan"), plan),
-    ]))
 }
 
 pub(super) fn session_expires(ctx: &Context<'_>) -> Result<chrono::DateTime<chrono::Utc>, Decline> {
@@ -235,7 +197,7 @@ pub(crate) async fn initial_get(
     }
     let wrapped = QueryDict::parse(query.get("query").unwrap_or_default())
         .map_err(|_| Decline("executor wrapped query"))?;
-    if !wrapped.contains_only(&["next"]) {
+    if wrapped.contains(FLOW_TOKEN) {
         return Err(Decline("executor wrapped query keys"));
     }
     drf::tenant(ctx, req).await?;
@@ -325,7 +287,7 @@ pub(crate) async fn initial_get(
     add_session_cookie(ctx, req, &mut answer, &session_key, &user_agent, false)?;
     let plan = plan.pickle(0, Vec::new());
     let encoded_plan = STANDARD.encode(dumps(&plan));
-    let data = encode_session(&wrapped, Vec::new(), plan);
+    let data = flow_session::encode(&wrapped, Some(Vec::new()), plan);
     sqlx::query(
         "INSERT INTO authentik_core_session \
         (session_key, expires, expiring, session_data, last_ip, last_user_agent, last_used) \
@@ -352,6 +314,58 @@ pub(crate) async fn initial_get(
         return abandon(tx, Decline("planner cache busy")).await;
     }
     commit(tx, answer).await
+}
+
+/// The identification GET of a session that already holds its plan: an
+/// application sent the browser to log in, or the page was reloaded. Only
+/// the wrapped query is stored anew.
+pub(super) async fn resumed_get<F: Future<Output = ExecutorAdmission>>(
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    mut tx: Transaction<'_, Postgres>,
+    request: flow_password::SessionRequest,
+    data: Vec<u8>,
+    brand: Option<Uuid>,
+    throttle: F,
+) -> Result<Answer, Decline> {
+    let origin = flow_session::Origin::read(&data)?;
+    let flow = flow(&mut tx).await?;
+    let plan = flow_plan::build(&mut tx, flow.flow_uuid).await?;
+    let current = || plan.pickle(0, origin.context(Vec::new()));
+    if !origin.is_at(&data, Vec::new(), current()) {
+        return Err(Decline("identification session plan"));
+    }
+    let info = flow_info(&mut tx, &flow, brand, request.wrapped.get("next")).await?;
+    let mut challenge = identification(&mut tx, plan.initial_stage, info).await?;
+    if let Some(application) = &origin.application {
+        // `CharField` strips what the serializer is given.
+        let name = crate::py::strip(&application.name);
+        let launch_url = match (application.meta_launch_url.as_str(), application.provider) {
+            ("", Some(provider)) => core_applications::launch_url(&mut tx, provider).await?,
+            (url, _) => Some(url.to_owned()),
+        };
+        if name.is_empty() {
+            return Err(Decline("application name"));
+        }
+        challenge["application_pre"] = json!(name);
+        if let Some(url) = launch_url.as_deref().filter(|url| !url.is_empty()) {
+            challenge["application_pre_launch"] = json!(crate::py::strip(url));
+        }
+    }
+    let mut tx = admit(tx, throttle).await?;
+    let written = async {
+        if flow_password::session_data(&mut tx, ctx, &request, true).await? != data {
+            return Err(Decline("identification session changed"));
+        }
+        let data = origin.session(&request.wrapped, Vec::new(), current());
+        flow_password::save_session(&mut tx, ctx, &request.key, data).await?;
+        flow_password::challenge_answer(ctx, req, &challenge, &request.key, &request.agent)
+    }
+    .await;
+    match written {
+        Ok(answer) => commit(tx, answer).await,
+        Err(reason) => abandon(tx, reason).await,
+    }
 }
 
 pub(super) async fn publish_cache(

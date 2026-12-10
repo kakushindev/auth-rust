@@ -483,6 +483,20 @@ async fn providers(
     Ok(out)
 }
 
+/// `get_provider().launch_url`.
+pub(super) async fn launch_url(
+    conn: &mut sqlx::PgConnection,
+    provider: i32,
+) -> Result<Option<String>, Decline> {
+    let needs = std::collections::HashSet::from([provider]);
+    let found = providers(conn, &[provider], &needs).await?;
+    let (_, provider) = found
+        .into_iter()
+        .next()
+        .ok_or(Decline("provider missing"))?;
+    Ok(provider.launch_url)
+}
+
 fn raw(text: String) -> Result<Box<RawValue>, Decline> {
     RawValue::from_string(text).map_err(|_| Decline("JSON text"))
 }

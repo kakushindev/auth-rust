@@ -27,7 +27,7 @@ use ak_pickle::{
     write::{Edit, Obj},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+use chrono::{DateTime, SubsecRound as _, TimeDelta, TimeZone as _, Utc};
 use http::header;
 use serde_json::{Map, json};
 use sqlx::Row as _;
@@ -429,6 +429,22 @@ async fn authorization_flow(conn: &mut sqlx::PgConnection, flow: Uuid) -> Result
     }
 }
 
+/// A cold planner cache: the flow plans to nothing without stage bindings.
+async fn unbound_flow(conn: &mut sqlx::PgConnection, flow: Uuid) -> Result<(), Decline> {
+    let bound: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM authentik_flows_flowstagebinding WHERE target_id = $1)",
+    )
+    .bind(flow)
+    .fetch_one(conn)
+    .await
+    .map_err(flow_plan::db)?;
+    if bound {
+        Err(Decline("authorize flow stages"))
+    } else {
+        Ok(())
+    }
+}
+
 /// The session the middlewares resolve to the user, with what saving it
 /// after the view needs.
 struct LiveSession {
@@ -534,18 +550,23 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     .await
     .map_err(flow_plan::db)?;
     let live = live_session(ctx, req, &mut tx, &ip).await?;
-    let (auth_time, session_users) = {
+    let (auth_time, session_users, keeps_history) = {
         let pickled = ak_pickle::loads(&live.data).map_err(|_| Decline("session pickle"))?;
-        // `cancel()` would delete these; `history.append` needs the list.
-        if pickled.get(SESSION_KEY_PLAN).is_some()
-            || pickled.get(SESSION_KEY_GET).is_some()
-            || !matches!(pickled.get(SESSION_KEY_HISTORY), Some(Pickle::List(_)))
-        {
+        // `cancel()` would delete these.
+        if pickled.get(SESSION_KEY_PLAN).is_some() || pickled.get(SESSION_KEY_GET).is_some() {
             return Err(Decline("authorize session flow state"));
         }
+        // Without one (a login an application started), `stage_ok()`
+        // appends to a list nobody keeps.
+        let keeps_history = match pickled.get(SESSION_KEY_HISTORY) {
+            None => false,
+            Some(Pickle::List(_)) => true,
+            Some(_) => return Err(Decline("authorize session history")),
+        };
         (
             login_event_created(&pickled)?,
             SessionUsers::from_session(&pickled).map_err(|_| Decline("authorize session users"))?,
+            keeps_history,
         )
     };
 
@@ -570,10 +591,23 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
         "goauthentik.io/flows/planner/{}#{}",
         provider.authorization_flow, live.user_id
     );
-    let cached = cache::get_live_encoded(&mut tx, ctx.now, &cache_key)
-        .await?
-        .ok_or(Decline("cold authorization planner cache"))?;
-    empty_cached_plan(&cached, provider.authorization_flow)?;
+    let cached = cache::get_live_encoded(&mut tx, ctx.now, &cache_key).await?;
+    if let Some(cached) = &cached {
+        empty_cached_plan(cached, provider.authorization_flow)?;
+    } else {
+        unbound_flow(&mut tx, provider.authorization_flow).await?;
+    }
+    let cache_timeout = ctx
+        .root_config
+        .ok_or(Decline("authorize cache settings"))?
+        .cache_timeout_flows;
+    if cache_timeout <= 0 {
+        return Err(Decline("authorize cache settings"));
+    }
+    let cache_expires = TimeDelta::try_seconds(cache_timeout)
+        .and_then(|timeout| ctx.now.checked_add_signed(timeout))
+        .ok_or(Decline("authorize cache expiry"))?
+        .trunc_subsecs(0);
     let validity = ak_auth::python::timedelta_seconds(&provider.access_code_validity)
         .filter(|s| s.is_finite() && *s >= 0.0_f64 && s.fract() == 0.0_f64)
         .ok_or(Decline("authorize access code validity"))?;
@@ -613,14 +647,16 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
         &context,
         ak_events::DJANGO_VERSION,
     );
-    let data = ak_pickle::write::edit(
-        &live.data,
-        &[Edit::Append {
+    let edits = if keeps_history {
+        vec![Edit::Append {
             key: SESSION_KEY_HISTORY.to_owned(),
             items: history,
-        }],
-    )
-    .map_err(|_| Decline("authorize session edit"))?;
+        }]
+    } else {
+        Vec::new()
+    };
+    let data = ak_pickle::write::edit(&live.data, &edits)
+        .map_err(|_| Decline("authorize session edit"))?;
     let secure = ak_auth::cookie::session_is_secure(
         session::request_is_secure(req),
         req.headers.get(header::HOST).and_then(|h| h.to_str().ok()),
@@ -725,6 +761,23 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     if saved.rows_affected() != 1 {
         let _ = tx.rollback().await;
         return Err(Decline("authorize session changed"));
+    }
+    // Django's entry also holds this request's context, which every later
+    // `FlowPlanner.plan` replaces; it is not stored here.
+    if cached.is_none() {
+        let plan = flow_plan(
+            provider.authorization_flow,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let encoded = STANDARD.encode(ak_pickle::write::dumps(&plan));
+        if flow_executor::publish_cache(&mut tx, &cache_key, encoded, cache_expires, ctx.now)
+            .await
+            .is_err()
+        {
+            return flow_executor::abandon(tx, Decline("authorize planner cache busy")).await;
+        }
     }
     let mut headers = drf::view_headers();
     for (name, value) in &mut headers {

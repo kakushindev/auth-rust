@@ -29,6 +29,7 @@ pub(super) mod flow_logout;
 pub(super) mod flow_password;
 mod flow_pending_user;
 mod flow_plan;
+mod flow_session;
 pub(super) mod flow_submit;
 pub mod flows_instances;
 mod oauth2_app_password;

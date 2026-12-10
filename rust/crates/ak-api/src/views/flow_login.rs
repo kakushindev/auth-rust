@@ -17,6 +17,7 @@ use super::{
         save_session,
     },
     flow_pending_user, flow_plan,
+    flow_session::Origin,
 };
 use crate::{
     Answer, Decline, ExecutorAdmission,
@@ -94,18 +95,14 @@ pub(super) async fn mfa_get<F: Future<Output = ExecutorAdmission>>(
         Some(flow_password::INBUILT_BACKEND),
     )
     .await?;
-    let identified = vec![(Obj::str("pending_user"), user)];
-    let context = authenticated_context(authenticated, score);
+    let origin = Origin::read(&data)?;
+    let identified = origin.context(vec![(Obj::str("pending_user"), user)]);
+    let context = origin.context(authenticated_context(authenticated, score));
     let history = vec![
         plan.pickle(0, identified.clone()),
         plan.pickle(1, context.clone()),
     ];
-    let expected = flow_executor::encode_session(
-        &request.wrapped,
-        history.clone(),
-        plan.pickle(2, context.clone()),
-    );
-    if data != expected {
+    if !origin.is_at(&data, history.clone(), plan.pickle(2, context.clone())) {
         return Err(Decline("authenticator validation session state"));
     }
     let entry = *plan.entries.get(2).ok_or(Decline("validation binding"))?;
@@ -134,8 +131,7 @@ pub(super) async fn mfa_get<F: Future<Output = ExecutorAdmission>>(
 
     let mut tx = flow_executor::admit(tx, throttle).await?;
     let written = async {
-        let current = flow_password::session_data(&mut tx, ctx, &request, true).await?;
-        if current != expected {
+        if flow_password::session_data(&mut tx, ctx, &request, true).await? != data {
             return Err(Decline("validation session changed"));
         }
         let facts = PlanFacts {
@@ -151,8 +147,7 @@ pub(super) async fn mfa_get<F: Future<Output = ExecutorAdmission>>(
         skipped.push((Obj::str(DEVICE_CHALLENGES), Obj::List(Vec::new())));
         let mut history = history.clone();
         history.push(plan.pickle(2, skipped.clone()));
-        let data =
-            flow_executor::encode_session(&request.wrapped, history, plan.pickle(3, skipped));
+        let data = origin.session(&request.wrapped, history, plan.pickle(3, skipped));
         save_session(&mut tx, ctx, &request.key, data).await
     }
     .await;
@@ -483,8 +478,9 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
         Some(flow_password::INBUILT_BACKEND),
     )
     .await?;
-    let identified = vec![(Obj::str("pending_user"), user)];
-    let context = authenticated_context(authenticated, score);
+    let origin = Origin::read(&data)?;
+    let identified = origin.context(vec![(Obj::str("pending_user"), user)]);
+    let context = origin.context(authenticated_context(authenticated, score));
     let mut skipped = context.clone();
     skipped.push((Obj::str(DEVICE_CHALLENGES), Obj::List(Vec::new())));
     let mut history = vec![
@@ -492,12 +488,7 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
         plan.pickle(1, context.clone()),
         plan.pickle(2, skipped.clone()),
     ];
-    let expected = flow_executor::encode_session(
-        &request.wrapped,
-        history.clone(),
-        plan.pickle(3, skipped.clone()),
-    );
-    if data != expected {
+    if !origin.is_at(&data, history.clone(), plan.pickle(3, skipped.clone())) {
         return Err(Decline("login session state"));
     }
     let entry = *plan.entries.get(3).ok_or(Decline("login binding"))?;
@@ -528,8 +519,7 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
     let mut tx = flow_executor::admit(tx, throttle).await?;
     let now = ctx.now;
     let written = async {
-        let current = flow_password::session_data(&mut tx, ctx, &request, true).await?;
-        if current != expected {
+        if flow_password::session_data(&mut tx, ctx, &request, true).await? != data {
             return Err(Decline("login session changed"));
         }
         let facts = PlanFacts {
@@ -585,8 +575,11 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
         .map_err(|_| Decline("login event"))?;
         let event = event_pickle(&mut tx, written.event_uuid).await?;
         history.push(plan.pickle(3, final_context));
-        let session = ak_pickle::write::dumps(&Obj::Dict(vec![
-            (Obj::str("authentik/flows/history"), Obj::List(history)),
+        let mut session = Vec::new();
+        if let Some(history) = origin.history(history) {
+            session.push((Obj::str("authentik/flows/history"), Obj::List(history)));
+        }
+        session.extend([
             (Obj::str("_session_expiry"), Obj::Int(0)),
             (
                 Obj::str("authentik/stages/user_login/binding/net"),
@@ -597,7 +590,8 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
                 Obj::Str(stage.geoip_binding.clone()),
             ),
             (Obj::str("login_event"), event),
-        ]));
+        ]);
+        let session = ak_pickle::write::dumps(&Obj::Dict(session));
         sqlx::query(
             "INSERT INTO authentik_core_session (session_key, expires, expiring, session_data, \
              last_ip, last_user_agent, last_used) VALUES ($1, $2, true, $3, $4::inet, $5, $6)",
