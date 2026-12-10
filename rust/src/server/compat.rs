@@ -71,7 +71,10 @@ mod tests {
             let path = pattern.replace("{pk}", "00000000-0000-0000-0000-000000000000");
             assert!(ak_api::handles(method, &path), "{method} {pattern}");
         }
-        assert!(!ak_api::handles("GET", "/api/v3/core/users/me/"));
-        assert!(!ak_api::handles("GET", "/api/v3/core/brands/current/"));
+        // The P1 page-load reads are native (`views::page_load`); a route
+        // no milestone ported stays with Django.
+        assert!(ak_api::handles("GET", "/api/v3/core/users/me/"));
+        assert!(ak_api::handles("GET", "/api/v3/core/brands/current/"));
+        assert!(!ak_api::handles("GET", "/api/v3/admin/version/"));
     }
 }
