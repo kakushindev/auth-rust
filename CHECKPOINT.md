@@ -34,7 +34,8 @@ Resume on `main` after merging P3 Batch 58 (`claude/p3-oauth2-authorize-73bfa8`,
 
 - Owner: "kita dahulukan canary dulu hybrid buat ngejer production". Recorded in `docs/MIGRATION_PLAN.md` (R6) and runbook `docs/CANARY.md`.
 - Done: `AUTHENTIK_RS_API=off` / `AUTHENTIK_RS_API_DISABLE` (path prefixes) in `rust/src/server/core.rs` (3 unit tests); counters `authentik_rs_api_served_total{route}` and `authentik_rs_api_declined_total{reason}` (metrics differential lists `authentik_rs_*` as hybrid-only); `.github/workflows/hybrid-image.yml` (fmt, Clippy, unit tests, push `ghcr.io/kakushindev/auth-rust:main-<n>`; not pushed, so never run); `scripts/bench-hybrid.sh` + `tests/bench/hybrid.js` (k6, stock vs release hybrid).
-- Next: push (owner's OK), CI green, then the deploy change in `omb-ipb-si/infrastructure` `apps/mysoc/authentik/` (owner's OK; `secret_key` there is plaintext, move it to SOPS first).
+- **CI live** (pushed with the owner's OK, 2026-12-10): run 1 failed on a stale `registry_matches_ak_api` assertion (`users/me`, `brands/current` are native since P1) and the DB-bound outpost session test; fixed in `912728e`. Run 2 (`48496726742`) green: fmt, Clippy, unit tests 16 min, image 10 min. **`ghcr.io/kakushindev/auth-rust:main-2`** (amd64, digest `sha256:b22d309d…`, package public) is the first hybrid canary image. The actions warn that Node 20 is deprecated: bump checkout/cache/buildx/login/build-push to their Node 24 majors.
+- Next: the deploy change in `omb-ipb-si/infrastructure` `apps/mysoc/authentik/` (owner's OK; move `secret_key` to SOPS first), staging or one replica, rollback drill.
 
 ### Batch 58 — P3 / M11 native silent `OAuth2` `authorize`
 
