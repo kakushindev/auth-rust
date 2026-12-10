@@ -159,13 +159,13 @@ pub(crate) async fn get(
     };
     let flow_uuid = flow(&mut tx).await?;
     let cache_key = format!("goauthentik.io/flows/planner/{flow_uuid}#{user_id}");
-    if cache::get_live_encoded(&mut tx, ctx.now, &cache_key)
-        .await?
-        .is_some()
-    {
-        return Err(Decline("warm invalidation planner cache"));
-    }
+    let cached = cache::get_live_encoded(&mut tx, ctx.now, &cache_key).await?;
     let plan = flow_plan::build_expecting(&mut tx, flow_uuid, &[(None, LOGOUT_STAGE)]).await?;
+    if let Some(cached) = &cached
+        && !plan.is_cached_as(cached)
+    {
+        return Err(Decline("invalidation planner cache content"));
+    }
 
     let http = HttpRequest {
         path: req.path,
@@ -242,15 +242,12 @@ pub(crate) async fn get(
             .map(|value| ("set-cookie", value)),
     );
     let encoded_plan = STANDARD.encode(ak_pickle::write::dumps(&plan.pickle(0, Vec::new())));
-    if flow_executor::publish_cache(&mut tx, &cache_key, encoded_plan, cache_expires, ctx.now)
-        .await
-        .is_err()
+    if cached.is_none()
+        && flow_executor::publish_cache(&mut tx, &cache_key, encoded_plan, cache_expires, ctx.now)
+            .await
+            .is_err()
     {
-        let _ = tx.rollback().await;
-        return Ok(flow_executor::unavailable());
+        return flow_executor::abandon(tx, Decline("logout planner cache busy")).await;
     }
-    if tx.commit().await.is_err() {
-        return Ok(flow_executor::unavailable());
-    }
-    Ok(answer)
+    flow_executor::commit(tx, answer).await
 }

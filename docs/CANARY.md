@@ -18,7 +18,8 @@ builds, before the rename, are `ghcr.io/kakushindev/auth-rust:main-<n>`.
 1. The full differential gate passes on the commit: `scripts/full-gate.sh <report-dir>`
    (reads and writes, the flow suites with every `*_REQUIRE_RUST=1`, the
    identification run, and the worker suite, each group on fresh stacks).
-   CI does not run it yet, because it needs the reference snapshot.
+   CI does not run it, because it needs the reference snapshot, but it
+   refuses a release tag unless `gate/passed.json` is for the tagged code.
 2. The benchmark (`scripts/bench-hybrid.sh`) shows no endpoint slower than
    the stock image beyond noise.
 3. The database runs the schema of 2026.2.7. The hybrid adds no migration,

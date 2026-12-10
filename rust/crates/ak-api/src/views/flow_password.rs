@@ -374,17 +374,7 @@ pub(crate) async fn get<F: Future<Output = ExecutorAdmission>>(
     .await?;
 
     // Charge Django's throttle before anything is written.
-    match throttle.await {
-        ExecutorAdmission::Allowed => {}
-        ExecutorAdmission::Throttled => {
-            tx.rollback().await.map_err(flow_plan::db)?;
-            return Err(Decline("executor throttle admission"));
-        }
-        ExecutorAdmission::Unavailable => {
-            let _ = tx.rollback().await;
-            return Ok(flow_executor::unavailable());
-        }
-    }
+    let mut tx = flow_executor::admit(tx, throttle).await?;
     let written = async {
         let current = session_data(&mut tx, ctx, &request, true).await?;
         if current != expected {
@@ -411,10 +401,8 @@ pub(crate) async fn get<F: Future<Output = ExecutorAdmission>>(
         save_session(&mut tx, ctx, &request.key, data).await
     }
     .await;
-    if written.is_err() {
-        // The request is already counted by Django's throttle: never replay it.
-        let _ = tx.rollback().await;
-        return Ok(flow_executor::unavailable());
+    if let Err(reason) = written {
+        return flow_executor::abandon(tx, reason).await;
     }
     let challenge = json!({
         "flow_info": info,
@@ -424,10 +412,7 @@ pub(crate) async fn get<F: Future<Output = ExecutorAdmission>>(
         "allow_show_password": allow_show_password,
     });
     let answer = challenge_answer(ctx, req, &challenge, &request.key, &request.agent)?;
-    if tx.commit().await.is_err() {
-        return Ok(flow_executor::unavailable());
-    }
-    Ok(answer)
+    flow_executor::commit(tx, answer).await
 }
 
 #[cfg(test)]
@@ -625,17 +610,7 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
         return Err(Decline("password verification outcome"));
     }
 
-    match throttle.await {
-        ExecutorAdmission::Allowed => {}
-        ExecutorAdmission::Throttled => {
-            tx.rollback().await.map_err(flow_plan::db)?;
-            return Err(Decline("executor throttle admission"));
-        }
-        ExecutorAdmission::Unavailable => {
-            let _ = tx.rollback().await;
-            return Ok(flow_executor::unavailable());
-        }
-    }
+    let mut tx = flow_executor::admit(tx, throttle).await?;
     let written = async {
         let current = session_data(&mut tx, ctx, &request, true).await?;
         if current != expected {
@@ -665,9 +640,8 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
         save_session(&mut tx, ctx, &request.key, data).await
     }
     .await;
-    if written.is_err() {
-        let _ = tx.rollback().await;
-        return Ok(flow_executor::unavailable());
+    if let Err(reason) = written {
+        return flow_executor::abandon(tx, reason).await;
     }
     let mut answer = drf::raw_json(302, String::new(), "GET, POST, HEAD, OPTIONS");
     for (name, value) in &mut answer.headers {
@@ -683,11 +657,7 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
     if flow_executor::add_session_cookie(ctx, req, &mut answer, &request.key, &request.agent, true)
         .is_err()
     {
-        let _ = tx.rollback().await;
-        return Ok(flow_executor::unavailable());
+        return flow_executor::abandon(tx, Decline("password session cookie")).await;
     }
-    if tx.commit().await.is_err() {
-        return Ok(flow_executor::unavailable());
-    }
-    Ok(answer)
+    flow_executor::commit(tx, answer).await
 }

@@ -139,23 +139,96 @@ pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Result<Option<Str
     Ok(found)
 }
 
-/// `request.LANGUAGE_CODE` must be `en`: no language cookie, and every
-/// `Accept-Language` tag is one that resolves to `en` (`en-gb` and other
-/// variants have their own `Content-Language`).
-fn english(headers: &HeaderMap) -> bool {
+/// A `request.LANGUAGE_CODE` this crate answers in.
+///
+/// authentik ships no Indonesian catalog, so for `id` only the messages of
+/// Django and DRF are translated: most answers are the English ones with
+/// another `Content-Language` (see `localize`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Language {
+    English,
+    Indonesian,
+}
+
+/// Every other language `get_supported_language_variant` finds in the
+/// 2026.2.7 image (`LANGUAGES` with a Django or authentik catalog), and
+/// `zh`, whose fallbacks are special.
+const OTHER_LANGUAGES: &[&str] = &[
+    "af", "ar", "ar-dz", "ast", "az", "bg", "be", "bn", "br", "bs", "ca", "ckb", "cs", "cy", "da",
+    "de", "dsb", "el", "en-au", "en-gb", "eo", "es", "es-ar", "es-co", "es-mx", "es-ni", "es-ve",
+    "et", "eu", "fa", "fi", "fr", "fy", "ga", "gd", "gl", "he", "hi", "hr", "hsb", "hu", "hy",
+    "ia", "ig", "io", "is", "it", "ja", "ka", "kab", "kk", "km", "kn", "ko", "ky", "lb", "lt",
+    "lv", "mk", "ml", "mn", "mr", "ms", "my", "nb", "ne", "nl", "nn", "os", "pa", "pl", "pt",
+    "pt-br", "ro", "ru", "sk", "sl", "sq", "sr", "sr-latn", "sv", "sw", "ta", "te", "tg", "th",
+    "tk", "tr", "tt", "udm", "ug", "uk", "ur", "uz", "vi", "zh",
+];
+
+/// One `Accept-Language` item: the lowercase tag and its priority in
+/// thousandths, or `None` for a shape left to Django's parser.
+fn accepted(item: &str) -> Option<(String, u16)> {
+    let (tag, priority) = match item.split_once(';') {
+        None => (item.trim(), 1000),
+        Some((tag, q)) => {
+            let q = q.trim().strip_prefix("q=")?;
+            let (whole, fraction) = q.split_once('.').unwrap_or((q, ""));
+            if fraction.len() > 3 || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let thousandths: u16 = format!("{fraction:0<3}").parse().ok()?;
+            let priority = match whole {
+                "0" => thousandths,
+                "1" if thousandths == 0 => 1000,
+                _ => return None,
+            };
+            (tag.trim(), priority)
+        }
+    };
+    let part = |part: &str| {
+        (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+    };
+    let alphabetic = |first: &str| first.bytes().all(|b| b.is_ascii_alphabetic());
+    let shaped =
+        tag == "*" || (tag.split('-').all(part) && tag.split('-').next().is_some_and(alphabetic));
+    shaped.then(|| (tag.to_ascii_lowercase(), priority))
+}
+
+/// `get_language_from_request`: the first tag, by priority, with a
+/// supported variant. `None` for a language this crate does not answer in,
+/// the language cookie, or a header left to Django.
+pub(crate) fn language(headers: &HeaderMap) -> Option<Language> {
     if has_cookie(headers, "authentik_language") {
-        return false;
+        return None;
     }
-    headers
-        .get_all(header::ACCEPT_LANGUAGE)
-        .iter()
-        .all(|value| match value.to_str() {
-            Ok(value) => value.split(',').all(|item| {
-                let tag = item.split(';').next().unwrap_or_default().trim();
-                tag.is_empty() || matches!(tag.to_ascii_lowercase().as_str(), "en" | "en-us" | "*")
-            }),
-            Err(_) => false,
-        })
+    let mut values = headers.get_all(header::ACCEPT_LANGUAGE).iter();
+    let value = match (values.next(), values.next()) {
+        (None, _) => return Some(Language::English),
+        (Some(value), None) => value.to_str().ok()?,
+        _ => return None,
+    };
+    if value.is_empty() {
+        return Some(Language::English);
+    }
+    if value.len() > 500 {
+        return None;
+    }
+    let mut tags = value.split(',').map(accepted).collect::<Option<Vec<_>>>()?;
+    tags.sort_by_key(|(_, priority)| std::cmp::Reverse(*priority));
+    for (tag, _) in &tags {
+        if tag == "*" {
+            break;
+        }
+        // `fr-ca-x`, then `fr-ca`, then `fr`.
+        let mut code = Some(tag.as_str());
+        while let Some(candidate) = code {
+            match candidate {
+                "en" => return Some(Language::English),
+                "id" => return Some(Language::Indonesian),
+                other if OTHER_LANGUAGES.contains(&other) => return None,
+                other => code = other.rsplit_once('-').map(|(shorter, _)| shorter),
+            }
+        }
+    }
+    Some(Language::English)
 }
 
 /// DRF's `DefaultContentNegotiation` with authentik's single
@@ -189,7 +262,8 @@ fn accepts_json(headers: &HeaderMap) -> bool {
 
 /// The middleware checks of a plain Django view (no DRF negotiation): an
 /// invalid `authentik_csrf` cookie, which `CsrfViewMiddleware` replaces
-/// with a new random one on the response, and a language other than `en`.
+/// with a new random one on the response, and a language this crate does
+/// not answer in.
 ///
 /// # Errors
 ///
@@ -199,8 +273,8 @@ pub(crate) fn admit_page(req: &ApiRequest<'_>) -> Result<(), Decline> {
     if ak_auth::csrf::process_request(csrf.as_deref()).needs_update && csrf.is_some() {
         return Err(Decline("invalid csrf cookie"));
     }
-    if !english(req.headers) {
-        return Err(Decline("language other than en"));
+    if language(req.headers).is_none() {
+        return Err(Decline("language other than en or id"));
     }
     Ok(())
 }
@@ -513,16 +587,49 @@ mod tests {
             header::ACCEPT,
             "application/json; indent=4"
         )])));
-        assert!(english(&map(&[(
-            header::ACCEPT_LANGUAGE,
-            "en-US,en;q=0.9"
-        )])));
-        assert!(!english(&map(&[(header::ACCEPT_LANGUAGE, "en-GB")])));
-        assert!(!english(&map(&[(header::COOKIE, "authentik_language=en")])));
         assert!(has_cookie(
             &map(&[(header::COOKIE, "a=1; authentik_session=x")]),
             "authentik_session"
         ));
+    }
+
+    /// `get_language_from_request` in the 2026.2.7 image for each header.
+    #[test]
+    fn language_matches_django() {
+        use super::Language::{English, Indonesian};
+        for (value, expected) in [
+            ("en-US,en;q=0.9", Some(English)),
+            ("id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7", Some(Indonesian)),
+            ("en-US,en;q=0.9,id;q=0.8", Some(English)),
+            ("jv,en", Some(English)),
+            ("*", Some(English)),
+            ("id", Some(Indonesian)),
+            ("xx", Some(English)),
+            ("id;q=0,en", Some(English)),
+            ("en;q=0.5,id", Some(Indonesian)),
+            ("jv;q=1.0, id-ID;q=0.4", Some(Indonesian)),
+            ("en-US;q=0.8,*;q=0.9", Some(English)),
+            ("en-ID,en;q=0.5", Some(English)),
+            ("in", Some(English)),
+            // Other languages, and headers Django's own parser decides.
+            ("en-GB", None),
+            ("de,en;q=0.5", None),
+            ("zh-TW,en", None),
+            ("id_ID", None),
+            ("en;q=2", None),
+            ("en,", None),
+        ] {
+            assert_eq!(
+                language(&map(&[(header::ACCEPT_LANGUAGE, value)])),
+                expected,
+                "{value}"
+            );
+        }
+        assert_eq!(language(&map(&[])), Some(English));
+        assert_eq!(
+            language(&map(&[(header::COOKIE, "authentik_language=en")])),
+            None
+        );
     }
 
     #[test]

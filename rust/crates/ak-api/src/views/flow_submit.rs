@@ -133,17 +133,7 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
     // Eligibility reads let unsupported requests reach Django without a second
     // charge. No session/account row is locked or changed before admission.
     let user_id = flow_pending_user::eligible(&mut tx, input.uid_field).await?;
-    match throttle.await {
-        ExecutorAdmission::Allowed => {}
-        ExecutorAdmission::Throttled => {
-            tx.rollback().await.map_err(flow_plan::db)?;
-            return Err(Decline("executor throttle admission"));
-        }
-        ExecutorAdmission::Unavailable => {
-            let _ = tx.rollback().await;
-            return Ok(flow_executor::unavailable());
-        }
-    }
+    let mut tx = flow_executor::admit(tx, throttle).await?;
     let advanced = async {
         let current: Vec<u8> = sqlx::query_scalar(
             "SELECT session_data FROM authentik_core_session WHERE session_key = $1
@@ -184,10 +174,8 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
         Ok(())
     }
     .await;
-    if advanced.is_err() {
-        // A later state change cannot replay a request already counted by Django.
-        let _ = tx.rollback().await;
-        return Ok(flow_executor::unavailable());
+    if let Err(reason) = advanced {
+        return flow_executor::abandon(tx, reason).await;
     }
     let mut answer = drf::raw_json(302, String::new(), "GET, POST, HEAD, OPTIONS");
     for (name, value) in &mut answer.headers {
@@ -201,11 +189,7 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
         .headers
         .push(("location", format!("{}?{}", req.path, req.query)));
     if flow_executor::add_session_cookie(ctx, req, &mut answer, &key, &agent, true).is_err() {
-        let _ = tx.rollback().await;
-        return Ok(flow_executor::unavailable());
+        return flow_executor::abandon(tx, Decline("identification session cookie")).await;
     }
-    if tx.commit().await.is_err() {
-        return Ok(flow_executor::unavailable());
-    }
-    Ok(answer)
+    flow_executor::commit(tx, answer).await
 }

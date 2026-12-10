@@ -330,8 +330,48 @@ pub fn handles(method: &str, path: &str) -> bool {
     }
 }
 
+/// Whether an Indonesian request may be answered: a read without
+/// translated names, or a view whose messages Django does not translate.
+fn localizable(req: &ApiRequest<'_>) -> bool {
+    // Permissions are listed with their models' names ("user", "pengguna").
+    let names_models = req.path.starts_with("/api/v3/rbac/permissions/");
+    (req.method == "GET" && !names_models)
+        || req.path.starts_with("/application/o/")
+        || is_initial_flow_executor_path(req.path)
+}
+
+/// `LocaleMiddleware` for an outcome written in English. Successful answers
+/// carry no message Django or DRF translates to Indonesian; their error
+/// messages do, so Django answers those.
+fn localize(req: &ApiRequest<'_>, mut outcome: Outcome) -> Outcome {
+    if drf::language(req.headers) != Some(drf::Language::Indonesian) {
+        return outcome;
+    }
+    if let Outcome::Serve { route, answer } = &mut outcome {
+        // The session middleware's logout is already written; it has no body.
+        let untranslated = req.path.starts_with("/application/o/") || *route == "session_logout";
+        // 503: a lost commit, which must not run again.
+        if answer.status >= 400 && answer.status != 503 && !untranslated {
+            return Outcome::Decline(Decline("translated error"));
+        }
+        for (name, value) in &mut answer.headers {
+            if *name == "content-language" {
+                "id".clone_into(value);
+            }
+        }
+    }
+    outcome
+}
+
 /// Answer `GET path?query` as Django would, or decline.
 pub async fn serve(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
+    if !localizable(req) && drf::language(req.headers) == Some(drf::Language::Indonesian) {
+        return Outcome::Decline(Decline("translated view"));
+    }
+    localize(req, serve_localized(ctx, req).await)
+}
+
+async fn serve_localized(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
     let mut outcome = if req.path == views::flow_logout::PATH {
         serve_invalidation(ctx, req).await
     } else if req.path == views::oauth2_authorize::PATH {
@@ -385,7 +425,7 @@ pub async fn serve_initial_flow_executor<F: Future<Output = ExecutorAdmission>>(
         return Outcome::Decline(reason);
     }
     let answer = match req.method {
-        "GET" if req.headers.contains_key(http::header::COOKIE) => {
+        "GET" if drf::has_session_cookie(req.headers) => {
             Box::pin(views::flow_password::get(ctx, req, &query, throttle)).await
         }
         "GET" => {
@@ -407,10 +447,13 @@ pub async fn serve_initial_flow_executor<F: Future<Output = ExecutorAdmission>>(
                     value.clone_from(&req.request_id);
                 }
             }
-            Outcome::Serve {
-                route: "flow_executor",
-                answer,
-            }
+            localize(
+                req,
+                Outcome::Serve {
+                    route: "flow_executor",
+                    answer,
+                },
+            )
         }
         Err(reason) => Outcome::Decline(reason),
     }

@@ -11,7 +11,9 @@
 #                 Release with the CHANGELOG section. Production follows these.
 #
 # The three-stack differential gate (scripts/full-gate.sh) needs the
-# reference snapshot and is run before a merge to main, not here.
+# reference snapshot, so it runs outside CI. It records the tree it passed on
+# in gate/passed.json, and a release tag on any other code fails here:
+# production follows release tags automatically.
 name: ci
 
 on:
@@ -40,6 +42,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: The full gate passed on this code
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          passed="$(jq -r .tree gate/passed.json)"
+          tagged="$(scripts/gate-tree.sh HEAD)"
+          if [[ "$passed" != "$tagged" ]]; then
+            echo "::error::gate/passed.json is for $passed, this tag has $tagged. Run scripts/full-gate.sh and commit gate/passed.json."
+            exit 1
+          fi
       - uses: docker/setup-buildx-action@v3
       # The exact candidate build environment: the reference image's Python
       # (pyo3) and the aws-lc FIPS toolchain.

@@ -105,6 +105,18 @@ pub(super) struct Plan {
 }
 
 impl Plan {
+    /// Whether the planner cache entry is this plan. Django shares objects
+    /// its pickle memoizes and orders `_state` otherwise, so the values are
+    /// compared, not the bytes.
+    pub(super) fn is_cached_as(&self, encoded: &str) -> bool {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        let own = ak_pickle::write::dumps(&self.pickle(0, Vec::new()));
+        let Ok(cached) = STANDARD.decode(encoded) else {
+            return false;
+        };
+        cached == own || same_values(&cached, &own)
+    }
+
     pub(super) fn pickle(&self, start: usize, context: Vec<(Obj, Obj)>) -> Obj {
         Obj::NewObj {
             cls: Box::new(Obj::global("authentik.flows.planner", "FlowPlan")),
@@ -129,6 +141,71 @@ impl Plan {
             ]))),
         }
     }
+}
+
+/// How deep a plan of bindings and markers nests, with room to spare: a
+/// deeper value (a cycle through a cached relation) is no plan of ours.
+const PLAN_DEPTH: usize = 24;
+
+/// A pickled value as text, without the models' `_state` (the database
+/// alias and cached relations) and with dicts ordered by key.
+fn canonical(value: &ak_pickle::Value, depth: usize) -> Option<String> {
+    use ak_pickle::Value as P;
+    let depth = depth.checked_sub(1)?;
+    let list = |items: &[P]| -> Option<String> {
+        let items: Option<Vec<_>> = items.iter().map(|item| canonical(item, depth)).collect();
+        Some(format!("[{}]", items?.join(",")))
+    };
+    let dict = |items: &[(P, P)]| -> Option<String> {
+        let mut entries = items
+            .iter()
+            .filter(|(key, _)| key.as_str() != Some("_state"))
+            .map(|(key, item)| {
+                Some(format!(
+                    "{}:{}",
+                    canonical(key, depth)?,
+                    canonical(item, depth)?
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        entries.sort();
+        Some(format!("{{{}}}", entries.join(",")))
+    };
+    let optional = |value: Option<&P>| value.map_or(Some(String::new()), |v| canonical(v, depth));
+    Some(match value {
+        P::None => "None".to_owned(),
+        P::Bool(b) => b.to_string(),
+        P::Int(i) => i.to_string(),
+        // A UUID's 128 bits can exceed `i128`.
+        P::BigInt(bytes) => format!("{bytes:?}"),
+        P::Str(s) => format!("{s:?}"),
+        P::Tuple(items) => list(items)?,
+        P::List(items) => list(&items.borrow())?,
+        P::Dict(items) => dict(&items.borrow())?,
+        P::Global { module, name } => format!("{module}.{name}"),
+        P::Object(object) => {
+            let object = object.borrow();
+            format!(
+                "{:?} {}({})({}) {} {}{}",
+                object.construct,
+                canonical(&object.callable, depth)?,
+                canonical(&object.args, depth)?,
+                optional(object.kwargs.as_ref())?,
+                optional(object.state.as_ref())?,
+                list(&object.list_items)?,
+                dict(&object.dict_items)?,
+            )
+        }
+        // No plan field holds these.
+        P::Float(_) | P::Bytes(_) | P::ByteArray(_) | P::Set(_) | P::FrozenSet(_) => {
+            return None;
+        }
+    })
+}
+
+fn same_values(left: &[u8], right: &[u8]) -> bool {
+    let text = |data: &[u8]| canonical(&*ak_pickle::loads(data).ok()?, PLAN_DEPTH);
+    matches!((text(left), text(right)), (Some(left), Some(right)) if left == right)
 }
 
 /// The stored plan and the initial stage. Later stage policies are evaluated by Django.
@@ -229,4 +306,27 @@ pub(super) async fn build_expecting(
 
 pub(super) fn db(_: sqlx::Error) -> Decline {
     Decline("flow executor database")
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    /// The planner cache entry each implementation wrote for one flow.
+    #[test]
+    fn a_plan_django_cached_equals_the_one_rust_caches() {
+        let decode = |text: &str| STANDARD.decode(text.trim()).expect("base64");
+        let django = decode(include_str!("testdata/planner_cache_django.b64"));
+        let rust = decode(include_str!("testdata/planner_cache_rust.b64"));
+        assert_ne!(django, rust);
+        assert!(super::same_values(&django, &rust));
+        // Another order on the last stage binding is another plan.
+        let mut changed = rust;
+        let order = changed
+            .windows(2)
+            .rposition(|bytes| bytes == [b'K', 100])
+            .expect("BININT1 100");
+        changed[order + 1] = 99;
+        assert!(!super::same_values(&django, &changed));
+    }
 }

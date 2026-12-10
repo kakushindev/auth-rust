@@ -4,8 +4,11 @@
 # host's Docker lock (~/.cache/ak-docker-lock) for the whole run.
 #
 # Usage: scripts/full-gate.sh REPORT_DIR
-# Needs rust/.cand/authentik (the candidate binary) and the host-built
-# rust/target/debug/ak-schema-guard. Exits non-zero if any group fails.
+# Builds the candidate binary from the working tree and needs the host-built
+# rust/target/debug/ak-schema-guard. Exits non-zero if any group fails. When
+# all pass it writes gate/passed.json: commit it with the tested code, because
+# CI refuses a release tag whose rust/ and candidate/ differ from it.
+# With CAND_BINARY set, that binary is tested and nothing is recorded.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 out="${1:?usage: full-gate.sh REPORT_DIR}"
@@ -23,8 +26,19 @@ cleanup() {
 trap 'cleanup; rm -rf "$lock"' EXIT
 (cd reference && docker compose --env-file .env up -d --wait postgresql >/dev/null)
 
-export CAND_BINARY="${CAND_BINARY:-$PWD/rust/.cand/authentik}"
-export CANDIDATE_IMAGE="${CANDIDATE_IMAGE:-authentik-rs-candidate:2026.2.7}"
+# The binary is mounted over the stock image's /bin/authentik.
+export CANDIDATE_IMAGE="${CANDIDATE_IMAGE:-ghcr.io/goauthentik/server:2026.2.7}"
+tree=""
+if [[ -z "${CAND_BINARY:-}" ]]; then
+  toolchain="${TOOLCHAIN_IMAGE:-authentik-rs-toolchain:2026.2.7}"
+  tree="$(scripts/gate-tree.sh)"
+  docker run --rm -v "$PWD/rust:/build" -v ak-rs-cargo-registry:/root/.cargo/registry \
+    -v ak-rs-target:/target -v "$out:/out" -e CARGO_TARGET_DIR=/target -w /build \
+    --entrypoint sh "$toolchain" -c 'cargo build --package authentik --no-default-features \
+      --features core --locked && cp /target/debug/authentik /out/authentik' \
+    > "$out/build.log" 2>&1 || { echo "[gate] build FAIL ($out/build.log)"; exit 1; }
+  export CAND_BINARY="$out/authentik"
+fi
 export API_SCHEMA_GUARD="${API_SCHEMA_GUARD:-$PWD/rust/target/debug/ak-schema-guard}"
 export API_JOBS="${API_JOBS:-6}"
 status=0
@@ -45,4 +59,30 @@ group flows API_SUITES="executor invalidation authorize" EXECUTOR_REQUIRE_RUST=1
   INVALIDATION_REQUIRE_RUST=1 AUTHORIZE_REQUIRE_RUST=1
 group identification API_SUITES=executor EXECUTOR_IDENTIFICATION=1
 group worker API_SUITES=worker WORKER_REQUIRE_RUST=1
+if [[ $status == 0 && -n "$tree" ]]; then
+  if [[ "$(scripts/gate-tree.sh)" != "$tree" ]]; then
+    echo "[gate] PASS, but rust/ or candidate/ changed meanwhile: not recorded"
+    exit 1
+  fi
+  mkdir -p gate
+  python3 -I - "$tree" "$out" > gate/passed.json <<'PY'
+import datetime, json, pathlib, sys
+
+tree, out = sys.argv[1], pathlib.Path(sys.argv[2])
+suites = {}
+for log in sorted(out.glob("*/run.log")):
+    for line in log.read_text(errors="replace").splitlines():
+        if line.startswith('{"cases"'):
+            summary = json.loads(line)
+            name = "reads" if "reference_status_histogram" in summary else "writes"
+            suites[name] = {"cases": summary["cases"], **summary["buckets"]}
+print(json.dumps({
+    "tree": tree,
+    "passed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    "groups": sorted(log.parent.name for log in out.glob("*/run.log")),
+    "suites": suites,
+}, indent=2))
+PY
+  echo "[gate] recorded $tree in gate/passed.json"
+fi
 exit $status

@@ -13,9 +13,19 @@ FLOW_SLUG = "default-authentication-flow"
 DESTINATION = "/"
 FLOW_URL = f"/api/v3/flows/executor/{FLOW_SLUG}/?" + urlencode({"query": urlencode({"next": DESTINATION})})
 STACKS = {"ref": "API_REF_HTTP", "ref2": "API_REF2_HTTP", "cand": "API_CAND_HTTP"}
-STEPS = ("identification GET", "identification POST", "password GET", "password POST", "validation GET", "login GET")
+STEPS = ("identification GET", "identification POST", "password GET", "password POST", "validation GET", "login GET", "logout GET")
 FIXTURE_PASSWORD = "m8-test-password"
 USER_AGENT = "authentik-executor-fixture"
+# One browser signs in three times. Production logins look like the second:
+# a warm planner cache, the cookies of an earlier login, a public address
+# with GeoIP data and an Indonesian browser.
+SCENARIOS = (
+    ("first login, cold planner cache", {"X-Forwarded-For": "192.0.2.9"}, None),
+    ("returning browser, public address, Indonesian",
+     {"X-Forwarded-For": "8.8.8.8", "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7"}, True),
+    ("device cookie with a bad signature, a plan Django cached",
+     {"X-Forwarded-For": "1.1.1.1", "Accept-Language": "en-US,en;q=0.9,id;q=0.8"}, False),
+)
 BLUEPRINT_STAGES = [
     (10, "authentik_stages_identification.IdentificationStage", "ReevaluateMarker"),
     (20, "authentik_stages_password.PasswordStage", "ReevaluateMarker"),
@@ -149,7 +159,13 @@ def django_inspect_login():
             "stored_equal": [stored.action, stored.context, stored.user] == [event.action, event.context, event.user],
         },
         "last_login_recent": user.last_login is not None and now() - user.last_login < timedelta(minutes=5),
-        "reputation": list(Reputation.objects.filter(identifier=username, ip=row.last_ip).values_list("score", flat=True)),
+        "reputation": list(Reputation.objects.filter(identifier=username, ip=row.last_ip).values(
+            "score", "ip_geo_data", "ip_asn_data", "expiring")),
+        "reputation_dates": [
+            [now() - score.updated < timedelta(minutes=5),
+             abs(score.expires - now() - timedelta(days=1)) < timedelta(minutes=5)]
+            for score in Reputation.objects.filter(identifier=username, ip=row.last_ip)
+        ],
         "login_events": Event.objects.filter(action="login", user__username=username,
                                              context__http_request__user_agent=agent).count(),
     }
@@ -204,7 +220,7 @@ def inspect_session(stack, container, session_id):
     return json.loads(lines[0])
 
 
-def whoami(port, session_cookie):
+def whoami(port, session_cookie, extra_headers):
     """`GET /api/v3/core/users/me/` with the logged-in session."""
     import http.client
 
@@ -212,7 +228,7 @@ def whoami(port, session_cookie):
     try:
         connection.request("GET", "/api/v3/core/users/me/", headers={
             "Host": "authentik.test", "User-Agent": USER_AGENT, "X-Forwarded-For": "192.0.2.9",
-            "Accept": "application/json", "Cookie": f"authentik_session={session_cookie}",
+            "Accept": "application/json", "Cookie": f"authentik_session={session_cookie}", **extra_headers,
         })
         response = connection.getresponse()
         body = json.loads(response.read() or b"null")
@@ -238,10 +254,35 @@ def exercise(stack, port, probe, request_challenge, session_key):
     container = fixture_container(stack, port)
     warm_avatar(stack, container)
     assert probe(stack, "prepare")["cache_empty"], f"{stack} executor started with cached planner state"
+    jar = {}
+    runs = []
+    for logins, (_, headers, known_device) in enumerate(SCENARIOS, start=1):
+        if known_device is False:
+            unsigned, _, signature = jar["authentik_device"].rpartition(".")
+            # Django answers en-GB on every stack, so it caches this plan.
+            assert probe(stack, "prepare")["cache_empty"]
+            primed, _ = request_challenge(port, DESTINATION, extra_headers={**headers, "Accept-Language": "en-GB"})
+            assert primed["rust"] is None and primed["status"] == 200, f"{stack} Django did not cache the plan"
+            jar["authentik_device"] = f"{unsigned}.{'B' if signature[0] == 'A' else 'A'}{signature[1:]}"
+
+        def request(port, destination, cookie, submission=None, *, headers=headers, **options):
+            return request_challenge(port, destination, cookie, submission=submission,
+                                     extra_headers=headers, cookies=jar, **options)
+
+        steps, routes = sign_in(stack, port, container, request, session_key, headers, logins)
+        context = steps[STEPS[5]]["state"]["event"]["context"]
+        if known_device is not None:
+            assert context["auth_method_args"] == {"known_device": known_device}, f"{stack} known device flag"
+            assert context.get("asn"), f"{stack} login event has no GeoIP context"
+        runs.append((steps, routes))
+    return runs
+
+
+def sign_in(stack, port, container, request_challenge, session_key, headers, logins):
     steps = {}
     routes = {}
     cookie = key = None
-    for step, method in zip(STEPS, ("GET", "POST", "GET", "POST", "GET", "GET"), strict=True):
+    for step, method in zip(STEPS, ("GET", "POST", "GET", "POST", "GET", "GET"), strict=False):
         submission = None
         if step == STEPS[1]:
             submission = {"component": "ak-stage-identification", "uid_field": FIXTURE_USER["username"]}
@@ -261,13 +302,20 @@ def exercise(stack, port, probe, request_challenge, session_key):
             state = inspect_login(stack, container, key, current_key)
             assert not state["old_session_exists"] and state["authenticated_session"], f"{stack} login session rows"
             assert state["history"] == [[10, 20, 30, 100], [20, 30, 100], [30, 100], [100]], f"{stack} login history"
-            assert state["last_login_recent"] and state["login_events"] == 1, f"{stack} login side effects"
+            assert state["last_login_recent"] and state["login_events"] == logins, f"{stack} login side effects"
             assert [name for name, _ in response["set_cookies"]] == [
                 "authentik_device", "authentik_csrf", "authentik_session"], f"{stack} login cookies"
-            state["me"] = whoami(port, cookie)
+            state["me"] = whoami(port, cookie, headers)
             assert state["me"] == [200, FIXTURE_USER["username"], False], f"{stack} login session is not usable"
             steps[step] = {"response": response, "state": state}
-            routes[step] = routes.get(step)
+            # The session ends in the default invalidation flow, whose plan is
+            # cached from the second login on.
+            response, ended = request_challenge(port, DESTINATION, cookie, flow_slug="default-invalidation-flow")
+            routes[STEPS[6]] = response.pop("rust")
+            assert response["status"] == 200 and not ended, f"{stack} logout kept the session cookie"
+            me = whoami(port, cookie, headers)
+            assert me[0] == 403, f"{stack} session works after the logout"
+            steps[STEPS[6]] = {"response": response, "state": {"me": me}}
             continue
         if key is None:
             key = current_key
@@ -343,26 +391,29 @@ def compare_identification_submit(report, probe, request_challenge, session_key,
     """Append a case to the differential report and return whether all stacks agree."""
     runs = {stack: exercise(stack, int(os.environ[port]), probe, request_challenge, session_key)
             for stack, port in STACKS.items()}
-    ref, ref2, cand = (runs[stack][0] for stack in STACKS)
-    differences = {
-        label: [f"{step} / {field}" for step in STEPS for field in ("response", "state")
-                if left[step][field] != right[step][field]]
-        for label, left, right in (("ref vs ref2", ref, ref2), ("cand vs ref", cand, ref), ("cand vs ref2", cand, ref2))
-    }
-    candidate_routes = runs["cand"][1]
-    route_matches = list(candidate_routes.values()) == ["flow_executor"] * len(STEPS)
-    password_states = {stack: steps[STEPS[2]]["state"] for stack, (steps, _) in runs.items()}
-    report["cases"].append({
-        "case": "identification and a correct password",
-        "references_equal": not differences["ref vs ref2"],
-        "candidate_equal": not (differences["cand vs ref"] or differences["cand vs ref2"]),
-        "candidate_rust_routes": candidate_routes,
-        "native_identification_required": require_rust,
-        "native_identification_routes": route_matches,
-        "password_initial_score": {
-            stack: {"session": state["plan"]["initial_score"], "db_aggregate": state["reputation_total"]}
-            for stack, state in password_states.items()
-        },
-        "differences": differences,
-    })
-    return not any(differences.values()) and (route_matches or not require_rust)
+    valid = True
+    for index, (name, _, _) in enumerate(SCENARIOS):
+        ref, ref2, cand = (runs[stack][index][0] for stack in STACKS)
+        differences = {
+            label: [f"{step} / {field}" for step in STEPS for field in ("response", "state")
+                    if left[step][field] != right[step][field]]
+            for label, left, right in (("ref vs ref2", ref, ref2), ("cand vs ref", cand, ref), ("cand vs ref2", cand, ref2))
+        }
+        candidate_routes = runs["cand"][index][1]
+        route_matches = list(candidate_routes.values()) == ["flow_executor"] * 6 + ["flow_invalidation"]
+        password_states = {stack: steps[STEPS[2]]["state"] for stack, steps in (("ref", ref), ("ref2", ref2), ("cand", cand))}
+        report["cases"].append({
+            "case": name,
+            "references_equal": not differences["ref vs ref2"],
+            "candidate_equal": not (differences["cand vs ref"] or differences["cand vs ref2"]),
+            "candidate_rust_routes": candidate_routes,
+            "native_identification_required": require_rust,
+            "native_identification_routes": route_matches,
+            "password_initial_score": {
+                stack: {"session": state["plan"]["initial_score"], "db_aggregate": state["reputation_total"]}
+                for stack, state in password_states.items()
+            },
+            "differences": differences,
+        })
+        valid &= not any(differences.values()) and (route_matches or not require_rust)
+    return valid

@@ -7,6 +7,31 @@ version it is compatible with; the database schema is that version's.
 
 ## [Unreleased]
 
+### Fixed
+
+- A login step no longer answers 503 when Django is slow or a lock is busy:
+  the step is rolled back and Django serves the request. Only a commit whose
+  outcome is unknown still answers 503, because it must not run twice.
+- Logins, logouts and authorizations are served natively in more real cases:
+  clients with GeoIP data, browsers that carry the known-device and CSRF
+  cookies of an earlier login, and planner caches that are warm, including
+  entries Django wrote.
+
+### Added
+
+- PKCE (`code_challenge`, `S256` and `plain`) on the native `authorize`.
+- Language negotiation like Django's: requests that resolve to Indonesian are
+  served natively, with their translated error messages left to Django, and
+  an unsupported or lower-priority language no longer forces the fallback.
+- Release tags are published only for code the full differential gate passed
+  (`gate/passed.json`).
+
+### Changed
+
+- Documented since 0.1.0: authorization codes and refresh tokens are consumed
+  under a lock. Parallel requests with one grant get one token set, where
+  authentik issues one to each (RFC 6749 §4.1.2).
+
 ## [0.1.0] - 2026-12-10
 
 First public release: the hybrid server that goes to production as a canary

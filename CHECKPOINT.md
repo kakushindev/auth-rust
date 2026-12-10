@@ -6,6 +6,23 @@ Durable resume point for the authentik → Rust rewrite.
 
 Resume on `main` after merging P3 Batch 58 (`claude/p3-oauth2-authorize-73bfa8`, native silent OAuth2 `authorize`) and P5 (`claude/p5-worker-actors-8ddc29`, `authentik native-worker`) onto the gated `022fb6c`. The combined gate result is recorded under "Merge gate" below. Only one three-stack differential or heavy toolchain build may run on the host at a time (7.7 GiB): take the atomic lock `mkdir ~/.cache/ak-docker-lock`, release it with `rm -rf`.
 
+### Batch 59 — the native flows under production conditions, 2026-12-10
+
+A review of `v0.1.0` found that the native login almost never ran outside the fixtures, and could answer 503. Fixed on `main`, **not released**: production stays on `0.1.0` until a new tag.
+
+- **No more 503 from a login step.** `flow_executor::{admit, abandon, commit}` replace every `unavailable()`: when the throttle probe has no answer within 250 ms, a lock is busy or a write fails, the step rolls back and Django serves the request (its throttle may be debited twice). Only a commit whose outcome is unknown (connection lost) still answers 503, since that request must not run again.
+- **Language.** `drf::language` is Django's `get_language_from_request` over the image's supported list. `en` and `id` are served; other languages decline. authentik has no Indonesian catalog, so for `id` only Django's and DRF's messages change: `localize` sets `Content-Language`, and answers with an error status decline (except OAuth2 views, whose texts are not translated). `rbac/permissions` declines for `id`, because it lists model names (`user` is `pengguna`).
+- **Login with GeoIP data** (the stock image bundles GeoLite2, so this is every public client): the event context, its pickle in the session (floats) and the reputation row carry city and ASN.
+- **Returning browsers**: the known-device cookie is verified (`is_known_device_token`), an existing CSRF cookie is rotated, and the first GET accepts any cookie but a session one.
+- **Warm planner cache**: served without the planner lock when the cached plan equals the current one. `Plan::is_cached_as` compares values, because Django's pickle of the same plan has other bytes (shared objects, `_state` order; vectors in `views/testdata/`). Also used by the logout.
+- **PKCE** on the native `authorize` (`S256`, `plain`, default `plain`).
+- **Release guard**: `scripts/full-gate.sh` builds the candidate itself and records the hash of `rust/` and `candidate/` in `gate/passed.json`; `ci.yml` refuses a `v*` tag on other code.
+- Harness: the read suite runs every case with an Indonesian `Accept-Language`; the identification suite signs in and out three times (cold; returning Indonesian browser on 8.8.8.8 with a warm cache; a forged device cookie with a plan Django cached); the executor suite freezes gunicorn for 1.5 s and requires a 200; authorize has two PKCE cases.
+- **VERIFIED FULL GATE** on this tree (`gate/passed.json`, reports in `rust/target/m8-jobs/gate-reality`): reads 19,786 equal + 8 nondeterministic of 19,794 (all 8 served by Django); writes 544 equal + 5 nondeterministic of 549; 0 different. Executor, invalidation and authorize PASS with Rust required; all 21 steps of the three sign-ins and sign-outs native and equal; worker PASS over 6,628 tasks; schema guards clean. Strict Clippy on every crate of the CI list, 62 ak-api unit tests.
+- Known limits: in a mixed canary a login whose steps alternate between stock and Gapura pods falls back to Django from the first foreign step, because a step only continues the exact session a Rust step wrote. The brand's `settings.locale` can translate error texts for requests without a session; not reproduced. `reputation.expiry` is taken as its default, 86,400 s.
+- Open for the owner: the public image contains `authentik/enterprise/` (its license forbids redistribution without a subscription); rotating the secrets still present in the infra repository's history.
+- Next action, towards 100 % Rust (P3): the cold planner cache for `authorize` and `prompt=consent`; a wrong password (failure event, reputation, the challenge's error); MFA challenges (TOTP, static, WebAuthn); login steps that continue a session Django wrote, so mixed pods stay native.
+
 ### Gapura 0.1.0 and the production canary (R7), 2026-12-10
 
 - Owner: name the application Gapura, make it open source, tag versions, deploy. Added `LICENSE` (MIT, keeps authentik's notice), `CHANGELOG.md`, `docs/RELEASING.md`, a public README; the workflow is now `.github/workflows/ci.yml` and pushes `ghcr.io/kakushindev/gapura` (`main-<n>` on main; `X.Y.Z`, `X.Y`, `latest` and a GitHub Release on `vX.Y.Z`).

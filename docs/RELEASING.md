@@ -17,6 +17,9 @@ bump may change behaviour that operators see; a patch never does.
 
 1. Run the full differential gate on the commit and keep the report:
    `scripts/full-gate.sh rust/target/m8-jobs/<name>`. All four groups must pass.
+   It then writes `gate/passed.json` with a hash of `rust/` and `candidate/`.
+   Commit it: the `ci` workflow refuses a release tag whose code is not the
+   code that passed.
 2. For changes on a hot path, run `scripts/bench-hybrid.sh` and compare with
    the previous release.
 3. Move the `[Unreleased]` entries in `CHANGELOG.md` under a new

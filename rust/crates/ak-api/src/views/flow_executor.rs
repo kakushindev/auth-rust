@@ -1,4 +1,4 @@
-//! Cold anonymous identification GET for the default authentication flow.
+//! Anonymous identification GET for the default authentication flow.
 
 use ak_auth::cookie::{self, SessionResponse};
 use ak_pickle::write::{Obj, dumps};
@@ -8,7 +8,7 @@ use chrono::{SubsecRound as _, TimeDelta};
 use http::header;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
-use sqlx::{PgConnection, Row as _};
+use sqlx::{PgConnection, Postgres, Row as _, Transaction};
 use uuid::Uuid;
 
 use super::{flow_plan, page_load};
@@ -212,6 +212,11 @@ pub(super) async fn flow_info(
     }))
 }
 
+/// `cache_key(flow, user)` for an anonymous visitor.
+fn planner_key(flow: &Flow) -> String {
+    format!("goauthentik.io/flows/planner/{}#None", flow.flow_uuid)
+}
+
 pub(crate) async fn initial_get(
     ctx: &Context<'_>,
     req: &ApiRequest<'_>,
@@ -221,7 +226,7 @@ pub(crate) async fn initial_get(
     if ctx.web_path != "/"
         || req.method != "GET"
         || !req.body.is_empty()
-        || req.headers.contains_key(header::COOKIE)
+        || drf::has_session_cookie(req.headers)
         || req.headers.contains_key(header::AUTHORIZATION)
         || req.headers.contains_key("x-authentik-outpost-token")
         || !query.contains_only(&["query"])
@@ -249,6 +254,15 @@ pub(crate) async fn initial_get(
         .trunc_subsecs(0);
     let brand = write::brand(ctx, req).await?.map(|brand| brand.uuid);
     let (ip, user_agent) = write::client(req)?;
+    // Only a cold start publishes a plan, so only it takes the planner lock:
+    // with a warm cache logins must not wait for each other.
+    let warm = {
+        let mut conn = ctx.pool.acquire().await.map_err(flow_plan::db)?;
+        let flow = flow(&mut conn).await?;
+        cache::get_live_encoded(&mut conn, ctx.now, &planner_key(&flow))
+            .await?
+            .is_some()
+    };
     let mut tx = ctx.pool.begin().await.map_err(flow_plan::db)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *tx)
@@ -260,18 +274,21 @@ pub(crate) async fn initial_get(
         .execute(&mut *tx)
         .await
         .map_err(flow_plan::db)?;
-    let planner_lock =
-        sqlx::query("LOCK TABLE authentik_flows_flowstagebinding IN SHARE ROW EXCLUSIVE MODE")
-            .execute(&mut *tx)
-            .await;
+    let planner_lock = sqlx::query(if warm {
+        "LOCK TABLE authentik_flows_flowstagebinding IN SHARE MODE"
+    } else {
+        "LOCK TABLE authentik_flows_flowstagebinding IN SHARE ROW EXCLUSIVE MODE"
+    })
+    .execute(&mut *tx)
+    .await;
     if let Err(error) = planner_lock {
         if error
             .as_database_error()
             .is_some_and(|database| database.code().as_deref() == Some("55P03"))
         {
-            // Django could otherwise start another cold planner while the
-            // current transaction is still publishing its cache entry.
-            return Ok(unavailable());
+            // Django plans the flow itself, as two of its own workers would
+            // during one cold start.
+            return Err(Decline("planner busy"));
         }
         return Err(flow_plan::db(error));
     }
@@ -284,14 +301,18 @@ pub(crate) async fn initial_get(
     .await
     .map_err(flow_plan::db)?;
     let flow = flow(&mut tx).await?;
-    let key = format!("goauthentik.io/flows/planner/{}#None", flow.flow_uuid);
-    if cache::get_live_encoded(&mut tx, ctx.now, &key)
-        .await?
-        .is_some()
-    {
-        return Err(Decline("warm planner cache"));
+    let key = planner_key(&flow);
+    let cached = cache::get_live_encoded(&mut tx, ctx.now, &key).await?;
+    if cached.is_some() != warm {
+        return Err(Decline("planner cache changed"));
     }
     let plan = flow_plan::build(&mut tx, flow.flow_uuid).await?;
+    // Django continues from the cached plan, so it must be today's plan.
+    if let Some(cached) = &cached
+        && !plan.is_cached_as(cached)
+    {
+        return Err(Decline("planner cache content"));
+    }
     let info = flow_info(&mut tx, &flow, brand, wrapped.get("next")).await?;
     let challenge = identification(&mut tx, plan.initial_stage, info).await?;
     let session_key = new_session_key()?;
@@ -322,35 +343,15 @@ pub(crate) async fn initial_get(
     // Prepare the session before charging Django's bucket. The cache write
     // waits until after the probe so it holds no cache writer lock while the
     // probe accesses the database.
-    match throttle.await {
-        ExecutorAdmission::Allowed => {}
-        ExecutorAdmission::Throttled => {
-            tx.rollback().await.map_err(flow_plan::db)?;
-            return Err(Decline("executor throttle admission"));
-        }
-        ExecutorAdmission::Unavailable => {
-            // The probe could have debited the bucket before the transport failed.
-            let _ = tx.rollback().await;
-            return Ok(unavailable());
-        }
-    }
-    if publish_cache(&mut tx, &key, encoded_plan, cache_expires, ctx.now)
-        .await
-        .is_err()
+    let mut tx = admit(tx, throttle).await?;
+    if !warm
+        && publish_cache(&mut tx, &key, encoded_plan, cache_expires, ctx.now)
+            .await
+            .is_err()
     {
-        let _ = tx.rollback().await;
-        return Ok(unavailable());
+        return abandon(tx, Decline("planner cache busy")).await;
     }
-    if tx.commit().await.is_err() {
-        // The commit outcome and rate debit may already have reached their
-        // servers. Do not replay an ambiguous write or send its session cookie.
-        return Ok(Answer {
-            status: 500,
-            headers: vec![("content-type", "text/plain; charset=utf-8".to_owned())],
-            body: b"Internal Server Error".to_vec(),
-        });
-    }
-    Ok(answer)
+    commit(tx, answer).await
 }
 
 pub(super) async fn publish_cache(
@@ -382,11 +383,46 @@ pub(super) async fn publish_cache(
     Ok(())
 }
 
-pub(super) fn unavailable() -> Answer {
-    Answer {
-        status: 503,
-        headers: vec![("content-type", "text/plain; charset=utf-8".to_owned())],
-        body: b"Service Unavailable".to_vec(),
+/// Wait for the anonymous throttle before the first write. Without an
+/// answer the request goes to Django, which charges its own bucket: one
+/// extra debit is better than refusing a login.
+pub(super) async fn admit(
+    tx: Transaction<'_, Postgres>,
+    throttle: impl Future<Output = ExecutorAdmission>,
+) -> Result<Transaction<'_, Postgres>, Decline> {
+    let reason = match throttle.await {
+        ExecutorAdmission::Allowed => return Ok(tx),
+        ExecutorAdmission::Throttled => Decline("executor throttle admission"),
+        ExecutorAdmission::Unavailable => Decline("executor throttle unavailable"),
+    };
+    abandon(tx, reason).await
+}
+
+/// Roll back, releasing every lock, then leave the request to Django.
+pub(super) async fn abandon<T>(
+    tx: Transaction<'_, Postgres>,
+    reason: Decline,
+) -> Result<T, Decline> {
+    // A failed rollback closes the connection, which also rolls back.
+    let _ = tx.rollback().await;
+    Err(reason)
+}
+
+/// Commit and answer. An error `PostgreSQL` reports means nothing was
+/// written, so Django answers instead. A lost connection leaves the outcome
+/// unknown: that request must not run a second time.
+pub(super) async fn commit(
+    tx: Transaction<'_, Postgres>,
+    answer: Answer,
+) -> Result<Answer, Decline> {
+    match tx.commit().await {
+        Ok(()) => Ok(answer),
+        Err(sqlx::Error::Database(_)) => Err(Decline("commit refused")),
+        Err(_) => Ok(Answer {
+            status: 503,
+            headers: vec![("content-type", "text/plain; charset=utf-8".to_owned())],
+            body: b"Service Unavailable".to_vec(),
+        }),
     }
 }
 

@@ -13,7 +13,10 @@
 //! history; `cancel()` deletes the `plan` key `to_redirect` set. See
 //! CHECKPOINT Batch 57 for the characterization.
 //!
-//! Everything else (consent, `prompt`, PKCE, `max_age`, other response
+//! PKCE (`code_challenge`, `code_challenge_method`) is stored on the code as
+//! `create_code` does.
+//!
+//! Everything else (consent, `prompt`, `max_age`, other response
 //! types and modes, regex redirect URIs, a cold planner cache, policies,
 //! another language, a session holding a plan) declines to Django.
 
@@ -43,8 +46,8 @@ use crate::{
 pub(crate) const PATH: &str = "/application/o/authorize/";
 
 /// The parameters this port reproduces; any other one (`prompt`,
-/// `max_age`, `code_challenge`, `response_mode`, `request`, `ui_locales`,
-/// `login_hint`, the policy buffer's) declines.
+/// `max_age`, `response_mode`, `request`, `ui_locales`, `login_hint`, the
+/// policy buffer's) declines.
 const PARAMS: &[&str] = &[
     "client_id",
     "redirect_uri",
@@ -52,6 +55,8 @@ const PARAMS: &[&str] = &[
     "scope",
     "state",
     "nonce",
+    "code_challenge",
+    "code_challenge_method",
 ];
 
 /// `SCOPE_GITHUB`: these get extra, untranslated scope descriptions.
@@ -72,6 +77,26 @@ struct Params {
     scope: String,
     state: Option<String>,
     nonce: Option<String>,
+    /// The PKCE challenge and its method, when the client sent one.
+    challenge: Option<(String, String)>,
+}
+
+/// `check_code_challenge`, and what `create_code` stores: a challenge with
+/// a supported method (`plain` when none is given). An empty challenge is
+/// no challenge; another method is Django's error redirect.
+fn code_challenge(
+    challenge: Option<String>,
+    method: Option<String>,
+) -> Result<Option<(String, String)>, Decline> {
+    let Some(challenge) = challenge.filter(|c| !c.is_empty()) else {
+        return Ok(None);
+    };
+    let method = method.unwrap_or_else(|| "plain".to_owned());
+    if matches!(method.as_str(), "plain" | "S256") {
+        Ok(Some((challenge, method)))
+    } else {
+        Err(Decline("authorize code challenge method"))
+    }
 }
 
 fn params(query: &QueryDict) -> Result<Params, Decline> {
@@ -98,6 +123,7 @@ fn params(query: &QueryDict) -> Result<Params, Decline> {
         scope: single("scope")?.unwrap_or_default(),
         state: single("state")?,
         nonce: single("nonce")?,
+        challenge: code_challenge(single("code_challenge")?, single("code_challenge_method")?)?,
     })
 }
 
@@ -669,7 +695,7 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     sqlx::query(
         "INSERT INTO authentik_providers_oauth2_authorizationcode (expires, expiring, _scope, \
          code, nonce, code_challenge, code_challenge_method, provider_id, user_id, revoked, \
-         auth_time, session_id) VALUES ($1, true, $2, $3, $4, NULL, NULL, $5, $6, false, $7, $8)",
+         auth_time, session_id) VALUES ($1, true, $2, $3, $4, $9, $10, $5, $6, false, $7, $8)",
     )
     .bind(expires)
     .bind(scopes.join(" "))
@@ -679,6 +705,8 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     .bind(live.user_id)
     .bind(auth_time)
     .bind(&live.key)
+    .bind(params.challenge.as_ref().map(|(challenge, _)| challenge))
+    .bind(params.challenge.as_ref().map(|(_, method)| method))
     .execute(&mut *tx)
     .await
     .map_err(flow_plan::db)?;
@@ -698,9 +726,6 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
         let _ = tx.rollback().await;
         return Err(Decline("authorize session changed"));
     }
-    if tx.commit().await.is_err() {
-        return Ok(flow_executor::unavailable());
-    }
     let mut headers = drf::view_headers();
     for (name, value) in &mut headers {
         if *name == "content-type" {
@@ -709,11 +734,12 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     }
     headers.push(("location", location));
     headers.extend(effect.cookies.into_iter().map(|c| ("set-cookie", c)));
-    Ok(Answer {
+    let answer = Answer {
         status: 302,
         headers,
         body: Vec::new(),
-    })
+    };
+    flow_executor::commit(tx, answer).await
 }
 
 /// `model_unpickle` for an unsaved instance whose relation was assigned:
@@ -891,6 +917,21 @@ pub(super) fn history_entries(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn code_challenge_follows_check_code_challenge() {
+        let check = |challenge: Option<&str>, method: Option<&str>| {
+            super::code_challenge(challenge.map(str::to_owned), method.map(str::to_owned)).ok()
+        };
+        let stored =
+            |challenge: &str, method: &str| Some((challenge.to_owned(), method.to_owned()));
+        assert_eq!(check(Some("c"), Some("S256")), Some(stored("c", "S256")));
+        assert_eq!(check(Some("c"), None), Some(stored("c", "plain")));
+        assert_eq!(check(Some(""), Some("S512")), Some(None));
+        assert_eq!(check(None, Some("S256")), Some(None));
+        assert_eq!(check(Some("c"), Some("S512")), None);
+        assert_eq!(check(Some("c"), Some("")), None);
+    }
+
     #[test]
     fn response_uri_matches_urlencode_of_parse_qs() {
         // `urlunsplit(...)` as CPython computes it for these inputs.

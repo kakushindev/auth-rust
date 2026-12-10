@@ -32,8 +32,9 @@ their applications.
 
 ## Why Gapura
 
-- **Fast.** Native endpoints answer 14 to 238 times faster at the median than
-  the Django implementation they replace ([benchmark](#performance)).
+- **Fast.** Under a load that saturates the Django implementation, native
+  endpoints answer 14 to 238 times faster at the median
+  ([benchmark and its limits](#performance)).
 - **Drop-in.** Same schema, API, sessions, cache entries and task queue as
   authentik 2026.2.7. No migration, no data conversion, instant rollback.
 - **Proven, not assumed.** A route is served by Rust only after a
@@ -87,9 +88,9 @@ yet a full replacement. The rewrite is tracked in the
 | --- | --- | --- |
 | HTTP front server | ✅ complete (Go-compatible behaviour) | |
 | Core read API | applications, brands, groups, users, tokens, certificates, events, notifications, flows, RBAC | other endpoints |
-| Writes | tokens, notification state | other writes |
+| Writes | API-token requests for tokens, users (create, update), groups, brands, certificates, entitlements, notification rules and transports, RBAC roles and initial permissions; notification state | writes with a browser session, other writes |
 | OAuth2 / OIDC | discovery, JWKS, token, userinfo, introspection, revocation, silent authorize | interactive consent |
-| Flows | executor for the ported stages, cache invalidation, logout | remaining stages |
+| Flows | the default login (identification, password, MFA check for users without devices, login) and logout | recovery, enrollment, MFA challenges, sources, customized flows |
 | Worker | ported actors (optional native worker) | all other tasks |
 | Outposts, LDAP, SAML, SCIM, RADIUS | | ✅ |
 | Enterprise features | out of scope | |
@@ -170,6 +171,10 @@ compared with the stock authentik 2026.2.7 image under the same load:
 | `GET /api/v3/core/applications/` | 996 ms | 20.4 ms | 2 | 112 |
 | `GET /api/v3/admin/version/` (forwarded) | 841 ms | 960 ms | 3 | 2 |
 
+The Django numbers include queueing: 16 users share the stock image's two
+gunicorn workers, so they show behaviour at saturation, not the time of one
+request on an idle server. More workers narrow the gap.
+
 Peak memory was the same (740 MiB authentik, 736 MiB Gapura). Reproduce with
 [`scripts/bench-hybrid.sh`](scripts/bench-hybrid.sh).
 
@@ -185,7 +190,13 @@ Correctness is established by differential testing, not by reading code:
 3. Suites cover the read API (18,000+ cases), writes, the flow executor,
    OAuth2 authorization, cache invalidation and the worker (6,600+ tasks).
 
-The latest full gate: 0 differences across every suite. Details are in
+Reviewed, intentional differences are listed in
+[COMPATIBILITY_REPORT.md](docs/COMPATIBILITY_REPORT.md). The main one:
+authorization codes and refresh tokens are consumed under a lock, so parallel
+requests with one grant get one token set, where authentik issues one each.
+
+The latest full gate is recorded in [gate/passed.json](gate/passed.json):
+0 unexplained differences across every suite. Details are in
 [TEST_STRATEGY.md](docs/TEST_STRATEGY.md) and [CHECKPOINT.md](CHECKPOINT.md).
 
 ## Development

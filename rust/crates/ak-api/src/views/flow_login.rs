@@ -132,17 +132,7 @@ pub(super) async fn mfa_get<F: Future<Output = ExecutorAdmission>>(
         return Err(Decline("validation devices"));
     }
 
-    match throttle.await {
-        ExecutorAdmission::Allowed => {}
-        ExecutorAdmission::Throttled => {
-            tx.rollback().await.map_err(flow_plan::db)?;
-            return Err(Decline("executor throttle admission"));
-        }
-        ExecutorAdmission::Unavailable => {
-            let _ = tx.rollback().await;
-            return Ok(flow_executor::unavailable());
-        }
-    }
+    let mut tx = flow_executor::admit(tx, throttle).await?;
     let written = async {
         let current = flow_password::session_data(&mut tx, ctx, &request, true).await?;
         if current != expected {
@@ -166,18 +156,13 @@ pub(super) async fn mfa_get<F: Future<Output = ExecutorAdmission>>(
         save_session(&mut tx, ctx, &request.key, data).await
     }
     .await;
-    if written.is_err() {
-        let _ = tx.rollback().await;
-        return Ok(flow_executor::unavailable());
+    if let Err(reason) = written {
+        return flow_executor::abandon(tx, reason).await;
     }
     let Ok(answer) = redirect_to_self(ctx, req, &request.key, &request.agent) else {
-        let _ = tx.rollback().await;
-        return Ok(flow_executor::unavailable());
+        return flow_executor::abandon(tx, Decline("validation session cookie")).await;
     };
-    if tx.commit().await.is_err() {
-        return Ok(flow_executor::unavailable());
-    }
-    Ok(answer)
+    flow_executor::commit(tx, answer).await
 }
 
 /// `COOKIE_NAME_KNOWN_DEVICE`.
@@ -189,7 +174,12 @@ fn json_obj(value: &serde_json::Value) -> Result<Obj, Decline> {
     Ok(match value {
         Value::Null => Obj::None,
         Value::Bool(b) => Obj::Bool(*b),
-        Value::Number(n) => Obj::Int(i128::from(n.as_i64().ok_or(Decline("login event number"))?)),
+        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(int), _) => Obj::Int(i128::from(int)),
+            // GeoIP coordinates.
+            (None, Some(float)) => Obj::Float(float),
+            (None, None) => return Err(Decline("login event number")),
+        },
         Value::String(s) => Obj::str(s),
         Value::Array(items) => Obj::List(items.iter().map(json_obj).collect::<Result<_, _>>()?),
         Value::Object(map) => Obj::Dict(
@@ -300,6 +290,52 @@ fn micros_to_seconds(micros: i64) -> f64 {
     micros as f64 / 1_000_000.0_f64
 }
 
+/// `cookie_jwt_key`: `sha256(f"{install_id}:{stage.pk.hex}")`, hex.
+fn known_device_key(install_id: &str, stage: uuid::Uuid) -> aws_lc_rs::hmac::Key {
+    use sha2::{Digest as _, Sha256};
+    let key = hex::encode(Sha256::digest(
+        format!("{install_id}:{}", stage.simple()).as_bytes(),
+    ));
+    aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key.as_bytes())
+}
+
+/// `is_known_device`'s cookie branch: whether the token is a live one this
+/// stage signed for the user. A token this stage did not sign is unknown; a
+/// signed one of another shape than [`known_device_cookie`] writes declines.
+fn is_known_device_token(
+    token: &str,
+    install_id: &str,
+    stage: uuid::Uuid,
+    uid: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<bool, Decline> {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Claims {
+        sub: String,
+        exp: f64,
+    }
+    // `PyJWT`'s base64 is more lenient than ours: leave odd tokens to it.
+    let odd = Decline("known device token");
+    let (unsigned, signature) = token.rsplit_once('.').ok_or(odd)?;
+    let (header, payload) = unsigned.split_once('.').ok_or(odd)?;
+    let decode = |part: &str| URL_SAFE_NO_PAD.decode(part).map_err(|_| odd);
+    let signature = decode(signature)?;
+    if decode(header)? != br#"{"alg":"HS256","typ":"JWT"}"# {
+        return Err(odd);
+    }
+    let payload = decode(payload)?;
+    let key = known_device_key(install_id, stage);
+    if aws_lc_rs::hmac::verify(&key, unsigned.as_bytes(), &signature).is_err() {
+        return Ok(false);
+    }
+    let claims: Claims = serde_json::from_slice(&payload).map_err(|_| odd)?;
+    // `int(exp) <= now`: expired.
+    let live = claims.exp.trunc() > micros_to_seconds(now.timestamp_micros());
+    Ok(live && claims.sub == uid)
+}
+
 /// `set_known_device_cookie`: `{"sub": uid, "exp": (now + delta).timestamp()}`
 /// signed with `sha256(f"{install_id}:{stage.pk.hex}")`.
 fn known_device_cookie(
@@ -311,10 +347,6 @@ fn known_device_cookie(
     now_seconds: f64,
 ) -> Result<String, Decline> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    use sha2::{Digest as _, Sha256};
-    let key = hex::encode(Sha256::digest(
-        format!("{install_id}:{}", stage.simple()).as_bytes(),
-    ));
     let expiry = now
         .checked_add_signed(chrono::TimeDelta::seconds(seconds))
         .ok_or(Decline("known device expiry"))?;
@@ -333,10 +365,7 @@ fn known_device_cookie(
         URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#),
         URL_SAFE_NO_PAD.encode(payload)
     );
-    let mac = aws_lc_rs::hmac::sign(
-        &aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, key.as_bytes()),
-        unsigned.as_bytes(),
-    );
+    let mac = aws_lc_rs::hmac::sign(&known_device_key(install_id, stage), unsigned.as_bytes());
     let value = format!("{unsigned}.{}", URL_SAFE_NO_PAD.encode(mac.as_ref()));
     #[expect(clippy::cast_precision_loss, reason = "a cookie age in seconds")]
     #[expect(clippy::as_conversions, reason = "a cookie age in seconds")]
@@ -380,6 +409,7 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
     username: String,
     throttle: F,
 ) -> Result<Answer, Decline> {
+    use ak_auth::binding::{asn_to_dict, city_to_dict};
     use ak_events::event::{Action, HttpRequest, UserRef};
     use serde_json::{Map, json};
     // `_flow_done`: `next` must be a relative path `redirect()` keeps.
@@ -428,19 +458,8 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
     }
     let entry = *plan.entries.get(3).ok_or(Decline("login binding"))?;
     let stage = login_stage(&mut tx, entry.stage).await?;
-    if req
-        .headers
-        .get(http::header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|cookies| {
-            cookies.contains(KNOWN_DEVICE_COOKIE)
-                || cookies.contains(ak_auth::csrf::CSRF_COOKIE_NAME)
-        })
-    {
-        return Err(Decline("login request cookies"));
-    }
     // `is_known_device`, before `login()` adds this session.
-    let known_device: bool = sqlx::query_scalar(
+    let known_session: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM authentik_core_authenticatedsession a \
          JOIN authentik_core_session s ON s.session_key = a.session_id \
          WHERE a.user_id = $1 AND s.last_ip = $2::inet)",
@@ -455,23 +474,18 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
         .map_err(|_| Decline("install id"))?;
     let uid = ak_auth::cookie::user_uid(user_id, &install_id);
     let geoip = &ctx.sessions.ok_or(Decline("no GeoIP settings"))?.geoip;
-    if geoip.city(&request.ip).ok().flatten().is_some()
-        || geoip.asn(&request.ip).ok().flatten().is_some()
-    {
-        return Err(Decline("login GeoIP context"));
-    }
+    let device = drf::cookie_value(req.headers, KNOWN_DEVICE_COOKIE)?;
+    let known_device = known_session
+        || match device {
+            Some(token) => is_known_device_token(&token, &install_id, entry.stage, &uid, ctx.now)?,
+            None => false,
+        };
+    // `city_dict(ip) or {}` and `asn_dict(ip) or {}`.
+    let invalid = |_| Decline("login GeoIP lookup");
+    let geo_data = city_to_dict(geoip.city(&request.ip).map_err(invalid)?.as_ref());
+    let asn_data = asn_to_dict(geoip.asn(&request.ip).map_err(invalid)?.as_ref());
 
-    match throttle.await {
-        ExecutorAdmission::Allowed => {}
-        ExecutorAdmission::Throttled => {
-            tx.rollback().await.map_err(flow_plan::db)?;
-            return Err(Decline("executor throttle admission"));
-        }
-        ExecutorAdmission::Unavailable => {
-            let _ = tx.rollback().await;
-            return Ok(flow_executor::unavailable());
-        }
-    }
+    let mut tx = flow_executor::admit(tx, throttle).await?;
     let now = ctx.now;
     let written = async {
         let current = flow_password::session_data(&mut tx, ctx, &request, true).await?;
@@ -579,7 +593,7 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
         sqlx::query(
             "INSERT INTO authentik_policies_reputation_reputation (expiring, reputation_uuid, \
              identifier, ip, ip_geo_data, ip_asn_data, score, expires, updated) \
-             SELECT true, $1, $2, $3::inet, '{}'::jsonb, '{}'::jsonb, \
+             SELECT true, $1, $2, $3::inet, $7, $8, \
              GREATEST(t.reputation_lower_limit, LEAST(t.reputation_upper_limit, 1)), $4, $5 \
              FROM authentik_tenants_tenant t WHERE t.tenant_uuid = $6 \
              ON CONFLICT (ip, identifier) DO UPDATE SET score = GREATEST( \
@@ -599,15 +613,17 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
         )
         .bind(now)
         .bind(tenant.uuid)
+        .bind(sqlx::types::Json(geo_data))
+        .bind(sqlx::types::Json(asn_data))
         .execute(&mut *tx)
         .await
         .map_err(flow_plan::db)?;
         Ok(new_key)
     }
     .await;
-    let Ok(new_key) = written else {
-        let _ = tx.rollback().await;
-        return Ok(flow_executor::unavailable());
+    let new_key = match written {
+        Ok(new_key) => new_key,
+        Err(reason) => return flow_executor::abandon(tx, reason).await,
     };
     // `to_stage_response(..., final_redirect=True)` of `redirect(next)`.
     let mut answer = drf::json(
@@ -676,15 +692,41 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
         cookies.extend(effect.cookies);
         Ok(cookies)
     })();
-    let Ok(cookies) = cookies else {
-        let _ = tx.rollback().await;
-        return Ok(flow_executor::unavailable());
+    let cookies = match cookies {
+        Ok(cookies) => cookies,
+        Err(reason) => return flow_executor::abandon(tx, reason).await,
     };
     answer
         .headers
         .extend(cookies.into_iter().map(|value| ("set-cookie", value)));
-    if tx.commit().await.is_err() {
-        return Ok(flow_executor::unavailable());
+    flow_executor::commit(tx, answer).await
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeDelta;
+
+    use super::{is_known_device_token, known_device_cookie};
+
+    #[test]
+    fn a_known_device_token_is_bound_to_its_user_stage_and_lifetime() {
+        let now = chrono::DateTime::from_timestamp(1_700_000_000, 250_000_000).expect("a date");
+        let stage = uuid::Uuid::from_u128(7);
+        let cookie = known_device_cookie("install", stage, "uid", 60, now, 1_700_000_000.25_f64)
+            .expect("a cookie");
+        let token = cookie
+            .strip_prefix("authentik_device=")
+            .and_then(|rest| rest.split(';').next())
+            .expect("a token");
+        let known = |token: &str, install: &str, stage, uid: &str, after| {
+            is_known_device_token(token, install, stage, uid, now + TimeDelta::seconds(after)).ok()
+        };
+        assert_eq!(known(token, "install", stage, "uid", 0), Some(true));
+        assert_eq!(known(token, "install", stage, "uid", 61), Some(false));
+        assert_eq!(known(token, "install", stage, "other", 0), Some(false));
+        assert_eq!(known(token, "other", stage, "uid", 0), Some(false));
+        let other = uuid::Uuid::from_u128(8);
+        assert_eq!(known(token, "install", other, "uid", 0), Some(false));
+        assert_eq!(known("not-a-token", "install", stage, "uid", 0), None);
     }
-    Ok(answer)
 }

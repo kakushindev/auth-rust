@@ -1338,12 +1338,24 @@ VARIANTS = {
     "csrf:valid": ("m7-akadmin", "authentik_csrf=" + "a" * 32),
     "csrf:invalid": ("m7-akadmin", "authentik_csrf=not-valid!"),
 }
+# Accept-Language headers as browsers send them: Django resolves the first to
+# `id` (its own and DRF's messages are translated), the second to `en`, the
+# third to `de`, which Rust leaves to Django.
+LANGUAGES = {
+    "lang:id": ("m7-akadmin", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7"),
+    "lang:id-none": ("m7-m6-none", "id"),
+    "lang:en-id": ("m7-akadmin", "en-US,en;q=0.9,id;q=0.8"),
+    "lang:de": ("m7-akadmin", "de,en;q=0.5"),
+}
 
 
 def fetch(base, path, token, method="GET", data=None, extra=None):
     if token in VARIANTS:
         token, cookie = VARIANTS[token]
         extra = {**(extra or {}), "Cookie": cookie}
+    elif token in LANGUAGES:
+        token, language = LANGUAGES[token]
+        extra = {**(extra or {}), "Accept-Language": language}
     return harness.fetch(base, path, token, method=method, data=data, extra=extra)
 
 
@@ -1474,6 +1486,8 @@ def main():
         sampled += mine[::5]
     sampled.sort()
     plan = [(t, indexed) for t in tokens] + [(v, sampled) for v in VARIANTS]
+    # Every case in Indonesian: which answers Django translates is per view.
+    plan += [(v, indexed if v == "lang:id" else sampled) for v in LANGUAGES]
     # Bearer tokens that only one endpoint reads (OAuth2 access tokens).
     for name, extra in ENDPOINT_TOKENS.items():
         mine = [c for c in indexed if c[1] == name]

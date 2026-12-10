@@ -40,6 +40,12 @@ CASES = (
     ("warm planner cache: every scope by default, a nonce, no state", {"nonce": "n2"}, True),
     ("warm planner cache: an unconfigured scope cut, a quoted state",
      {"scope": "profile openid offline_access", "state": "a b/ü&"}, True),
+    ("PKCE S256 from an Indonesian browser",
+     {"scope": "openid", "state": "s4", "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+      "code_challenge_method": "S256", "Accept-Language": "id-ID,id;q=0.9,en;q=0.7"}, True),
+    ("PKCE without a method, and a language list English wins",
+     {"scope": "openid email", "state": "s5", "code_challenge": "plain-challenge",
+      "Accept-Language": "en-US,en;q=0.9,id;q=0.8"}, True),
 )
 # Headers that differ per request or per process; `Location` is compared with the code masked.
 VOLATILE_HEADERS = {"date", "server", "x-authentik-id", "set-cookie", "x-authentik-rs", "location"}
@@ -241,10 +247,12 @@ def jwt_payload(value):
 
 
 def authorize(port, cookie, client_ip, params):
+    params = dict(params)
+    language = params.pop("Accept-Language", None)
     query = urlencode({"client_id": CLIENT_ID, "redirect_uri": REDIRECT_URI, "response_type": "code", **params})
     headers = {
         "Host": "authentik.test", "User-Agent": USER_AGENT, "X-Forwarded-For": client_ip,
-        "Cookie": f"{COOKIE}={cookie}",
+        "Cookie": f"{COOKIE}={cookie}", **({"Accept-Language": language} if language else {}),
     }
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     try:

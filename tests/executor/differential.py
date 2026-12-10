@@ -7,6 +7,7 @@ import json
 import os
 import runpy
 import subprocess
+import time
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from http.cookies import SimpleCookie
@@ -55,13 +56,17 @@ def probe(stack, action, session_id=None):
 
 
 def request_challenge(port, destination, session_cookie=None, *, submission=None,
-                      flow_slug="default-authentication-flow"):
+                      flow_slug="default-authentication-flow", extra_headers=None, cookies=None):
     path = f"/api/v3/flows/executor/{flow_slug}/?" + urlencode({
         "query": urlencode({"next": destination}),
     })
-    headers = HEADERS.copy()
+    headers = {**HEADERS, **(extra_headers or {})}
+    # `cookies` is the browser's jar for everything but the session.
+    jar = dict(cookies or {})
     if session_cookie is not None:
-        headers["Cookie"] = f"{COOKIE}={session_cookie}"
+        jar[COOKIE] = session_cookie
+    if jar:
+        headers["Cookie"] = "; ".join(f"{name}={value}" for name, value in jar.items())
     payload = None
     if submission is not None:
         headers["Content-Type"] = "application/json"
@@ -77,10 +82,12 @@ def request_challenge(port, destination, session_cookie=None, *, submission=None
             assert request_id and request_id == response.getheader("X-Authentik-Id"), (
                 "executor did not tie the error challenge to the HTTP request"
             )
-        cookies = SimpleCookie()
+        received = SimpleCookie()
         for header in response.headers.get_all("Set-Cookie", []):
-            cookies.load(header)
-        morsel = cookies.get(COOKIE)
+            received.load(header)
+        if cookies is not None:
+            cookies.update({name: item.value for name, item in received.items() if name != COOKIE})
+        morsel = received.get(COOKIE)
         cookie = morsel.value if morsel is not None else session_cookie
         return {
             "status": response.status,
@@ -96,7 +103,7 @@ def request_challenge(port, destination, session_cookie=None, *, submission=None
             # Every cookie the response sets, in order, without values or dates.
             "set_cookies": [
                 (name, {key: value for key, value in item.items() if key != "expires"})
-                for name, item in cookies.items()
+                for name, item in received.items()
             ],
         }, cookie
     finally:
@@ -262,9 +269,36 @@ def compare_stacks(report, require_rust):
         results.append(result)
     valid = all(row["references_equal"] and row["candidate_equal"] for row in results)
     if require_rust:
-        valid &= [row["candidate_rust_route"] for row in results] == ["flow_executor", None, None, None]
+        valid &= [row["candidate_rust_route"] for row in results] == ["flow_executor", None, None, "flow_executor"]
+        valid &= survives_stalled_backend(report)
     concurrent_valid = compare_concurrent(report, require_rust)
     report["outcome"] = "PASS" if valid and concurrent_valid else "FAILED"
+
+
+def survives_stalled_backend(report):
+    """Freeze the candidate's gunicorn past the throttle probe's deadline: the
+    visitor waits for Django and still gets the login page, never a 503."""
+    container = f"{os.environ['API_PROJECT']}-cand-1"
+
+    def signal(name):
+        # The bracket keeps the shell's own command line out of the match.
+        script = ("for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null | grep -q '[g]unicorn' "
+                  f"&& kill -{name} $(basename $p); done; true")
+        subprocess.run(["docker", "exec", "-u", "0", container, "sh", "-c", script], check=True, timeout=30)
+
+    signal("STOP")
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            pending = worker.submit(request_challenge, int(os.environ[STACKS["cand"]]), "/")
+            time.sleep(1.5)
+            waiting = not pending.done()
+            signal("CONT")
+            response, _ = pending.result(timeout=60)
+    finally:
+        signal("CONT")
+    report["cases"].append({"case": "identification GET while Django is stalled", "status": response["status"],
+                            "waited_for_django": waiting, "candidate_rust_route": response["rust"]})
+    return waiting and response["status"] == 200 and response["rust"] is None
 
 
 def compare_concurrent(report, require_rust):
@@ -305,7 +339,9 @@ def compare_concurrent(report, require_rust):
                             "references_equal": references_equal, "candidate_equal": candidate_equal,
                             "candidate_rust_routes": candidate_routes})
     return references_equal and candidate_equal and (
-        not require_rust or candidate_routes.count("flow_executor") == candidate_routes.count(None) == 1
+        # The loser of a cold start finds a busy planner (Django serves it) or
+        # the warm cache (Rust does).
+        not require_rust or "flow_executor" in candidate_routes
     )
 
 
