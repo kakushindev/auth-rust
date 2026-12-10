@@ -1,6 +1,6 @@
 # Notices and provenance
 
-This project reimplements authentik (https://github.com/goauthentik/authentik).
+Gapura is licensed under the MIT license (see `LICENSE`). This project reimplements authentik (https://github.com/goauthentik/authentik).
 
 authentik is Copyright (c) 2023 Jens Langhammer and licensed under the MIT license, except `authentik/enterprise/` (authentik Enterprise Edition license, Copyright (c) 2022-present Authentik Security Inc.) and `website/` (CC BY-SA 4.0). No code from `authentik/enterprise/` has been ported.
 
@@ -22,3 +22,7 @@ authentik is Copyright (c) 2023 Jens Langhammer and licensed under the MIT licen
 | `rust/web/dist/standalone/loading/startup.html` | build output copied from `ghcr.io/goauthentik/server:2026.8.5` (client-side, MIT) |
 | `baseline/api/openapi.yml` | `schema.yml` at 2026.2.7 `0936c5b0` (MIT) |
 | `reference/compose.yml` | `lifecycle/container/compose.yml` at 2026.2.7 `0936c5b0` (MIT), with ports bound to 127.0.0.1, the Docker socket mount removed and a PG port added |
+
+## Container image
+
+`ghcr.io/kakushindev/gapura` is built `FROM ghcr.io/goauthentik/server:2026.2.7` and replaces only `/bin/authentik`. Every other file in the image is the upstream image's and keeps its upstream license, including the authentik Enterprise Edition license for `authentik/enterprise/` and `web/` enterprise bundles. Gapura does not modify or enable them.

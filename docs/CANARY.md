@@ -1,6 +1,6 @@
-# Hybrid canary runbook (R6)
+# Gapura canary runbook (R6)
 
-The hybrid image is the stock authentik 2026.2.7 image with `/bin/authentik`
+The Gapura image is the stock authentik 2026.2.7 image with `/bin/authentik`
 replaced by the Rust front server. The Rust server answers the request paths
 whose output and database effects were proven equal to Django's in the
 differential gates. Every other request goes to Django in the same container,
@@ -8,9 +8,10 @@ as it already does behind the stock front server. Rows, sessions and cache
 entries stay in Django's formats, so both images can run against the same
 database at the same time, and switching back is an image change.
 
-Image: `ghcr.io/kakushindev/auth-rust:main-<n>` (also `sha-<commit>`), built by
-`.github/workflows/hybrid-image.yml` on every push to `main` after fmt, Clippy
-and the unit tests pass.
+Image: `ghcr.io/kakushindev/gapura`, built by `.github/workflows/ci.yml` after
+fmt, Clippy and the unit tests pass: `main-<n>` for every push to `main`, and
+`X.Y.Z` for every release tag (see [RELEASING.md](RELEASING.md)). The first
+builds, before the rename, are `ghcr.io/kakushindev/auth-rust:main-<n>`.
 
 ## Before an image goes out
 
@@ -52,6 +53,28 @@ Watch the served share per route, the 5xx rate of the server (against the
 stock image's baseline), and the top decline reasons. A decline is correct
 behaviour, but a frequent, expensive one is worth porting next.
 
+## Production layout (apps.mysoc.id)
+
+In `omb-ipb-si/infrastructure` (branch `master`, `apps/mysoc/authentik/`):
+
+- `release.yaml`: the authentik Helm release, stock `ghcr.io/goauthentik/server:2026.2.7`
+  for the server (2 to 8 replicas) and the worker. `AUTHENTIK_SECRET_KEY` comes
+  from the SOPS secret through `global.envFrom`.
+- `gapura-canary.yaml`: deployment `gapura-server-canary`, 1 replica of the
+  Gapura image with the server pod's environment. Its pods carry the server
+  labels, so the `authentik-server` Service sends them a share of the traffic
+  (1 of 3 pods at the minimum scale).
+- `image.yaml`: Flux `ImageRepository`, `ImagePolicy` (semver `>=0.1.0 <1.0.0`)
+  and `ImageUpdateAutomation`, which writes each new release tag into
+  `gapura-canary.yaml` on `master`.
+- `secrets.yaml`: SOPS (age) encrypted `authentik-secret-key` and
+  `postgres-creds`; the Flux Kustomization `apps-mysoc-authentik` decrypts it.
+
+Promotion to every server replica is a reviewed change: set
+`server.image.repository: ghcr.io/kakushindev/gapura` and `server.image.tag` in
+`release.yaml` (and move the image-policy marker there), then scale the canary
+to 0.
+
 ## Rollout
 
 1. Staging, or production with the hybrid image on one replica next to stock
@@ -67,3 +90,6 @@ behaviour, but a frequent, expensive one is worth porting next.
 - A misbehaving route: add it to `AUTHENTIK_RS_API_DISABLE` and restart.
 - Anything else: `AUTHENTIK_RS_API=off`, or set the image back to the stock
   2026.2.7 tag. The data needs no change in either direction.
+- In production while it is a canary: `kubectl -n mysoc-authentik scale
+  deploy/gapura-server-canary --replicas=0` takes it out at once, then set
+  `replicas: 0` in `gapura-canary.yaml` so Flux keeps it there.

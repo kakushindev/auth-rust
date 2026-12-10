@@ -6,6 +6,11 @@ Durable resume point for the authentik → Rust rewrite.
 
 Resume on `main` after merging P3 Batch 58 (`claude/p3-oauth2-authorize-73bfa8`, native silent OAuth2 `authorize`) and P5 (`claude/p5-worker-actors-8ddc29`, `authentik native-worker`) onto the gated `022fb6c`. The combined gate result is recorded under "Merge gate" below. Only one three-stack differential or heavy toolchain build may run on the host at a time (7.7 GiB): take the atomic lock `mkdir ~/.cache/ak-docker-lock`, release it with `rm -rf`.
 
+### Gapura 0.1.0 and the production canary (R7), 2026-12-10
+
+- Owner: name the application Gapura, make it open source, tag versions, deploy. Added `LICENSE` (MIT, keeps authentik's notice), `CHANGELOG.md`, `docs/RELEASING.md`, a public README; the workflow is now `.github/workflows/ci.yml` and pushes `ghcr.io/kakushindev/gapura` (`main-<n>` on main; `X.Y.Z`, `X.Y`, `latest` and a GitHub Release on `vX.Y.Z`).
+- Production deploy is a canary deployment `gapura-server-canary` (1 replica) next to the Helm-managed stock server, following release tags through a Flux ImagePolicy; see `docs/CANARY.md` "Production layout". Results are recorded below once the rollout is observed.
+
 ### Merge gate — P3 Batch 58 + P5 on `main` (`3934794`), 2026-12-08
 
 - Merged `claude/p3-oauth2-authorize-73bfa8` (`3a61e0b`) and `claude/p5-worker-actors-8ddc29` (`3934794`); the only conflict was `tests/api/run.sh` (both suites kept, worker last). Strict Clippy and unit tests (ak-api 58, ak-pickle 8 + 8, ak-events 1) pass in the toolchain container.

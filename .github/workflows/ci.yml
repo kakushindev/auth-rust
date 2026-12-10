@@ -1,15 +1,23 @@
-# Hybrid canary image (R6): the pinned authentik 2026.2.7 image with
-# /bin/authentik replaced by the Rust front server, which answers the verified
-# native paths and forwards everything else to Django. See
-# docs/MIGRATION_PLAN.md (R6, M19) and docs/CANARY.md.
+# Gapura CI and release pipeline.
 #
-# The three-stack differential gate (tests/api/run.sh) needs the reference
-# snapshot and is still run before a merge to main, not here.
-name: hybrid-image
+# The image is the pinned authentik 2026.2.7 image with /bin/authentik
+# replaced by the Gapura Rust front server, which answers the verified native
+# paths and forwards everything else to Django. See docs/CANARY.md and
+# docs/RELEASING.md.
+#
+# - pull request: fmt, Clippy, unit tests
+# - push to main: the same, then ghcr.io/kakushindev/gapura:main-<n>
+# - tag vX.Y.Z:   the same, then gapura:X.Y.Z, X.Y and latest, and a GitHub
+#                 Release with the CHANGELOG section. Production follows these.
+#
+# The three-stack differential gate (scripts/full-gate.sh) needs the
+# reference snapshot and is run before a merge to main, not here.
+name: ci
 
 on:
   push:
     branches: [main]
+    tags: ['v*.*.*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -18,13 +26,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: hybrid-image-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   REFERENCE_IMAGE: ghcr.io/goauthentik/server:2026.2.7
   TOOLCHAIN_IMAGE: authentik-rs-toolchain:ci
-  IMAGE: ghcr.io/kakushindev/auth-rust
+  IMAGE: ghcr.io/kakushindev/gapura
 
 jobs:
   check:
@@ -81,7 +89,7 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" ~/cargo-registry ~/cargo-target
 
   image:
-    name: build and push the hybrid image
+    name: build and push the image
     needs: check
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
@@ -96,7 +104,27 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # main-<run number> is what the Flux ImagePolicy orders by (M20).
+      # main-<run number> for every main build; X.Y.Z, X.Y and latest for a
+      # release tag, which is what the production ImagePolicy follows.
+      - name: Image tags and labels
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=main-${{ github.run_number }},enable=${{ github.ref == 'refs/heads/main' }}
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-') }}
+            type=sha,prefix=sha-,format=long
+          labels: |
+            org.opencontainers.image.title=Gapura
+            org.opencontainers.image.description=Gapura: a Rust identity server compatible with authentik 2026.2.7 (native Rust paths, Django fallback)
+            org.opencontainers.image.vendor=Kakushin
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.url=https://github.com/kakushindev/auth-rust
+            io.gapura.authentik-compat=2026.2.7
       - name: Build and push
         uses: docker/build-push-action@v6
         with:
@@ -105,12 +133,32 @@ jobs:
           build-args: REFERENCE_IMAGE=${{ env.REFERENCE_IMAGE }}
           platforms: linux/amd64
           push: true
-          tags: |
-            ${{ env.IMAGE }}:main-${{ github.run_number }}
-            ${{ env.IMAGE }}:sha-${{ github.sha }}
-          labels: |
-            org.opencontainers.image.source=https://github.com/kakushindev/auth-rust
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.description=authentik 2026.2.7 hybrid: native Rust paths with Django fallback
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=image
           cache-to: type=gha,scope=image,mode=max
+
+  release:
+    name: GitHub release
+    needs: image
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      # The notes are the tag's section of CHANGELOG.md ("## [X.Y.Z] ...").
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          awk -v v="$version" '
+            /^## \[/ { if (on) exit; if (index($0, "[" v "]")) { on = 1; next } }
+            on { print }' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no section for $version" >&2; exit 1; }
+          printf '\n**Image:** `%s:%s`\n' "$IMAGE" "$version" >> notes.md
+          prerelease=()
+          [[ "$version" == *-* ]] && prerelease=(--prerelease)
+          gh release create "$TAG" --verify-tag --title "Gapura $version" --notes-file notes.md "${prerelease[@]}"
