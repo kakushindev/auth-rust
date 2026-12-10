@@ -70,6 +70,12 @@ In `omb-ipb-si/infrastructure` (branch `master`, `apps/mysoc/authentik/`):
 - `secrets.yaml`: SOPS (age) encrypted `authentik-secret-key` and
   `postgres-creds`; the Flux Kustomization `apps-mysoc-authentik` decrypts it.
 
+Changing `clusters/sea/apps/mysoc/authentik.yaml` (for example its
+`decryption` block) is applied by the parent Kustomization `flux-system`.
+Reconcile that one first and wait for it; a forced reconcile of
+`apps-mysoc-authentik` alone can run before the parent and apply SOPS
+secrets still encrypted (it happened on the first deploy, 2026-12-10).
+
 Promotion to every server replica is a reviewed change: set
 `server.image.repository: ghcr.io/kakushindev/gapura` and `server.image.tag` in
 `release.yaml` (and move the image-policy marker there), then scale the canary
