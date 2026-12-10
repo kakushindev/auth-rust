@@ -7,6 +7,12 @@ version it is compatible with; the database schema is that version's.
 
 ## [Unreleased]
 
+### Added
+
+- A wrong password is answered natively: the `login_failed` event, the
+  reputation and the challenge with its error. The attempt that reaches the
+  stage's limit is still denied by Django.
+
 ## [0.1.1] - 2026-12-10
 
 Compatible with **authentik 2026.2.7**. Recommended for every 0.1.0

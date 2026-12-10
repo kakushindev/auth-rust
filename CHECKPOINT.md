@@ -6,6 +6,12 @@ Durable resume point for the authentik → Rust rewrite.
 
 Resume on `main` after merging P3 Batch 58 (`claude/p3-oauth2-authorize-73bfa8`, native silent OAuth2 `authorize`) and P5 (`claude/p5-worker-actors-8ddc29`, `authentik native-worker`) onto the gated `022fb6c`. The combined gate result is recorded under "Merge gate" below. Only one three-stack differential or heavy toolchain build may run on the host at a time (7.7 GiB): take the atomic lock `mkdir ~/.cache/ak-docker-lock`, release it with `rm -rf`.
 
+### Batch 60 — a wrong password, natively, 2026-12-10
+
+- `v0.1.1` is released: both CI runs green, GitHub Release published, apps.mysoc.id ready 200. Which version the canary pod runs was not checked (no cluster access from here).
+- `flow_password::wrong_password`: the masked `login_failed` event, one point off the reputation (`flow_login::update_score`, shared with the login), the same challenge with `response_errors`, the session's data unchanged. Only for `invalid_response_action = retry`. It declines when another backend could accept the password (an enabled Kerberos source, a matching app password, an unknown backend), and rolls back and leaves to Django the attempt that reaches `failed_attempts_before_cancel`.
+- **VERIFIED** (`EXECUTOR_IDENTIFICATION=1`, three stacks): a typo before the correct password in each of the three sign-ins, and five wrong passwords from a fresh address (four native, the fifth denied by Django); responses, events, reputation and session plans equal. Strict Clippy and 62 unit tests. The full gate has NOT run on this tree; `gate/passed.json` is still `1faf739`'s, so CI refuses a release tag until it does.
+
 ### Batch 59 — the native flows under production conditions, 2026-12-10
 
 A review of `v0.1.0` found that the native login almost never ran outside the fixtures, and could answer 503. Fixed in `1faf739` and released as `v0.1.1` with the owner's OK ("gas"); the canary's ImagePolicy follows the tag.
@@ -21,7 +27,7 @@ A review of `v0.1.0` found that the native login almost never ran outside the fi
 - **VERIFIED FULL GATE** on this tree (`gate/passed.json`, reports in `rust/target/m8-jobs/gate-reality`): reads 19,786 equal + 8 nondeterministic of 19,794 (all 8 served by Django); writes 544 equal + 5 nondeterministic of 549; 0 different. Executor, invalidation and authorize PASS with Rust required; all 21 steps of the three sign-ins and sign-outs native and equal; worker PASS over 6,628 tasks; schema guards clean. Strict Clippy on every crate of the CI list, 62 ak-api unit tests.
 - Known limits: in a mixed canary a login whose steps alternate between stock and Gapura pods falls back to Django from the first foreign step, because a step only continues the exact session a Rust step wrote. The brand's `settings.locale` can translate error texts for requests without a session; not reproduced. `reputation.expiry` is taken as its default, 86,400 s.
 - Owner's decision (2026-12-10, "biarkan"): left as they are for now. The public image contains `authentik/enterprise/` (its license forbids redistribution without a subscription); rotating the secrets still present in the infra repository's history.
-- Next action, towards 100 % Rust (P3): the cold planner cache for `authorize` and `prompt=consent`; a wrong password (failure event, reputation, the challenge's error); MFA challenges (TOTP, static, WebAuthn); login steps that continue a session Django wrote, so mixed pods stay native.
+- Next action, towards 100 % Rust (P3): the cold planner cache for `authorize` and `prompt=consent`; MFA challenges (TOTP, static, WebAuthn); login steps that continue a session Django wrote, so mixed pods stay native.
 
 ### Gapura 0.1.0 and the production canary (R7), 2026-12-10
 

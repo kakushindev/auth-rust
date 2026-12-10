@@ -253,15 +253,93 @@ pub(super) fn challenge_answer(
     Ok(answer)
 }
 
+/// `get_reputation_score`: every client's score for the username.
+async fn reputation_total(conn: &mut PgConnection, username: &str) -> Result<i64, Decline> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(SUM(score), 0)::bigint FROM authentik_policies_reputation_reputation \
+         WHERE identifier = $1",
+    )
+    .bind(username)
+    .fetch_one(conn)
+    .await
+    .map_err(flow_plan::db)
+}
+
+/// `PasswordStageView._get_challenge` for the pending user. The avatar's
+/// cache writes go to `writes`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the stage view's request, flow and user"
+)]
+async fn challenge(
+    conn: &mut PgConnection,
+    ctx: &Context<'_>,
+    avatars: &str,
+    brand: Option<Uuid>,
+    flow: &flow_executor::Flow,
+    entry: &flow_plan::Entry,
+    request: &SessionRequest,
+    user_id: i32,
+    writes: &mut Vec<crate::cache::Write>,
+) -> Result<serde_json::Value, Decline> {
+    let allow_show_password: bool = sqlx::query_scalar(
+        "SELECT allow_show_password FROM authentik_stages_password_passwordstage \
+         WHERE stage_ptr_id = $1",
+    )
+    .bind(entry.stage)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(flow_plan::db)?
+    .ok_or(Decline("password stage"))?;
+    if let Some(brand) = brand {
+        let recovery: Option<Uuid> = sqlx::query_scalar(
+            "SELECT flow_recovery_id FROM authentik_brands_brand WHERE brand_uuid = $1",
+        )
+        .bind(brand)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(flow_plan::db)?;
+        if recovery.is_some() {
+            return Err(Decline("password recovery flow"));
+        }
+    }
+    let (username, name, email, attributes): (String, String, String, String) = sqlx::query_as(
+        "SELECT username, name, email, attributes::text FROM authentik_core_user WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(flow_plan::db)?;
+    let attributes: serde_json::Value =
+        serde_json::from_str(&attributes).map_err(|_| Decline("pending user attributes"))?;
+    let info = flow_executor::flow_info(conn, flow, brand, request.wrapped.get("next")).await?;
+    let avatar = avatar::resolve(
+        conn,
+        ctx.now,
+        avatars,
+        &avatar::AvatarUser {
+            username: &username,
+            name: &name,
+            email: &email,
+            attributes: &attributes,
+        },
+        writes,
+    )
+    .await?;
+    Ok(json!({
+        "flow_info": info,
+        "component": "ak-stage-password",
+        "pending_user": username,
+        "pending_user_avatar": avatar,
+        "allow_show_password": allow_show_password,
+    }))
+}
+
 /// `GET` of the password challenge.
 ///
 /// # Errors
 ///
 /// A [`Decline`] for what is not reproduced.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one Django request, kept in its order"
-)]
 pub(crate) async fn get<F: Future<Output = ExecutorAdmission>>(
     ctx: &Context<'_>,
     req: &ApiRequest<'_>,
@@ -317,61 +395,20 @@ pub(crate) async fn get<F: Future<Output = ExecutorAdmission>>(
         return Err(Decline("password session state"));
     }
     let entry = *plan.entries.get(1).ok_or(Decline("password binding"))?;
-    let password: Option<bool> = sqlx::query_scalar(
-        "SELECT allow_show_password FROM authentik_stages_password_passwordstage \
-         WHERE stage_ptr_id = $1",
-    )
-    .bind(entry.stage)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(flow_plan::db)?;
-    let allow_show_password = password.ok_or(Decline("password stage"))?;
-    if let Some(brand) = brand {
-        let recovery: Option<Uuid> = sqlx::query_scalar(
-            "SELECT flow_recovery_id FROM authentik_brands_brand WHERE brand_uuid = $1",
-        )
-        .bind(brand)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(flow_plan::db)?;
-        if recovery.is_some() {
-            return Err(Decline("password recovery flow"));
-        }
-    }
-    let profile =
-        sqlx::query("SELECT name, email, attributes::text FROM authentik_core_user WHERE id = $1")
-            .bind(user_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(flow_plan::db)?;
-    let name: String = profile.try_get(0).map_err(flow_plan::db)?;
-    let email: String = profile.try_get(1).map_err(flow_plan::db)?;
-    let attributes: serde_json::Value =
-        serde_json::from_str(&profile.try_get::<String, _>(2).map_err(flow_plan::db)?)
-            .map_err(|_| Decline("pending user attributes"))?;
-    let score: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(score), 0)::bigint FROM authentik_policies_reputation_reputation \
-         WHERE identifier = $1",
-    )
-    .bind(&username)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(flow_plan::db)?;
-    let info = flow_executor::flow_info(&mut tx, &flow, brand, request.wrapped.get("next")).await?;
     let mut writes = Vec::new();
-    let avatar = avatar::resolve(
+    let challenge = challenge(
         &mut tx,
-        ctx.now,
+        ctx,
         &tenant.avatars,
-        &avatar::AvatarUser {
-            username: &username,
-            name: &name,
-            email: &email,
-            attributes: &attributes,
-        },
+        brand,
+        &flow,
+        &entry,
+        &request,
+        user_id,
         &mut writes,
     )
     .await?;
+    let score = reputation_total(&mut tx, &username).await?;
 
     // Charge Django's throttle before anything is written.
     let mut tx = flow_executor::admit(tx, throttle).await?;
@@ -404,13 +441,183 @@ pub(crate) async fn get<F: Future<Output = ExecutorAdmission>>(
     if let Err(reason) = written {
         return flow_executor::abandon(tx, reason).await;
     }
-    let challenge = json!({
-        "flow_info": info,
-        "component": "ak-stage-password",
-        "pending_user": username,
-        "pending_user_avatar": avatar,
-        "allow_show_password": allow_show_password,
-    });
+    let answer = challenge_answer(ctx, req, &challenge, &request.key, &request.agent)?;
+    flow_executor::commit(tx, answer).await
+}
+
+/// A password the inbuilt backend refused.
+struct Attempt {
+    request: SessionRequest,
+    /// The session's data, which a failure leaves as it is.
+    expected: Vec<u8>,
+    user_id: i32,
+    username: String,
+    initial_score: i64,
+    password: String,
+    backends: Vec<String>,
+}
+
+/// Whether the stage's other backends surely refuse the password too.
+///
+/// `LDAPBackend` needs the user's `distinguishedName` attribute, and
+/// `lookup_with` requires a user without attributes.
+async fn refused_by_others(conn: &mut PgConnection, attempt: &Attempt) -> Result<bool, Decline> {
+    for backend in &attempt.backends {
+        let possible: bool = match backend.as_str() {
+            INBUILT_BACKEND | "authentik.sources.ldap.auth.LDAPBackend" => false,
+            "authentik.sources.kerberos.auth.KerberosBackend" => sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM authentik_sources_kerberos_kerberossource k \
+                 JOIN authentik_core_source s ON s.policybindingmodel_ptr_id = k.source_ptr_id \
+                 WHERE s.enabled)",
+            )
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(flow_plan::db)?,
+            // An expired match counts too: Django deletes it.
+            "authentik.core.auth.TokenBackend" => sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM authentik_core_token WHERE user_id = $1 \
+                 AND key = $2 AND intent = 'app_password')",
+            )
+            .bind(attempt.user_id)
+            .bind(&attempt.password)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(flow_plan::db)?,
+            _ => true,
+        };
+        if possible {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// `login_failed` and `challenge_invalid`: the `LOGIN_FAILED` event, one
+/// point off the reputation, and the challenge again with the error. The
+/// attempt that reaches `failed_attempts_before_cancel` goes to Django,
+/// which denies access and cancels the flow.
+async fn wrong_password<F: Future<Output = ExecutorAdmission>>(
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    flow: &flow_executor::Flow,
+    entry: flow_plan::Entry,
+    attempt: Attempt,
+    throttle: F,
+) -> Result<Answer, Decline> {
+    use ak_events::event::{Action, HttpRequest, UserRef};
+    let Attempt {
+        request,
+        expected,
+        user_id,
+        username,
+        initial_score,
+        ..
+    } = &attempt;
+    let (user_id, initial_score) = (*user_id, *initial_score);
+    if !refused_by_others(&mut tx, &attempt).await? {
+        return Err(Decline("password backend may accept"));
+    }
+    let tenant = drf::tenant(ctx, req).await?;
+    let brand = write::brand(ctx, req).await?;
+    let (stage_name, allowed, action): (String, i32, String) = sqlx::query_as(
+        "SELECT s.name, p.failed_attempts_before_cancel, b.invalid_response_action \
+         FROM authentik_stages_password_passwordstage p \
+         JOIN authentik_flows_stage s ON s.stage_uuid = p.stage_ptr_id \
+         JOIN authentik_flows_flowstagebinding b ON b.policybindingmodel_ptr_id = $2 \
+         WHERE p.stage_ptr_id = $1",
+    )
+    .bind(entry.stage)
+    .bind(entry.pbm)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(flow_plan::db)?;
+    if action != "retry" {
+        return Err(Decline("password invalid response action"));
+    }
+    let geoip = &ctx.sessions.ok_or(Decline("no GeoIP settings"))?.geoip;
+    let mut writes = Vec::new();
+    let mut challenge = challenge(
+        &mut tx,
+        ctx,
+        &tenant.avatars,
+        brand.as_ref().map(|brand| brand.uuid),
+        flow,
+        &entry,
+        request,
+        user_id,
+        &mut writes,
+    )
+    .await?;
+    challenge["response_errors"] =
+        json!({"password": [{"string": "Invalid password", "code": "invalid"}]});
+
+    let mut tx = flow_executor::admit(tx, throttle).await?;
+    let written = async {
+        if session_data(&mut tx, ctx, request, true).await? != *expected {
+            return Err(Decline("password session changed"));
+        }
+        let facts = PlanFacts {
+            pending_user_has_backend: false,
+            passkey_login: false,
+        };
+        if entry.reevaluate
+            && !reevaluate(&mut tx, ctx, &entry, &request.key, user_id, facts).await?
+        {
+            return Err(Decline("password binding removed"));
+        }
+        // `_clean_credentials` masks the password before the signal.
+        let kwargs = serde_json::Map::from_iter([
+            ("password".to_owned(), json!("********************")),
+            ("username".to_owned(), json!(username)),
+            (
+                "stage".to_owned(),
+                write::model_dict(
+                    "authentik_stages_password",
+                    "passwordstage",
+                    &json!(entry.stage.simple().to_string()),
+                    &stage_name,
+                ),
+            ),
+        ]);
+        let http = HttpRequest {
+            path: req.path,
+            method: req.method,
+            query_string: req.query,
+            user_agent: &request.agent,
+            request_id: Some(&req.request_id),
+            brand,
+            user: None,
+            session: None,
+            client_ip: &request.ip,
+        };
+        ak_events::event::new_from_http(
+            &mut tx,
+            tenant.uuid,
+            Action::Known("login_failed"),
+            "authentik.events.signals",
+            kwargs,
+            None,
+            Some(&http),
+            Some(&UserRef::Id(user_id)),
+            geoip,
+            ctx.now,
+        )
+        .await
+        .map_err(|_| Decline("login failed event"))?;
+        super::flow_login::update_score(&mut tx, ctx, tenant.uuid, &request.ip, username, -1)
+            .await?;
+        let lost = initial_score - reputation_total(&mut tx, username).await?;
+        if lost >= i64::from(allowed) {
+            return Err(Decline("password attempts exceeded"));
+        }
+        crate::cache::apply(&mut tx, &writes).await?;
+        save_session(&mut tx, ctx, &request.key, expected.clone()).await
+    }
+    .await;
+    if let Err(reason) = written {
+        return flow_executor::abandon(tx, reason).await;
+    }
     let answer = challenge_answer(ctx, req, &challenge, &request.key, &request.agent)?;
     flow_executor::commit(tx, answer).await
 }
@@ -504,9 +711,9 @@ struct PasswordSubmission {
 }
 
 /// `POST` of a correct password: `authenticate()` through the inbuilt
-/// backend, then `stage_ok()`. A wrong password, an outdated hash (Django
-/// re-hashes and saves) and any other input decline before anything is
-/// written, so Django records the failure itself.
+/// backend, then `stage_ok()`. A wrong one goes to [`wrong_password`]. An
+/// outdated hash (Django re-hashes and saves) and any other input decline
+/// before anything is written.
 ///
 /// # Errors
 ///
@@ -580,12 +787,8 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
     .fetch_optional(&mut *tx)
     .await
     .map_err(flow_plan::db)?;
-    if backends
-        .as_deref()
-        .and_then(<[String]>::first)
-        .map(String::as_str)
-        != Some(INBUILT_BACKEND)
-    {
+    let backends = backends.ok_or(Decline("password stage"))?;
+    if backends.first().map(String::as_str) != Some(INBUILT_BACKEND) {
         return Err(Decline("password backends"));
     }
     // `ModelBackend.authenticate`: the user by `username`, `check_password`
@@ -599,15 +802,30 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
     if exact != Some(user_id) {
         return Err(Decline("password natural key"));
     }
-    let password = input.password;
+    let password = input.password.clone();
     let verification = tokio::task::spawn_blocking(move || {
         ak_passwords::PasswordHashers::default().verify_password(Some(&password), Some(&hash))
     })
     .await
     .map_err(|_| Decline("password verification task"))?
     .map_err(|_| Decline("password verification"))?;
-    if !verification.is_correct || verification.must_update {
-        return Err(Decline("password verification outcome"));
+    if !verification.is_correct {
+        let attempt = Attempt {
+            request,
+            expected,
+            user_id,
+            username,
+            initial_score: score,
+            password: input.password,
+            backends,
+        };
+        return Box::pin(wrong_password(
+            ctx, req, tx, &flow, entry, attempt, throttle,
+        ))
+        .await;
+    }
+    if verification.must_update {
+        return Err(Decline("password hash update"));
     }
 
     let mut tx = flow_executor::admit(tx, throttle).await?;

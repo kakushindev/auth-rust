@@ -385,6 +385,51 @@ fn known_device_cookie(
     .map_err(|_| Decline("known device cookie"))
 }
 
+/// `update_score(request, identifier, amount)`: the reputation of this
+/// client and identifier, within the tenant's limits.
+pub(super) async fn update_score(
+    conn: &mut sqlx::PgConnection,
+    ctx: &Context<'_>,
+    tenant: uuid::Uuid,
+    ip: &str,
+    identifier: &str,
+    amount: i32,
+) -> Result<(), Decline> {
+    use ak_auth::binding::{asn_to_dict, city_to_dict};
+    let geoip = &ctx.sessions.ok_or(Decline("no GeoIP settings"))?.geoip;
+    // `city_dict(ip) or {}` and `asn_dict(ip) or {}`.
+    let invalid = |_| Decline("reputation GeoIP lookup");
+    let city = city_to_dict(geoip.city(ip).map_err(invalid)?.as_ref());
+    let asn = asn_to_dict(geoip.asn(ip).map_err(invalid)?.as_ref());
+    let expires = ctx
+        .now
+        .checked_add_signed(chrono::TimeDelta::seconds(86_400))
+        .ok_or(Decline("reputation expiry"))?;
+    sqlx::query(
+        "WITH l AS (SELECT reputation_lower_limit AS low, reputation_upper_limit AS high, \
+           GREATEST(reputation_lower_limit, LEAST(reputation_upper_limit, $9)) AS amount \
+           FROM authentik_tenants_tenant WHERE tenant_uuid = $6) \
+         INSERT INTO authentik_policies_reputation_reputation AS r (expiring, reputation_uuid, \
+           identifier, ip, ip_geo_data, ip_asn_data, score, expires, updated) \
+         SELECT true, $1, $2, $3::inet, $7, $8, l.amount, $4, $5 FROM l \
+         ON CONFLICT (ip, identifier) DO UPDATE SET score = (SELECT GREATEST(l.low, \
+           LEAST(l.high, r.score + l.amount)) FROM l), updated = EXCLUDED.updated",
+    )
+    .bind(uuid::Uuid::new_v4())
+    .bind(identifier)
+    .bind(ip)
+    .bind(expires)
+    .bind(ctx.now)
+    .bind(tenant)
+    .bind(sqlx::types::Json(city))
+    .bind(sqlx::types::Json(asn))
+    .bind(amount)
+    .execute(conn)
+    .await
+    .map_err(flow_plan::db)?;
+    Ok(())
+}
+
 /// The `user_login` GET: `do_login`, `login()` and its receivers, then
 /// `_flow_done`'s final redirect.
 ///
@@ -409,7 +454,6 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
     username: String,
     throttle: F,
 ) -> Result<Answer, Decline> {
-    use ak_auth::binding::{asn_to_dict, city_to_dict};
     use ak_events::event::{Action, HttpRequest, UserRef};
     use serde_json::{Map, json};
     // `_flow_done`: `next` must be a relative path `redirect()` keeps.
@@ -480,10 +524,6 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
             Some(token) => is_known_device_token(&token, &install_id, entry.stage, &uid, ctx.now)?,
             None => false,
         };
-    // `city_dict(ip) or {}` and `asn_dict(ip) or {}`.
-    let invalid = |_| Decline("login GeoIP lookup");
-    let geo_data = city_to_dict(geoip.city(&request.ip).map_err(invalid)?.as_ref());
-    let asn_data = asn_to_dict(geoip.asn(&request.ip).map_err(invalid)?.as_ref());
 
     let mut tx = flow_executor::admit(tx, throttle).await?;
     let now = ctx.now;
@@ -524,7 +564,10 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
         };
         let kwargs = Map::from_iter([
             ("auth_method".to_owned(), json!("password")),
-            ("auth_method_args".to_owned(), json!({"known_device": known_device})),
+            (
+                "auth_method_args".to_owned(),
+                json!({"known_device": known_device}),
+            ),
         ]);
         let written = ak_events::event::new_from_http(
             &mut tx,
@@ -589,35 +632,7 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
             .execute(&mut *tx)
             .await
             .map_err(flow_plan::db)?;
-        // `update_score(request, username, 1)`.
-        sqlx::query(
-            "INSERT INTO authentik_policies_reputation_reputation (expiring, reputation_uuid, \
-             identifier, ip, ip_geo_data, ip_asn_data, score, expires, updated) \
-             SELECT true, $1, $2, $3::inet, $7, $8, \
-             GREATEST(t.reputation_lower_limit, LEAST(t.reputation_upper_limit, 1)), $4, $5 \
-             FROM authentik_tenants_tenant t WHERE t.tenant_uuid = $6 \
-             ON CONFLICT (ip, identifier) DO UPDATE SET score = GREATEST( \
-               (SELECT reputation_lower_limit FROM authentik_tenants_tenant WHERE tenant_uuid = $6), \
-               LEAST((SELECT reputation_upper_limit FROM authentik_tenants_tenant WHERE tenant_uuid = $6), \
-                     authentik_policies_reputation_reputation.score + \
-                     GREATEST((SELECT reputation_lower_limit FROM authentik_tenants_tenant WHERE tenant_uuid = $6), \
-                              LEAST((SELECT reputation_upper_limit FROM authentik_tenants_tenant WHERE tenant_uuid = $6), 1)))), \
-               updated = EXCLUDED.updated",
-        )
-        .bind(uuid::Uuid::new_v4())
-        .bind(&username)
-        .bind(&request.ip)
-        .bind(
-            now.checked_add_signed(chrono::TimeDelta::seconds(86_400))
-                .ok_or(Decline("reputation expiry"))?,
-        )
-        .bind(now)
-        .bind(tenant.uuid)
-        .bind(sqlx::types::Json(geo_data))
-        .bind(sqlx::types::Json(asn_data))
-        .execute(&mut *tx)
-        .await
-        .map_err(flow_plan::db)?;
+        update_score(&mut tx, ctx, tenant.uuid, &request.ip, &username, 1).await?;
         Ok(new_key)
     }
     .await;

@@ -13,7 +13,8 @@ FLOW_SLUG = "default-authentication-flow"
 DESTINATION = "/"
 FLOW_URL = f"/api/v3/flows/executor/{FLOW_SLUG}/?" + urlencode({"query": urlencode({"next": DESTINATION})})
 STACKS = {"ref": "API_REF_HTTP", "ref2": "API_REF2_HTTP", "cand": "API_CAND_HTTP"}
-STEPS = ("identification GET", "identification POST", "password GET", "password POST", "validation GET", "login GET", "logout GET")
+STEPS = ("identification GET", "identification POST", "password GET", "password POST", "validation GET", "login GET", "logout GET",
+         "wrong password POST")
 FIXTURE_PASSWORD = "m8-test-password"
 USER_AGENT = "authentik-executor-fixture"
 # One browser signs in three times. Production logins look like the second:
@@ -183,6 +184,56 @@ def inspect_login(stack, container, old_key, new_key):
              if line.startswith("[login-state] ")]
     if result.returncode or len(lines) != 1:
         raise RuntimeError(f"{stack} could not inspect the login session: {result.stderr[-2000:]}")
+    return json.loads(lines[0])
+
+
+def django_inspect_failure():
+    """Inside the fixture's Django shell: what a refused password leaves."""
+    import json
+    import sys
+    from datetime import timedelta
+
+    from django.utils.timezone import now
+
+    from authentik.core.models import AuthenticatedSession, Session
+    from authentik.events.models import Event
+    from authentik.policies.reputation.models import Reputation
+
+    key, username, agent = json.load(sys.stdin)
+    session = Session.objects.filter(session_key=key).first()
+    events = Event.objects.filter(action="login_failed", context__http_request__user_agent=agent).order_by("-created")
+    event = events.first()
+    context = dict(event.context)
+    request = dict(context.pop("http_request"))
+    request_id = request.pop("request_id", None)
+    scores = Reputation.objects.filter(identifier=username).order_by("ip")
+    print("[failure-state] " + json.dumps({
+        "session": session is not None and session.expires > now(),
+        "authenticated": AuthenticatedSession.objects.filter(session_id=key).exists(),
+        "events": events.count(),
+        "event": {
+            "app": event.app, "user": event.user, "brand": event.brand, "client_ip": event.client_ip,
+            "context": context, "http_request": request, "has_request_id": bool(request_id),
+            "recent": now() - event.created < timedelta(minutes=5),
+            "retention_days": round((event.expires - event.created).total_seconds() / 86400),
+        },
+        "reputation": list(scores.values("ip", "score", "ip_geo_data", "ip_asn_data")),
+        "reputation_dates": [abs(score.expires - score.updated - timedelta(days=1)) < timedelta(days=1)
+                             for score in scores],
+    }, allow_nan=False, sort_keys=True, default=str))
+
+
+def inspect_failure(stack, container, key):
+    result = subprocess.run(
+        ["docker", "exec", "-i", container, "python", "-m", "manage", "shell", "-c",
+         inspect.getsource(django_inspect_failure) + "\ndjango_inspect_failure()"],
+        input=json.dumps([key, FIXTURE_USER["username"], USER_AGENT]),
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    lines = [line.removeprefix("[failure-state] ") for line in result.stdout.splitlines()
+             if line.startswith("[failure-state] ")]
+    if result.returncode or len(lines) != 1:
+        raise RuntimeError(f"{stack} could not inspect the refused password: {result.stderr[-2000:]}")
     return json.loads(lines[0])
 
 
@@ -383,8 +434,52 @@ def sign_in(stack, port, container, request_challenge, session_key, headers, log
                     "allow_show_password": False,
                 }
                 assert response["body"] == expected_challenge, f"{stack} unexpected password challenge for the fixture user"
+                # One typo first: the challenge comes back with the error and
+                # the correct password still signs in.
+                refused, cookie = request_challenge(port, DESTINATION, cookie, submission={
+                    "component": "ak-stage-password", "password": "not " + FIXTURE_PASSWORD})
+                routes[STEPS[7]] = refused.pop("rust")
+                assert refused["body"] == {**expected_challenge, "response_errors": {
+                    "password": [{"string": "Invalid password", "code": "invalid"}]}}, f"{stack} refused password"
+                failure = inspect_failure(stack, container, key)
+                assert failure["events"] == logins and not failure["authenticated"], f"{stack} refused password state"
+                failure["plan"] = inspect_session(stack, container, key)
+                assert failure["plan"]["plan"] == expected_plan, f"{stack} refused password changed the plan"
+                steps[STEPS[7]] = {"response": refused, "state": failure}
             assert plan == expected_plan, f"{stack} {step} has an unexpected remaining plan or pending user"
     return steps, routes
+
+
+def lock_out(stack, port, request_challenge, session_key):
+    """Five wrong passwords from one address: the fifth reaches
+    `failed_attempts_before_cancel` and denies access."""
+    container = fixture_container(stack, port)
+    cookie = None
+    answers = []
+    headers = {"X-Forwarded-For": "9.9.9.9"}
+    identification = {"component": "ak-stage-identification", "uid_field": FIXTURE_USER["username"]}
+    wrong = {"component": "ak-stage-password", "password": "wrong"}
+    for submission in (None, identification, None, *[wrong] * 5):
+        response, cookie = request_challenge(port, DESTINATION, cookie, submission=submission, extra_headers=headers)
+        route = response.pop("rust")
+        if submission is wrong:
+            answers.append({"response": response, "state": inspect_failure(stack, container, session_key(cookie)),
+                            "route": route})
+    assert answers[-1]["response"]["body"]["component"] == "ak-stage-access-denied", f"{stack} did not lock out"
+    return answers
+
+
+def compare_lock_out(report, request_challenge, session_key, require_rust):
+    runs = {stack: lock_out(stack, int(os.environ[port]), request_challenge, session_key)
+            for stack, port in STACKS.items()}
+    routes = [answer.pop("route") for answer in runs["cand"]]
+    for stack in ("ref", "ref2"):
+        for answer in runs[stack]:
+            answer.pop("route")
+    same = {"references_equal": runs["ref"] == runs["ref2"], "candidate_equal": runs["ref"] == runs["cand"]}
+    report["cases"].append({"case": "five wrong passwords", **same, "candidate_rust_routes": routes})
+    # Django denies the last one itself.
+    return all(same.values()) and (not require_rust or routes == ["flow_executor"] * 4 + [None])
 
 
 def compare_identification_submit(report, probe, request_challenge, session_key, *, require_rust):
@@ -400,7 +495,8 @@ def compare_identification_submit(report, probe, request_challenge, session_key,
             for label, left, right in (("ref vs ref2", ref, ref2), ("cand vs ref", cand, ref), ("cand vs ref2", cand, ref2))
         }
         candidate_routes = runs["cand"][index][1]
-        route_matches = list(candidate_routes.values()) == ["flow_executor"] * 6 + ["flow_invalidation"]
+        route_matches = candidate_routes == {
+            step: "flow_invalidation" if step == STEPS[6] else "flow_executor" for step in STEPS}
         password_states = {stack: steps[STEPS[2]]["state"] for stack, steps in (("ref", ref), ("ref2", ref2), ("cand", cand))}
         report["cases"].append({
             "case": name,
@@ -416,4 +512,5 @@ def compare_identification_submit(report, probe, request_challenge, session_key,
             "differences": differences,
         })
         valid &= not any(differences.values()) and (route_matches or not require_rust)
+    valid &= compare_lock_out(report, request_challenge, session_key, require_rust)
     return valid
