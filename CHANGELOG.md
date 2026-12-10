@@ -7,6 +7,11 @@ version it is compatible with; the database schema is that version's.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
+Compatible with **authentik 2026.2.7**. Recommended for every 0.1.0
+installation: 0.1.0 can answer 503 to a login while Django is slow.
+
 ### Fixed
 
 - A login step no longer answers 503 when Django is slow or a lock is busy:
@@ -73,5 +78,6 @@ stock 2026.2.7 image: median latency 14 to 238 times lower and throughput 13
 to 214 times higher on the native endpoints; forwarded endpoints unchanged;
 peak memory equal (736 MiB vs 740 MiB).
 
-[Unreleased]: https://github.com/kakushindev/auth-rust/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/kakushindev/auth-rust/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/kakushindev/auth-rust/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/kakushindev/auth-rust/releases/tag/v0.1.0

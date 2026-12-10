@@ -106,7 +106,7 @@ at version 2026.2.7 and change the **server** image:
 ```yaml
 services:
   server:
-    image: ghcr.io/kakushindev/gapura:0.1.0
+    image: ghcr.io/kakushindev/gapura:0.1.1
     command: server
     # everything else unchanged
   worker:
@@ -120,7 +120,7 @@ services:
 server:
   image:
     repository: ghcr.io/kakushindev/gapura
-    tag: "0.1.0"
+    tag: "0.1.1"
 global:
   image:
     tag: "2026.2.7"   # the worker stays on stock authentik

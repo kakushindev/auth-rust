@@ -8,7 +8,7 @@ Resume on `main` after merging P3 Batch 58 (`claude/p3-oauth2-authorize-73bfa8`,
 
 ### Batch 59 — the native flows under production conditions, 2026-12-10
 
-A review of `v0.1.0` found that the native login almost never ran outside the fixtures, and could answer 503. Fixed on `main`, **not released**: production stays on `0.1.0` until a new tag.
+A review of `v0.1.0` found that the native login almost never ran outside the fixtures, and could answer 503. Fixed in `1faf739` and released as `v0.1.1` with the owner's OK ("gas"); the canary's ImagePolicy follows the tag.
 
 - **No more 503 from a login step.** `flow_executor::{admit, abandon, commit}` replace every `unavailable()`: when the throttle probe has no answer within 250 ms, a lock is busy or a write fails, the step rolls back and Django serves the request (its throttle may be debited twice). Only a commit whose outcome is unknown (connection lost) still answers 503, since that request must not run again.
 - **Language.** `drf::language` is Django's `get_language_from_request` over the image's supported list. `en` and `id` are served; other languages decline. authentik has no Indonesian catalog, so for `id` only Django's and DRF's messages change: `localize` sets `Content-Language`, and answers with an error status decline (except OAuth2 views, whose texts are not translated). `rbac/permissions` declines for `id`, because it lists model names (`user` is `pengguna`).
@@ -20,7 +20,7 @@ A review of `v0.1.0` found that the native login almost never ran outside the fi
 - Harness: the read suite runs every case with an Indonesian `Accept-Language`; the identification suite signs in and out three times (cold; returning Indonesian browser on 8.8.8.8 with a warm cache; a forged device cookie with a plan Django cached); the executor suite freezes gunicorn for 1.5 s and requires a 200; authorize has two PKCE cases.
 - **VERIFIED FULL GATE** on this tree (`gate/passed.json`, reports in `rust/target/m8-jobs/gate-reality`): reads 19,786 equal + 8 nondeterministic of 19,794 (all 8 served by Django); writes 544 equal + 5 nondeterministic of 549; 0 different. Executor, invalidation and authorize PASS with Rust required; all 21 steps of the three sign-ins and sign-outs native and equal; worker PASS over 6,628 tasks; schema guards clean. Strict Clippy on every crate of the CI list, 62 ak-api unit tests.
 - Known limits: in a mixed canary a login whose steps alternate between stock and Gapura pods falls back to Django from the first foreign step, because a step only continues the exact session a Rust step wrote. The brand's `settings.locale` can translate error texts for requests without a session; not reproduced. `reputation.expiry` is taken as its default, 86,400 s.
-- Open for the owner: the public image contains `authentik/enterprise/` (its license forbids redistribution without a subscription); rotating the secrets still present in the infra repository's history.
+- Owner's decision (2026-12-10, "biarkan"): left as they are for now. The public image contains `authentik/enterprise/` (its license forbids redistribution without a subscription); rotating the secrets still present in the infra repository's history.
 - Next action, towards 100 % Rust (P3): the cold planner cache for `authorize` and `prompt=consent`; a wrong password (failure event, reputation, the challenge's error); MFA challenges (TOTP, static, WebAuthn); login steps that continue a session Django wrote, so mixed pods stay native.
 
 ### Gapura 0.1.0 and the production canary (R7), 2026-12-10
