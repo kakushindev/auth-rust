@@ -77,6 +77,12 @@ Reconcile that one first and wait for it; a forced reconcile of
 `apps-mysoc-authentik` alone can run before the parent and apply SOPS
 secrets still encrypted (it happened on the first deploy, 2026-12-10).
 
+Every authentik pod, the canary included, must run on `ctb-sin-vps01`
+(`nodeSelector`), next to the database. On the home node each query is 20–57 ms
+slower and logins time out (2026-12-10). With vps01 at about 85 % memory, the
+canary replaces one stock server replica: the server runs 1 stock replica (HPA
+off) plus `gapura-server-canary`, so Gapura takes about half the traffic.
+
 Promotion to every server replica is a reviewed change: set
 `server.image.repository: ghcr.io/kakushindev/gapura` and `server.image.tag` in
 `release.yaml` (and move the image-policy marker there), then scale the canary
