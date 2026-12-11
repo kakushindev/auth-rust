@@ -57,7 +57,7 @@ outpost API and websockets, 1.5 % users).
 | **C. Worker actors** | the 32 remaining non-Enterprise actors (P5, M13) | `ak-worker/src/actors/`, `tests/worker/` | step 0 |
 | **D. Admin CRUD generator** | a generator that reads each serializer and viewset from the reference image and emits the engine spec; then the ~1,000 admin operations in batches (P8, M16) | `scripts/gen_crud/`, `views/generated/`, `tests/api/generated/` | step 0 |
 | **E. Protocols** | SAML provider, OAuth/SAML/LDAP sources, SCIM, blueprints (P7, M12, M14) | `views/saml/`, `views/sources/`, `crates/ak-blueprints/` | step 0; starts when one of A–D finishes |
-| **F. Expressions** | policies and property mappings written in Python by admins (P6, M9b) | `crates/ak-expr/` | owner decision below |
+| **F. Expressions** | the Python-subset expression engine for admin-written policies and property mappings, with its corpus differential (P6, M9b; R1 decided: full Rust, no embedded CPython) | `crates/ak-expr/` | step 0 |
 
 Rules:
 
@@ -92,11 +92,17 @@ the owner's review and merge rate, and stream E starting late.
 
 ## Decisions for the owner
 
-1. Expressions (stream F): keep an embedded Python interpreter only for
-   admin-written expressions, or build the Python-subset engine (R1,
-   4–8 weeks, the largest risk).
-2. Equivalence bar: whether error texts that no client reads may differ, or
+1. Equivalence bar: whether error texts that no client reads may differ, or
    stay byte-identical.
-3. Merging: the owner merges each pull request, or auto-merge after a green
+2. Merging: the owner merges each pull request, or auto-merge after a green
    gate.
-4. Number of parallel sessions, and whether `home-bm-hlp01` may run CI jobs.
+3. Number of parallel sessions, and whether `home-bm-hlp01` may run CI jobs.
+
+## Phases and milestones
+
+Every stream maps to the P phases and M milestones of
+[MIGRATION_PLAN.md](MIGRATION_PLAN.md): A = P4 (M15), B = P3 rest (M9, M10,
+M11), C = P5 (M13), D = P8 (M8 rest, M16), E = P7 (M12, M14, M15), F = P6
+(M9b); step 0 is phase PF. Streams record progress in
+`docs/streams/<stream>.md`; only the coordinating session updates the State
+columns of the plan, at merge or release.
