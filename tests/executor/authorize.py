@@ -603,7 +603,7 @@ def exercise_explicit_consent(stack, port, cookie, key):
                  "ttl": round(code_ttl)},
         "event": {k: v for k, v in event.items() if k not in ("request_id", "created")},
     }
-    return comparable, init["rust"]
+    return comparable, init["rust"], shown["rust"]
 
 
 def seeded_requests(reference):
@@ -674,15 +674,22 @@ def compare_authorize(report, stacks, session_key, *, require_rust):
         }
         ref, ref2, cand = (results[stack][0] for stack in ("ref", "ref2", "cand"))
         route = results["cand"][1]
+        challenge_route = results["cand"][2]
+        require_challenge = os.environ.get("AUTHORIZE_REQUIRE_CONSENT_CHALLENGE_RUST") == "1"
         report["cases"].append({
             "case": "explicit consent on the warm implicit-consent flow",
             "references_equal": ref == ref2,
             "candidate_equal": ref == cand,
             "candidate_rust_route": route,
             "native_authorize_required": require_rust,
+            "candidate_challenge_rust_route": challenge_route,
+            "native_challenge_required": require_challenge,
+            "reference_challenge_headers": ref["challenge"]["response"]["headers"],
+            "candidate_challenge_headers": cand["challenge"]["response"]["headers"],
             "differences": changed_paths(ref, cand),
             "reference_differences": changed_paths(ref, ref2),
         })
         report["explicit_consent_sample"] = ref
         valid &= ref == ref2 == cand and (not require_rust or route == "oauth2_authorize")
+        valid &= not require_challenge or challenge_route == "flow_consent"
     return valid and seeded_ok

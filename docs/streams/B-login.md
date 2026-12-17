@@ -112,3 +112,20 @@ Earlier batches: `CHECKPOINT.md` Batches 58–60.
   identification gate now includes WebAuthn.
 - Next: WebAuthn assertion validation, the remaining consent executor stages
   and non-expression policies in P3.
+
+## Batch 67: display the one-time OAuth consent challenge (2026-12-18)
+
+- Rust renders the first challenge for an authenticated user with the
+  two-stage explicit OAuth consent plan. It saves a fresh token and the
+  wrapped query while preserving the existing bindings, session, and
+  history. Django handles approval, subsequent challenge requests, and
+  fulfillment. Other plans continue through Django.
+- The baseline `recovery-consent-challenge-red-452e9cb0334a` matched
+  both Django references and missed native challenge routing. Snapshot
+  `6eae9fdd8392` passed build, unit tests, strict Clippy, all six
+  authorize cases, and the schema guards. The flow gate requires native
+  display and exercises the rest of the consent flow through code issuance.
+- Combined verification with the WebAuthn and code MFA paths runs as
+  `recovery-consent-integration-5b18264a8473`. Next open work in this
+  stream includes consent approval, WebAuthn assertion validation, and
+  application reputation policy evaluation.

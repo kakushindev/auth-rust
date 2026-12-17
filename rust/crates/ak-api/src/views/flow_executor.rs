@@ -64,7 +64,7 @@ pub(super) fn new_session_key() -> Result<String, Decline> {
 #[derive(sqlx::FromRow)]
 pub(super) struct Flow {
     pub(super) flow_uuid: Uuid,
-    title: String,
+    pub(super) title: String,
     background: String,
     layout: String,
 }

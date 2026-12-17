@@ -61,7 +61,7 @@ impl Origin {
             .get(APPLICATION)
             .map(|value| {
                 let shown = application(&value)?;
-                Some((carried(&value, APPLICATION_DEPTH)?, shown))
+                Some((carried(&value, APPLICATION_DEPTH, false)?, shown))
             })
             .map(|read| read.ok_or(Decline("flow session application")))
             .transpose()?;
@@ -111,7 +111,7 @@ pub(super) fn encode(query: &QueryDict, history: Option<Vec<Obj>>, plan: Obj) ->
 }
 
 /// The wrapped query as Django pickles its `QueryDict`.
-fn query_pickle(query: &QueryDict) -> Obj {
+pub(super) fn query_pickle(query: &QueryDict) -> Obj {
     let mut items = Vec::new();
     let mut data = Vec::new();
     for name in query.keys() {
@@ -188,21 +188,29 @@ fn application(value: &Pickle) -> Option<Application> {
 /// A value read from a pickle, to be written again. Model instances lose
 /// their cached relations (the application and its provider refer to each
 /// other), which Django then reads from the database.
-fn carried(value: &Pickle, depth: usize) -> Option<Obj> {
+/// Preserve the active consent plan's saved state and unsaved stage relations.
+pub(super) fn carry_consent(value: &Pickle) -> Option<Obj> {
+    carried(value, 24, true)
+}
+
+fn carried(value: &Pickle, depth: usize, keep_model_state: bool) -> Option<Obj> {
     let depth = depth.checked_sub(1)?;
     let list = |items: &[Pickle]| -> Option<Vec<Obj>> {
-        items.iter().map(|item| carried(item, depth)).collect()
+        items
+            .iter()
+            .map(|item| carried(item, depth, keep_model_state))
+            .collect()
     };
     let dict = |items: &[(Pickle, Pickle)]| -> Option<Vec<(Obj, Obj)>> {
         items
             .iter()
             .map(|(key, item)| {
-                let item = if key.as_str() == Some("_state") {
+                let item = if !keep_model_state && key.as_str() == Some("_state") {
                     model_state(item)?
                 } else {
-                    carried(item, depth)?
+                    carried(item, depth, keep_model_state)?
                 };
-                Some((carried(key, depth)?, item))
+                Some((carried(key, depth, keep_model_state)?, item))
             })
             .collect()
     };
@@ -226,10 +234,10 @@ fn carried(value: &Pickle, depth: usize) -> Option<Obj> {
             {
                 return None;
             }
-            let called = Box::new(carried(&object.callable, depth)?);
+            let called = Box::new(carried(&object.callable, depth, keep_model_state)?);
             let args = list(&object.args.items()?)?;
             let state = match &object.state {
-                Some(state) => Some(Box::new(carried(state, depth)?)),
+                Some(state) => Some(Box::new(carried(state, depth, keep_model_state)?)),
                 None => None,
             };
             match object.construct {
@@ -245,6 +253,11 @@ fn carried(value: &Pickle, depth: usize) -> Option<Obj> {
                 },
             }
         }
+        Pickle::Set(items) if keep_model_state => Obj::Reduce {
+            callable: Box::new(Obj::global("builtins", "set")),
+            args: vec![Obj::List(list(&items.borrow())?)],
+            state: None,
+        },
         Pickle::ByteArray(_) | Pickle::Set(_) | Pickle::FrozenSet(_) => return None,
     })
 }

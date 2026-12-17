@@ -63,8 +63,8 @@ const GITHUB_SCOPES: &[&str] = &["user", "read:user", "user:email", "read:org"];
 /// The module `Event.new` records for the authorization event.
 const EVENT_APP: &str = "authentik.providers.oauth2.views.authorize";
 
-const SESSION_KEY_PLAN: &str = "authentik/flows/plan";
-const SESSION_KEY_GET: &str = "authentik/flows/get";
+pub(super) const SESSION_KEY_PLAN: &str = "authentik/flows/plan";
+pub(super) const SESSION_KEY_GET: &str = "authentik/flows/get";
 const SESSION_KEY_HISTORY: &str = "authentik/flows/history";
 const SESSION_LOGIN_EVENT: &str = "login_event";
 
@@ -461,15 +461,15 @@ async fn unbound_flow(conn: &mut sqlx::PgConnection, flow: Uuid) -> Result<(), D
 
 /// The session the middlewares resolve to the user, with what saving it
 /// after the view needs.
-struct LiveSession {
-    key: String,
-    user_id: i32,
-    data: Vec<u8>,
+pub(super) struct LiveSession {
+    pub(super) key: String,
+    pub(super) user_id: i32,
+    pub(super) data: Vec<u8>,
     save: ak_auth::session::SessionSave,
     expiry_age: Option<f64>,
 }
 
-async fn live_session(
+pub(super) async fn live_session(
     ctx: &Context<'_>,
     req: &ApiRequest<'_>,
     tx: &mut sqlx::PgConnection,
@@ -775,7 +775,7 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     flow_executor::commit(tx, answer).await
 }
 
-async fn save_authorize_session(
+pub(super) async fn save_authorize_session(
     conn: &mut sqlx::PgConnection,
     ctx: &Context<'_>,
     live: &LiveSession,
@@ -806,6 +806,30 @@ async fn redirect_answer(
     agent: &str,
     location: String,
 ) -> Result<Answer, Decline> {
+    let cookies = session_cookies(ctx, req, live, agent, 302).await?;
+    let mut headers = drf::view_headers();
+    for (name, value) in &mut headers {
+        if *name == "content-type" {
+            "text/html; charset=utf-8".clone_into(value);
+        }
+    }
+    headers.push(("location", location));
+    headers.extend(cookies.into_iter().map(|c| ("set-cookie", c)));
+    Ok(Answer {
+        status: 302,
+        headers,
+        body: Vec::new(),
+    })
+}
+
+/// Session middleware response for a modified, authenticated session.
+pub(super) async fn session_cookies(
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    live: &LiveSession,
+    agent: &str,
+    status: u16,
+) -> Result<Vec<String>, Decline> {
     let settings = ctx.sessions.ok_or(Decline("authorize session settings"))?;
     let install_id = ak_auth::session::install_id(ctx.pool)
         .await
@@ -826,7 +850,7 @@ async fn redirect_answer(
             session_key: Some(&live.key),
             user_uid: Some(&uid),
             expiry_age: live.expiry_age,
-            status: 302,
+            status,
             secure,
             web_path: ctx.web_path,
             cookie_domain: settings.cookie_domain.as_deref(),
@@ -836,19 +860,7 @@ async fn redirect_answer(
     )
     .map_err(|_| Decline("authorize session cookie"))?;
 
-    let mut headers = drf::view_headers();
-    for (name, value) in &mut headers {
-        if *name == "content-type" {
-            "text/html; charset=utf-8".clone_into(value);
-        }
-    }
-    headers.push(("location", location));
-    headers.extend(effect.cookies.into_iter().map(|c| ("set-cookie", c)));
-    Ok(Answer {
-        status: 302,
-        headers,
-        body: Vec::new(),
-    })
+    Ok(effect.cookies)
 }
 
 /// The session starts at the consent stage. No code exists before approval.
@@ -1200,7 +1212,7 @@ pub(super) fn history_entries(
     ]
 }
 
-fn stage_marker() -> Obj {
+pub(super) fn stage_marker() -> Obj {
     Obj::NewObj {
         cls: Box::new(Obj::global("authentik.flows.markers", "StageMarker")),
         args: Vec::new(),

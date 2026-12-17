@@ -23,6 +23,7 @@ pub mod events_notification_transports;
 pub mod events_notification_transports_write;
 pub mod events_notifications;
 pub mod events_notifications_write;
+pub(super) mod flow_consent;
 pub(super) mod flow_executor;
 mod flow_login;
 pub(super) mod flow_logout;

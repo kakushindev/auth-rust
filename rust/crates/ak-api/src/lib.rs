@@ -65,7 +65,10 @@ pub fn handles(method: &str, path: &str) -> bool {
     if is_initial_flow_executor_path(path) {
         return matches!(method, "GET" | "POST");
     }
-    if path == views::flow_logout::PATH || path == views::oauth2_authorize::PATH {
+    if path == views::flow_logout::PATH
+        || path == views::oauth2_authorize::PATH
+        || views::flow_consent::slug(path).is_some()
+    {
         return method == "GET";
     }
     endpoint::find(method, path).is_some()
@@ -119,6 +122,17 @@ async fn serve_localized(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Outcome {
         match Box::pin(views::oauth2_authorize::get(ctx, req)).await {
             Ok(answer) => Outcome::Serve {
                 route: "oauth2_authorize",
+                answer,
+            },
+            Err(reason) => Outcome::Decline(reason),
+        }
+    } else if req.method == "GET"
+        && drf::has_session_cookie(req.headers)
+        && let Some(slug) = views::flow_consent::slug(req.path)
+    {
+        match Box::pin(views::flow_consent::get(ctx, req, slug)).await {
+            Ok(answer) => Outcome::Serve {
+                route: "flow_consent",
                 answer,
             },
             Err(reason) => Outcome::Decline(reason),
