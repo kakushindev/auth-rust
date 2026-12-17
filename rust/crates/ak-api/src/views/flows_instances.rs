@@ -31,7 +31,7 @@ use crate::{
 const ALLOW_LIST: &str = "GET, POST, HEAD, OPTIONS";
 const ALLOW_DETAIL: &str = "GET, PUT, PATCH, DELETE, HEAD, OPTIONS";
 
-const MODEL: Model<'static> = Model {
+pub(super) const MODEL: Model<'static> = Model {
     app_label: "authentik_flows",
     model_name: "flow",
     ctype_app_label: "authentik_flows",

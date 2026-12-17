@@ -212,18 +212,27 @@ def main():
         elif options.identification_submit or options.identification_require_rust:
             check = runpy.run_path(str(Path(__file__).with_name("identification_submit.py")))
             sso = runpy.run_path(str(Path(__file__).with_name("sso_login.py")))
-            # All run, so one report shows every difference. EXECUTOR_ONLY=mfa
-            # runs the TOTP logins alone, for a quick iteration.
+            # Run all cases by default. EXECUTOR_ONLY also allows a focused
+            # iteration on successful MFA logins or a wrong code.
             only = os.environ.get("EXECUTOR_ONLY")
-            logins = only == "mfa" or check["compare_identification_submit"](
-                report, probe, request_challenge, session_key, require_rust=options.identification_require_rust,
-            )
-            started = only == "mfa" or sso["compare_sso_login"](
-                report, STACKS, session_key, require_rust=options.identification_require_rust)
+            require_rust = options.identification_require_rust
             mfa = runpy.run_path(str(Path(__file__).with_name("mfa_login.py")))
-            with_totp = mfa["compare_mfa_login"](report, STACKS, sso["send"], session_key,
-                                                 require_rust=options.identification_require_rust)
-            if logins and started and with_totp:
+            failure = runpy.run_path(str(Path(__file__).with_name("mfa_failure.py")))
+            logins = started = mfa_success = mfa_retry = True
+            if only not in ("mfa", "mfa-failure"):
+                logins = check["compare_identification_submit"](
+                    report, probe, request_challenge, session_key, require_rust=require_rust,
+                )
+                started = sso["compare_sso_login"](report, STACKS, session_key, require_rust=require_rust)
+            if only != "mfa-failure":
+                mfa_success = mfa["compare_mfa_login"](
+                    report, STACKS, sso["send"], session_key, require_rust=require_rust,
+                )
+            if only != "mfa":
+                mfa_retry = failure["compare_wrong_code"](
+                    report, STACKS, sso["send"], session_key, mfa, require_rust=require_rust,
+                )
+            if logins and started and mfa_success and mfa_retry:
                 report["outcome"] = "PASS"
         elif options.concurrent:
             if compare_concurrent(report, require_rust=True):

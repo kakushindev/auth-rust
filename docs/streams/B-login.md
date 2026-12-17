@@ -66,3 +66,31 @@ Earlier batches: `CHECKPOINT.md` Batches 58–60.
   job `recovery-mfa-f16833b541c2-083308`: build, 78 unit tests, strict Clippy,
   all four MFA differential cases, and three schema checks passed.
   Next in this stream: wrong code retry and interactive consent.
+
+## Batch 64: retry a wrong MFA code (2026-12-17)
+
+- On the default validation stage with retry enabled, a wrong code records
+  each checked device's failure, emits the failed login event, deducts
+  reputation twice as Django does, and keeps the session at the same
+  challenge. Both Django references preserved the unused recovery tokens.
+- `recovery-retry-red-d8f3f78fea2e` matched response and state and failed
+  native route coverage. `recovery-mfa-retry-848f3ba0956a` passed build,
+  unit tests, strict Clippy, the wrong-code differential and schema guards.
+  The standard identification suite now includes the retry case.
+
+## Batch 65: start explicit OAuth2 consent (2026-12-17)
+
+- A signed-in user requesting `prompt=consent` on a warm empty authorization
+  flow receives the flow-shell redirect from Rust. The session carries the
+  one-time consent and OAuth fulfillment stages. Django renders the prompt
+  and fulfills the authorization after approval. Both native authorize
+  paths use the same HTTP(S) redirect validation.
+- `recovery-followup-red-e954da17c6aa-083327` matched the Django responses
+  but missed native routing for explicit consent. `recovery-consent-b43d7e21f5ef`
+  passed build, unit tests, strict Clippy, all six authorize cases, and the
+  schema guards on the combined runtime tree. The flows CI group now runs
+  the explicit consent case.
+- Integration job `recovery-combined-b43d7e21f5ef` covers login,
+  invalidation, and authorization. Next in P3: the consent executor,
+  WebAuthn, and non-expression policies. The first single-device WebAuthn
+  challenge is in progress on `codex/p3-webauthn`.

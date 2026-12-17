@@ -37,6 +37,7 @@ mod oauth2_app_password;
 mod oauth2_assertion_signature;
 pub(super) mod oauth2_authorize;
 mod oauth2_code;
+mod oauth2_consent_models;
 pub mod oauth2_discovery;
 mod oauth2_generated_user;
 pub mod oauth2_introspect;

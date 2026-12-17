@@ -1,4 +1,4 @@
-//! `OAuth2` `authorize` for a logged-in session (P3 / M11), silent path.
+//! `OAuth2` `authorize` for a logged-in session (P3 / M11).
 //!
 //! `AuthorizationFlowInitView` (a `BufferedPolicyAccessView`) for
 //! `response_type=code` in query mode: the parameters, the provider and its
@@ -16,9 +16,8 @@
 //! PKCE (`code_challenge`, `code_challenge_method`) is stored on the code as
 //! `create_code` does.
 //!
-//! Everything else (consent, `prompt`, `max_age`, other response
-//! types and modes, regex redirect URIs, a cold planner cache, policies,
-//! another language, a session holding a plan) declines to Django.
+//! A warm empty authorization flow also supports `prompt=consent`. It
+//! saves the in-memory consent and fulfillment stages for Django to run.
 
 use ak_auth::session::{RequestUser, SESSION_COOKIE_NAME};
 use ak_events::event::{Action, HttpRequest, SessionUsers, UserRef};
@@ -33,7 +32,7 @@ use serde_json::{Map, json};
 use sqlx::Row as _;
 use uuid::Uuid;
 
-use super::{flow_executor, flow_plan};
+use super::{flow_executor, flow_plan, flows_instances, oauth2_consent_models};
 use crate::{
     Answer, Decline, cache,
     drf::{self, ApiRequest, Context},
@@ -45,9 +44,7 @@ use crate::{
 /// The path `AuthorizationFlowInitView` answers.
 pub(crate) const PATH: &str = "/application/o/authorize/";
 
-/// The parameters this port reproduces; any other one (`prompt`,
-/// `max_age`, `response_mode`, `request`, `ui_locales`, `login_hint`, the
-/// policy buffer's) declines.
+/// The parameters used by the authorization code paths supported here.
 const PARAMS: &[&str] = &[
     "client_id",
     "redirect_uri",
@@ -57,6 +54,7 @@ const PARAMS: &[&str] = &[
     "nonce",
     "code_challenge",
     "code_challenge_method",
+    "prompt",
 ];
 
 /// `SCOPE_GITHUB`: these get extra, untranslated scope descriptions.
@@ -77,6 +75,7 @@ struct Params {
     scope: String,
     state: Option<String>,
     nonce: Option<String>,
+    consent: bool,
     /// The PKCE challenge and its method, when the client sent one.
     challenge: Option<(String, String)>,
 }
@@ -113,7 +112,16 @@ fn params(query: &QueryDict) -> Result<Params, Decline> {
     if single("response_type")?.as_deref() != Some("code") {
         return Err(Decline("authorize response type"));
     }
+    let consent = match single("prompt")?.as_deref() {
+        None => false,
+        Some("consent") => true,
+        _ => return Err(Decline("authorize prompt")),
+    };
+    if consent && (query.contains("code_challenge") || query.contains("code_challenge_method")) {
+        return Err(Decline("authorize consent PKCE"));
+    }
     Ok(Params {
+        consent,
         client_id: single("client_id")?
             .filter(|id| !id.is_empty())
             .ok_or(Decline("authorize client id"))?,
@@ -158,11 +166,8 @@ fn granted_scopes(requested: Vec<String>, configured: &[String]) -> Vec<String> 
     scopes
 }
 
-/// `create_response_uri` in query mode: `urlunsplit` of the redirect URI
-/// with `urlencode(parse_qs(query) | {"code": code, "state": [state]},
-/// doseq=True)`, and `iri_to_uri` for `Location`. Only URIs whose parts
-/// these leave as they are (no percent-encoding, no fragment) are served.
-fn response_uri(redirect_uri: &str, code: &str, state: &str) -> Result<String, Decline> {
+/// The HTTP(S) redirect shapes both native paths can safely hand off.
+fn redirect_parts(redirect_uri: &str) -> Result<(&str, &str), Decline> {
     let invalid = Decline("authorize redirect uri shape");
     let (base, query) = redirect_uri.split_once('?').unwrap_or((redirect_uri, ""));
     let (scheme, rest) = base.split_once("://").ok_or(invalid)?;
@@ -175,6 +180,15 @@ fn response_uri(redirect_uri: &str, code: &str, state: &str) -> Result<String, D
     {
         return Err(invalid);
     }
+    Ok((base, query))
+}
+
+/// `create_response_uri` in query mode: `urlunsplit` of the redirect URI
+/// with `urlencode(parse_qs(query) | {"code": code, "state": [state]},
+/// doseq=True)`, and `iri_to_uri` for `Location`. Only URIs whose parts
+/// these leave as they are (no percent-encoding, no fragment) are served.
+fn response_uri(redirect_uri: &str, code: &str, state: &str) -> Result<String, Decline> {
+    let (base, query) = redirect_parts(redirect_uri)?;
     // `parse_qs` without blank values: fields without `=` or a value go.
     let mut fields: Vec<(String, Vec<String>)> = Vec::new();
     for field in query.split('&') {
@@ -207,7 +221,7 @@ fn response_uri(redirect_uri: &str, code: &str, state: &str) -> Result<String, D
             })
         })
         .collect();
-    Ok(format!("{scheme}://{rest}?{}", encoded.join("&")))
+    Ok(format!("{base}?{}", encoded.join("&")))
 }
 
 fn is_global(value: &Pickle, module: &str, name: &str) -> bool {
@@ -528,6 +542,9 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     drf::admit_page(req)?;
     let query = QueryDict::parse(req.query).map_err(|_| Decline("too many fields"))?;
     let params = params(&query)?;
+    if params.consent && drf::language(req.headers) != Some(drf::Language::English) {
+        return Err(Decline("authorize consent language"));
+    }
     let tenant = drf::tenant(ctx, req).await?;
     let brand = write::brand(ctx, req).await?;
     let (ip, agent) = write::client(req)?;
@@ -597,6 +614,25 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     } else {
         unbound_flow(&mut tx, provider.authorization_flow).await?;
     }
+    if params.consent {
+        redirect_parts(&params.redirect_uri)?;
+        if cached.is_none() {
+            return Err(Decline("authorize consent cache"));
+        }
+        let (data, location) = consent_plan(
+            &mut tx,
+            ctx,
+            &live,
+            &provider,
+            &params,
+            &query,
+            &permissions,
+        )
+        .await?;
+        let answer = redirect_answer(ctx, req, &live, &agent, location).await?;
+        save_authorize_session(&mut tx, ctx, &live, data).await?;
+        return flow_executor::commit(tx, answer).await;
+    }
     let cache_timeout = ctx
         .root_config
         .ok_or(Decline("authorize cache settings"))?
@@ -631,10 +667,6 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     {
         return Err(Decline("authorize initial permissions"));
     }
-    let install_id = ak_auth::session::install_id(ctx.pool)
-        .await
-        .map_err(|_| Decline("install id"))?;
-
     let code = Uuid::new_v4().simple().to_string();
     let location = response_uri(
         &params.redirect_uri,
@@ -657,31 +689,7 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     };
     let data = ak_pickle::write::edit(&live.data, &edits)
         .map_err(|_| Decline("authorize session edit"))?;
-    let secure = ak_auth::cookie::session_is_secure(
-        session::request_is_secure(req),
-        req.headers.get(header::HOST).and_then(|h| h.to_str().ok()),
-        settings.debug,
-        &agent,
-    );
-    let uid = ak_auth::cookie::user_uid(live.user_id, &install_id);
-    let effect = ak_auth::cookie::session_process_response(
-        &ak_auth::cookie::SessionResponse {
-            had_cookie: true,
-            accessed: true,
-            modified: true,
-            empty: false,
-            session_key: Some(&live.key),
-            user_uid: Some(&uid),
-            expiry_age: live.expiry_age,
-            status: 302,
-            secure,
-            web_path: ctx.web_path,
-            cookie_domain: settings.cookie_domain.as_deref(),
-        },
-        ctx.secret_key,
-        session::now_seconds(ctx),
-    )
-    .map_err(|_| Decline("authorize session cookie"))?;
+    let answer = redirect_answer(ctx, req, &live, &agent, location).await?;
 
     let http = HttpRequest {
         path: req.path,
@@ -746,22 +754,7 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     .execute(&mut *tx)
     .await
     .map_err(flow_plan::db)?;
-    let saved = sqlx::query(
-        "UPDATE authentik_core_session SET session_data = $1, expires = $2, expiring = true, \
-         last_ip = $3::inet, last_used = $4 WHERE session_key = $5",
-    )
-    .bind(data)
-    .bind(live.save.expires)
-    .bind(&live.save.last_ip)
-    .bind(ctx.now)
-    .bind(&live.key)
-    .execute(&mut *tx)
-    .await
-    .map_err(flow_plan::db)?;
-    if saved.rows_affected() != 1 {
-        let _ = tx.rollback().await;
-        return Err(Decline("authorize session changed"));
-    }
+    save_authorize_session(&mut tx, ctx, &live, data).await?;
     // Django's entry also holds this request's context, which every later
     // `FlowPlanner.plan` replaces; it is not stored here.
     if cached.is_none() {
@@ -779,6 +772,70 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
             return flow_executor::abandon(tx, Decline("authorize planner cache busy")).await;
         }
     }
+    flow_executor::commit(tx, answer).await
+}
+
+async fn save_authorize_session(
+    conn: &mut sqlx::PgConnection,
+    ctx: &Context<'_>,
+    live: &LiveSession,
+    data: Vec<u8>,
+) -> Result<(), Decline> {
+    let saved = sqlx::query(
+        "UPDATE authentik_core_session SET session_data = $1, expires = $2, expiring = true, \
+         last_ip = $3::inet, last_used = $4 WHERE session_key = $5",
+    )
+    .bind(data)
+    .bind(live.save.expires)
+    .bind(&live.save.last_ip)
+    .bind(ctx.now)
+    .bind(&live.key)
+    .execute(conn)
+    .await
+    .map_err(flow_plan::db)?;
+    if saved.rows_affected() != 1 {
+        return Err(Decline("authorize session changed"));
+    }
+    Ok(())
+}
+
+async fn redirect_answer(
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    live: &LiveSession,
+    agent: &str,
+    location: String,
+) -> Result<Answer, Decline> {
+    let settings = ctx.sessions.ok_or(Decline("authorize session settings"))?;
+    let install_id = ak_auth::session::install_id(ctx.pool)
+        .await
+        .map_err(|_| Decline("install id"))?;
+    let secure = ak_auth::cookie::session_is_secure(
+        session::request_is_secure(req),
+        req.headers.get(header::HOST).and_then(|h| h.to_str().ok()),
+        settings.debug,
+        agent,
+    );
+    let uid = ak_auth::cookie::user_uid(live.user_id, &install_id);
+    let effect = ak_auth::cookie::session_process_response(
+        &ak_auth::cookie::SessionResponse {
+            had_cookie: true,
+            accessed: true,
+            modified: true,
+            empty: false,
+            session_key: Some(&live.key),
+            user_uid: Some(&uid),
+            expiry_age: live.expiry_age,
+            status: 302,
+            secure,
+            web_path: ctx.web_path,
+            cookie_domain: settings.cookie_domain.as_deref(),
+        },
+        ctx.secret_key,
+        session::now_seconds(ctx),
+    )
+    .map_err(|_| Decline("authorize session cookie"))?;
+
     let mut headers = drf::view_headers();
     for (name, value) in &mut headers {
         if *name == "content-type" {
@@ -787,17 +844,188 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     }
     headers.push(("location", location));
     headers.extend(effect.cookies.into_iter().map(|c| ("set-cookie", c)));
-    let answer = Answer {
+    Ok(Answer {
         status: 302,
         headers,
         body: Vec::new(),
+    })
+}
+
+/// The session starts at the consent stage. No code exists before approval.
+async fn consent_plan(
+    conn: &mut sqlx::PgConnection,
+    ctx: &Context<'_>,
+    live: &LiveSession,
+    provider: &Provider,
+    params: &Params,
+    query: &QueryDict,
+    permissions: &[(String, String)],
+) -> Result<(Vec<u8>, String), Decline> {
+    let flow = provider.authorization_flow;
+    let slug: String =
+        sqlx::query_scalar("SELECT slug FROM authentik_flows_flow WHERE flow_uuid = $1")
+            .bind(flow)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(flow_plan::db)?;
+    if slug.is_empty()
+        || !slug
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err(Decline("authorize consent flow slug"));
+    }
+    let (app, oauth_provider) =
+        oauth2_consent_models::load(conn, provider.application, provider.id).await?;
+    let mut context = fulfilled_context(&provider.application_name, permissions);
+    context.insert(1, (Obj::str("application"), app));
+    let scope = permissions
+        .iter()
+        .map(|(id, _)| Obj::str(id))
+        .collect::<Vec<_>>();
+    context.insert(
+        2,
+        (
+            Obj::str("goauthentik.io/providers/oauth2/params"),
+            consent_params(params, scope, oauth_provider),
+        ),
+    );
+    let version = ak_events::DJANGO_VERSION;
+    let stage = Uuid::new_v4();
+    let consent_stage = unsaved_model(
+        "authentik_stages_consent",
+        "ConsentStage",
+        Vec::new(),
+        vec![
+            ("stage_uuid", Obj::uuid(stage.as_u128())),
+            ("name", Obj::str("OAuth2 Provider In-memory consent stage")),
+            ("stage_ptr_id", Obj::None),
+            (
+                "mode",
+                enum_member(
+                    "authentik.stages.consent.models",
+                    "ConsentMode",
+                    "always_require",
+                ),
+            ),
+            ("consent_expire_in", Obj::str("weeks=4")),
+        ],
+        version,
+    );
+    let bindings = vec![
+        in_memory_binding(
+            stage,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            consent_stage,
+            version,
+        ),
+        fulfillment_binding(Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), version),
+    ];
+    let plan = flow_plan(
+        flow,
+        bindings,
+        context,
+        vec![stage_marker(), stage_marker()],
+    );
+    let data = ak_pickle::write::edit(
+        &live.data,
+        &[Edit::Set {
+            key: SESSION_KEY_PLAN.to_owned(),
+            value: plan,
+        }],
+    )
+    .map_err(|_| Decline("authorize consent session edit"))?;
+
+    let subject = ak_rbac::Subject::load(ctx.pool, live.user_id, None)
+        .await
+        .map_err(|_| Decline("authorize consent user"))?;
+    let pk = flow.to_string();
+    let object = ak_rbac::Object {
+        model: flows_instances::MODEL,
+        pk: &pk,
     };
-    flow_executor::commit(tx, answer).await
+    let perm = "authentik_flows.inspect_flow";
+    let inspect = ak_rbac::has_perm(ctx.pool, &subject, perm, Some(&object))
+        .await
+        .map_err(|_| Decline("authorize consent inspector"))?
+        || ak_rbac::has_perm(ctx.pool, &subject, perm, None)
+            .await
+            .map_err(|_| Decline("authorize consent inspector"))?;
+    let mut fields = query
+        .keys()
+        .into_iter()
+        .filter_map(|key| {
+            query.get(key).map(|value| {
+                format!(
+                    "{}={}",
+                    flow_executor::quote_plus(key),
+                    flow_executor::quote_plus(value)
+                )
+            })
+        })
+        .collect::<Vec<_>>();
+    if inspect {
+        fields.push("inspector=available".to_owned());
+    }
+    Ok((data, format!("/if/flow/{slug}/?{}", fields.join("&"))))
+}
+
+fn consent_params(params: &Params, scope: Vec<Obj>, provider: Obj) -> Obj {
+    let set = |items| Obj::Reduce {
+        callable: Box::new(Obj::global("builtins", "set")),
+        args: vec![Obj::List(items)],
+        state: None,
+    };
+    let string = |value: Option<&str>| value.map_or(Obj::None, Obj::str);
+    let fields = [
+        ("client_id", Obj::str(&params.client_id)),
+        ("redirect_uri", Obj::str(&params.redirect_uri)),
+        ("response_type", Obj::str("code")),
+        (
+            "response_mode",
+            enum_member("authentik.providers.oauth2.models", "ResponseMode", "query"),
+        ),
+        ("scope", set(scope)),
+        ("state", string(params.state.as_deref())),
+        ("nonce", string(params.nonce.as_deref())),
+        ("prompt", set(vec![Obj::str("consent")])),
+        (
+            "grant_type",
+            enum_member(
+                "authentik.providers.oauth2.models",
+                "GrantTypes",
+                "authorization_code",
+            ),
+        ),
+        ("provider", provider),
+        ("request", Obj::None),
+        ("max_age", Obj::None),
+        ("code_challenge", Obj::None),
+        ("code_challenge_method", Obj::str("plain")),
+    ];
+    Obj::NewObj {
+        cls: Box::new(Obj::global(
+            "authentik.providers.oauth2.views.authorize",
+            "OAuthAuthorizationParams",
+        )),
+        args: Vec::new(),
+        state: Some(Box::new(Obj::Tuple(vec![
+            Obj::None,
+            Obj::Dict(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| (Obj::str(key), value))
+                    .collect(),
+            ),
+        ]))),
+    }
 }
 
 /// `model_unpickle` for an unsaved instance whose relation was assigned:
 /// `ModelState` has no `adding` and `db = "default"`.
 fn unsaved_model(
+    app_label: &str,
     object_name: &str,
     fields_cache: Vec<(Obj, Obj)>,
     fields: Vec<(&str, Obj)>,
@@ -816,10 +1044,7 @@ fn unsaved_model(
     state.push((Obj::interned("_django_version"), Obj::str(django_version)));
     Obj::Reduce {
         callable: Box::new(Obj::global("django.db.models.base", "model_unpickle")),
-        args: vec![Obj::Tuple(vec![
-            Obj::str("authentik_flows"),
-            Obj::str(object_name),
-        ])],
+        args: vec![Obj::Tuple(vec![Obj::str(app_label), Obj::str(object_name)])],
         state: Some(Box::new(Obj::Dict(state))),
     }
 }
@@ -851,6 +1076,7 @@ pub(super) fn fulfillment_binding(stage: Uuid, pbm: Uuid, fsb: Uuid, django_vers
         state: None,
     };
     let stage_obj = unsaved_model(
+        "authentik_flows",
         "Stage",
         Vec::new(),
         vec![
@@ -866,7 +1092,18 @@ pub(super) fn fulfillment_binding(stage: Uuid, pbm: Uuid, fsb: Uuid, django_vers
         ],
         django_version,
     );
+    in_memory_binding(stage, pbm, fsb, stage_obj, django_version)
+}
+
+fn in_memory_binding(
+    stage: Uuid,
+    pbm: Uuid,
+    fsb: Uuid,
+    stage_obj: Obj,
+    django_version: &str,
+) -> Obj {
     unsaved_model(
+        "authentik_flows",
         "FlowStageBinding",
         vec![(Obj::str("stage"), stage_obj)],
         vec![
@@ -957,15 +1194,18 @@ pub(super) fn history_entries(
         Uuid::new_v4(),
         django_version,
     );
-    let marker = Obj::NewObj {
+    vec![
+        flow_plan(flow, vec![binding], context.to_vec(), vec![stage_marker()]),
+        flow_plan(flow, Vec::new(), context.to_vec(), Vec::new()),
+    ]
+}
+
+fn stage_marker() -> Obj {
+    Obj::NewObj {
         cls: Box::new(Obj::global("authentik.flows.markers", "StageMarker")),
         args: Vec::new(),
         state: None,
-    };
-    vec![
-        flow_plan(flow, vec![binding], context.to_vec(), vec![marker]),
-        flow_plan(flow, Vec::new(), context.to_vec(), Vec::new()),
-    ]
+    }
 }
 
 #[cfg(test)]

@@ -12,6 +12,8 @@
 //!
 //! Static devices are checked before TOTP. A recovery code is consumed
 //! once; when only TOTP matches, the static attempt still counts as a failure.
+//! An ordinary retry records each failed device attempt and keeps the plan
+//! at the validation challenge.
 
 use ak_events::event::{Action, HttpRequest, SessionUsers, UserRef};
 use ak_pickle::write::Obj;
@@ -34,7 +36,7 @@ use super::{
 use crate::{
     Answer, Decline, ExecutorAdmission,
     drf::{self, ApiRequest, Context},
-    py::QueryDict,
+    py::{self, PyInt, QueryDict},
     write,
 };
 
@@ -533,10 +535,7 @@ pub(super) async fn challenge_get<F: Future<Output = ExecutorAdmission>>(
         &mut writes,
     )
     .await?;
-    challenge["component"] = json!("ak-stage-authenticator-validate");
-    challenge["device_challenges"] =
-        json!(challenges.iter().map(challenge_json).collect::<Vec<_>>());
-    challenge["configuration_stages"] = json!([]);
+    fill_challenge(&mut challenge, &challenges);
 
     let mut tx = flow_executor::admit(tx, throttle).await?;
     let written = async {
@@ -567,6 +566,12 @@ pub(super) async fn challenge_get<F: Future<Output = ExecutorAdmission>>(
     let answer =
         flow_password::challenge_answer(ctx, req, &challenge, &request.key, &request.agent)?;
     flow_executor::commit(tx, answer).await
+}
+
+fn fill_challenge(challenge: &mut Value, devices: &[Challenged]) {
+    challenge["component"] = json!("ak-stage-authenticator-validate");
+    challenge["device_challenges"] = json!(devices.iter().map(challenge_json).collect::<Vec<_>>());
+    challenge["configuration_stages"] = json!([]);
 }
 
 /// Whether an executor POST answers the validation challenge.
@@ -610,7 +615,7 @@ async fn match_code(
     devices: &[Device],
     code: &str,
     now: DateTime<Utc>,
-) -> Result<Match, Decline> {
+) -> Result<Option<Match>, Decline> {
     for device in devices {
         let row = device.row();
         if !throttle_elapsed(
@@ -632,18 +637,21 @@ async fn match_code(
                 .await
                 .map_err(flow_plan::db)?;
                 if let Some(token) = token {
-                    return Ok(Match::Static {
+                    return Ok(Some(Match::Static {
                         device: row.id,
                         token,
-                    });
+                    }));
                 }
             }
             Device::Totp(device) => {
-                // Django's broader integer syntax stays on its own path.
-                if code.len() > 10 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                let Some(PyInt::Small(code)) =
+                    py::py_int(code).map_err(|_| Decline("validation code"))?
+                else {
                     continue;
-                }
-                let code = code.parse().map_err(|_| Decline("validation code"))?;
+                };
+                let Ok(code) = u64::try_from(code) else {
+                    continue;
+                };
                 let key = hex::decode(&device.key).map_err(|_| Decline("validation device key"))?;
                 let totp = ak_auth::otp::Totp {
                     key: &key,
@@ -660,16 +668,16 @@ async fn match_code(
                     device.last_t.saturating_add(1),
                 ) {
                     let drift = i16::try_from(drift).map_err(|_| Decline("validation drift"))?;
-                    return Ok(Match::Totp {
+                    return Ok(Some(Match::Totp {
                         device: row.id,
                         step,
                         drift,
-                    });
+                    }));
                 }
             }
         }
     }
-    Err(Decline("validation code refused"))
+    Ok(None)
 }
 
 async fn save_static(
@@ -721,11 +729,103 @@ async fn audit_device(
     .map_err(|_| Decline("device audit event"))
 }
 
+async fn retry_stage_name(
+    conn: &mut PgConnection,
+    entry: &flow_plan::Entry,
+) -> Result<String, Decline> {
+    sqlx::query_scalar(
+        "SELECT s.name FROM authentik_flows_stage s \
+         JOIN authentik_flows_flowstagebinding b ON b.stage_id = s.stage_uuid \
+         WHERE s.stage_uuid = $1 AND b.policybindingmodel_ptr_id = $2 \
+         AND b.invalid_response_action = 'retry'",
+    )
+    .bind(entry.stage)
+    .bind(entry.pbm)
+    .fetch_optional(conn)
+    .await
+    .map_err(flow_plan::db)?
+    .ok_or(Decline("validation invalid response action"))
+}
+
+async fn fail_totp(
+    conn: &mut PgConnection,
+    id: i32,
+    now: DateTime<Utc>,
+) -> Result<Device, Decline> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE authentik_stages_authenticator_totp_totpdevice \
+         SET last_updated = $2, throttling_failure_count = throttling_failure_count + 1, \
+             throttling_failure_timestamp = $2 \
+         WHERE id = $1 RETURNING {DEVICE_COLUMNS}, {TOTP_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+    .map(Device::Totp)
+    .map_err(flow_plan::db)
+}
+
+async fn audit_retry(
+    conn: &mut PgConnection,
+    ctx: &Context<'_>,
+    tenant: uuid::Uuid,
+    http: &HttpRequest<'_>,
+    devices: &[Device],
+    user: (i32, &str),
+    stage: (uuid::Uuid, &str),
+) -> Result<(), Decline> {
+    let mut event_time = ctx.now;
+    for device in devices {
+        let id = device.row().id;
+        let saved = match device {
+            Device::Static(_) => save_static(conn, id, ctx.now, false).await?,
+            Device::Totp(_) => fail_totp(conn, id, ctx.now).await?,
+        };
+        audit_device(conn, ctx, tenant, http, &saved, event_time).await?;
+        event_time = event_time
+            .checked_add_signed(TimeDelta::microseconds(1))
+            .ok_or(Decline("device audit timestamp"))?;
+    }
+    let (user_id, username) = user;
+    let (stage_id, stage_name) = stage;
+    let geoip = &ctx.sessions.ok_or(Decline("no GeoIP settings"))?.geoip;
+    let kwargs = serde_json::Map::from_iter([
+        ("username".to_owned(), json!(username)),
+        (
+            "stage".to_owned(),
+            write::model_dict(
+                "authentik_stages_authenticator_validate",
+                "authenticatorvalidatestage",
+                &json!(stage_id.simple().to_string()),
+                stage_name,
+            ),
+        ),
+        (METHOD_ARGS.to_owned(), json!({"device_class": "totp"})),
+    ]);
+    ak_events::event::new_from_http(
+        conn,
+        tenant,
+        Action::Known("login_failed"),
+        "authentik.events.signals",
+        kwargs,
+        None,
+        Some(http),
+        Some(&UserRef::Id(user_id)),
+        geoip,
+        event_time,
+    )
+    .await
+    .map_err(|_| Decline("validation login failed event"))?;
+    super::flow_login::update_score(conn, ctx, tenant, http.client_ip, username, -1).await?;
+    super::flow_login::update_score(conn, ctx, tenant, http.client_ip, username, -1).await
+}
+
 /// The POST of a code.
 ///
 /// # Errors
 ///
-/// A [`Decline`] for what is not reproduced, every wrong code included.
+/// A [`Decline`] for a request or device state outside the supported flow.
 #[expect(
     clippy::too_many_lines,
     reason = "one Django request, kept in its order"
@@ -802,6 +902,14 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
         return Err(Decline("validation session state"));
     }
     let accepted = match_code(&mut tx, &before, &input.code, ctx.now).await?;
+    let retry_stage = if accepted.is_none() {
+        if drf::language(req.headers) != Some(drf::Language::English) {
+            return Err(Decline("validation retry language"));
+        }
+        Some(retry_stage_name(&mut tx, &entry).await?)
+    } else {
+        None
+    };
     let session_users = SessionUsers::from_session(
         &*ak_pickle::loads(&data).map_err(|_| Decline("session pickle"))?,
     )
@@ -838,6 +946,39 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
             user: Some(UserRef::Anonymous),
             session: Some(session_users),
             client_ip: &request.ip,
+        };
+        let Some(accepted) = accepted else {
+            let stage_name = retry_stage.as_deref().ok_or(Decline("validation retry stage"))?;
+            audit_retry(
+                &mut tx, ctx, tenant.uuid, &http, &locked,
+                (user_id, &username), (entry.stage, stage_name),
+            )
+            .await?;
+            let mut writes = Vec::new();
+            let mut challenge = flow_password::user_info_challenge(
+                &mut tx,
+                ctx,
+                &tenant.avatars,
+                http.brand.as_ref().map(|brand| brand.uuid),
+                &flow,
+                &request,
+                user_id,
+                &mut writes,
+            )
+            .await?;
+            fill_challenge(&mut challenge, &challenges);
+            challenge["response_errors"] = json!({
+                "code": [{
+                    "string": "Invalid Token. Please ensure the time on your device is accurate and try again.",
+                    "code": "invalid",
+                }],
+            });
+            crate::cache::apply(&mut tx, &writes).await?;
+            let data = origin.session(
+                &request.wrapped, history, plan.pickle(2, challenged(&context, &challenges)),
+            );
+            save_session(&mut tx, ctx, &request.key, data).await?;
+            return flow_password::challenge_answer(ctx, req, &challenge, &request.key, &request.agent);
         };
         let mut updated_at = ctx.now;
         let saved = match accepted {
@@ -889,17 +1030,14 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
         let mut history = history;
         history.push(plan.pickle(2, context.clone()));
         let data = origin.session(&request.wrapped, history, plan.pickle(3, context));
-        save_session(&mut tx, ctx, &request.key, data).await
+        save_session(&mut tx, ctx, &request.key, data).await?;
+        super::flow_login::redirect_to_self(ctx, req, &request.key, &request.agent)
     }
     .await;
-    if let Err(reason) = written {
-        return flow_executor::abandon(tx, reason).await;
+    match written {
+        Ok(answer) => flow_executor::commit(tx, answer).await,
+        Err(reason) => flow_executor::abandon(tx, reason).await,
     }
-    let Ok(answer) = super::flow_login::redirect_to_self(ctx, req, &request.key, &request.agent)
-    else {
-        return flow_executor::abandon(tx, Decline("validation session cookie")).await;
-    };
-    flow_executor::commit(tx, answer).await
 }
 
 #[cfg(test)]
