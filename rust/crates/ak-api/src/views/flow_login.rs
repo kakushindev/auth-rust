@@ -59,7 +59,8 @@ pub(super) fn redirect_to_self(
     Ok(answer)
 }
 
-/// The authenticator validation GET for a user without devices.
+/// The authenticator validation GET: skipped for a user without devices,
+/// the challenge of a TOTP device (`flow_mfa`).
 ///
 /// # Errors
 ///
@@ -105,6 +106,17 @@ pub(super) async fn mfa_get<F: Future<Output = ExecutorAdmission>>(
     if !origin.is_at(&data, history.clone(), plan.pickle(2, context.clone())) {
         return Err(Decline("authenticator validation session state"));
     }
+    let has_devices: bool = sqlx::query_scalar(DEVICE_TABLES)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(flow_plan::db)?;
+    if has_devices {
+        return Box::pin(super::flow_mfa::challenge_get(
+            ctx, req, tx, request, data, origin, plan, history, context, user_id, throttle,
+        ))
+        .await;
+    }
     let entry = *plan.entries.get(2).ok_or(Decline("validation binding"))?;
     // `skip` without devices; a threshold would read the MFA cookie.
     let stage: Option<(String, String)> = sqlx::query_as(
@@ -119,14 +131,6 @@ pub(super) async fn mfa_get<F: Future<Output = ExecutorAdmission>>(
     let (action, threshold) = stage.ok_or(Decline("validation stage"))?;
     if action != "skip" || ak_auth::python::timedelta_seconds(&threshold) != Some(0.0_f64) {
         return Err(Decline("validation stage options"));
-    }
-    let has_devices: bool = sqlx::query_scalar(DEVICE_TABLES)
-        .bind(user_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(flow_plan::db)?;
-    if has_devices {
-        return Err(Decline("validation devices"));
     }
 
     let mut tx = flow_executor::admit(tx, throttle).await?;
@@ -450,7 +454,7 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
     throttle: F,
 ) -> Result<Answer, Decline> {
     use ak_events::event::{Action, HttpRequest, UserRef};
-    use serde_json::{Map, json};
+    use serde_json::{Map, Value, json};
     // `_flow_done`: `next` must be a relative path `redirect()` keeps.
     let next = request
         .wrapped
@@ -481,8 +485,21 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
     let origin = Origin::read(&data)?;
     let identified = origin.context(vec![(Obj::str("pending_user"), user)]);
     let context = origin.context(authenticated_context(authenticated, score));
-    let mut skipped = context.clone();
-    skipped.push((Obj::str(DEVICE_CHALLENGES), Obj::List(Vec::new())));
+    // After the validation stage: skipped without devices, or a TOTP code.
+    let mfa_device = match super::flow_mfa::challenged_device(&data)? {
+        Some(challenged) => Some((
+            super::flow_mfa::stored_device(&mut tx, user_id, challenged.id).await?,
+            challenged,
+        )),
+        None => None,
+    };
+    let skipped = if let Some((device, challenged)) = &mfa_device {
+        super::flow_mfa::validated(&super::flow_mfa::challenged(&context, challenged), device)?
+    } else {
+        let mut skipped = context.clone();
+        skipped.push((Obj::str(DEVICE_CHALLENGES), Obj::List(Vec::new())));
+        skipped
+    };
     let mut history = vec![
         plan.pickle(0, identified.clone()),
         plan.pickle(1, context.clone()),
@@ -532,13 +549,22 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
             return Err(Decline("login binding removed"));
         }
         // `do_login`: the known-device flag joins the method arguments.
-        let args = Obj::Dict(vec![(Obj::str("known_device"), Obj::Bool(known_device))]);
         let mut final_context = skipped.clone();
         for (key, value) in &mut final_context {
-            if matches!(key, Obj::Str(k) if k == "auth_method_args") {
-                *value = args.clone();
+            if matches!(key, Obj::Str(k) if k == "auth_method_args")
+                && let Obj::Dict(args) = value
+            {
+                args.push((Obj::str("known_device"), Obj::Bool(known_device)));
             }
         }
+        let mut method_args = Map::new();
+        if let Some((device, _)) = &mfa_device {
+            method_args.insert(
+                "mfa_devices".to_owned(),
+                json!([super::flow_mfa::device_dict(device)]),
+            );
+        }
+        method_args.insert("known_device".to_owned(), json!(known_device));
         // `login()`: `cycle_key()` then the `user_logged_in` receivers.
         let new_key = flow_executor::new_session_key()?;
         let http = HttpRequest {
@@ -554,10 +580,7 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
         };
         let kwargs = Map::from_iter([
             ("auth_method".to_owned(), json!("password")),
-            (
-                "auth_method_args".to_owned(),
-                json!({"known_device": known_device}),
-            ),
+            ("auth_method_args".to_owned(), Value::Object(method_args)),
         ]);
         let written = ak_events::event::new_from_http(
             &mut tx,

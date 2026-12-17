@@ -190,6 +190,17 @@ fn canonical(value: &ak_pickle::Value, skip: &[&str], depth: usize) -> Option<St
         P::Global { module, name } => format!("{module}.{name}"),
         P::Object(object) => {
             let object = object.borrow();
+            // `dict(d)`, a `ReturnDict`'s reduction, is the `dict` a later
+            // save pickles.
+            if matches!(&object.callable, P::Global { module, name } if module == "builtins" && name == "dict")
+                && object.kwargs.is_none()
+                && object.state.is_none()
+                && object.list_items.is_empty()
+                && object.dict_items.is_empty()
+                && let Some([data @ P::Dict(_)]) = object.args.items().as_deref()
+            {
+                return canonical(data, skip, depth);
+            }
             format!(
                 "{:?} {}({})({}) {} {}{}",
                 object.construct,
@@ -320,6 +331,22 @@ pub(super) fn db(_: sqlx::Error) -> Decline {
 #[cfg(test)]
 mod tests {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    /// A `ReturnDict` pickles as `dict(d)`; once unpickled and saved again
+    /// it is the plain `dict`.
+    #[test]
+    fn a_dict_reduction_is_its_dict() {
+        use ak_pickle::write::{Obj, dumps};
+        let data = Obj::Dict(vec![(Obj::str("device_class"), Obj::str("totp"))]);
+        let reduced = Obj::Reduce {
+            callable: Box::new(Obj::global("builtins", "dict")),
+            args: vec![data.clone()],
+            state: None,
+        };
+        let other = Obj::Dict(vec![(Obj::str("device_class"), Obj::str("static"))]);
+        assert!(super::same_values(&dumps(&reduced), &dumps(&data), &[]));
+        assert!(!super::same_values(&dumps(&reduced), &dumps(&other), &[]));
+    }
 
     /// The planner cache entry each implementation wrote for one flow.
     #[test]

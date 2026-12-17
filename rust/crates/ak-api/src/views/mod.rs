@@ -26,6 +26,7 @@ pub mod events_notifications_write;
 pub(super) mod flow_executor;
 mod flow_login;
 pub(super) mod flow_logout;
+pub(super) mod flow_mfa;
 pub(super) mod flow_password;
 mod flow_pending_user;
 mod flow_plan;

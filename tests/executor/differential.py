@@ -212,12 +212,18 @@ def main():
         elif options.identification_submit or options.identification_require_rust:
             check = runpy.run_path(str(Path(__file__).with_name("identification_submit.py")))
             sso = runpy.run_path(str(Path(__file__).with_name("sso_login.py")))
-            # Both run, so one report shows every difference.
-            logins = check["compare_identification_submit"](
+            # All run, so one report shows every difference. EXECUTOR_ONLY=mfa
+            # runs the TOTP logins alone, for a quick iteration.
+            only = os.environ.get("EXECUTOR_ONLY")
+            logins = only == "mfa" or check["compare_identification_submit"](
                 report, probe, request_challenge, session_key, require_rust=options.identification_require_rust,
             )
-            started = sso["compare_sso_login"](report, STACKS, session_key, require_rust=options.identification_require_rust)
-            if logins and started:
+            started = only == "mfa" or sso["compare_sso_login"](
+                report, STACKS, session_key, require_rust=options.identification_require_rust)
+            mfa = runpy.run_path(str(Path(__file__).with_name("mfa_login.py")))
+            with_totp = mfa["compare_mfa_login"](report, STACKS, sso["send"], session_key,
+                                                 require_rust=options.identification_require_rust)
+            if logins and started and with_totp:
                 report["outcome"] = "PASS"
         elif options.concurrent:
             if compare_concurrent(report, require_rust=True):

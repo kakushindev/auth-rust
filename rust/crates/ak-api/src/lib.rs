@@ -175,6 +175,9 @@ pub async fn serve_initial_flow_executor<F: Future<Output = ExecutorAdmission>>(
             ))
             .await
         }
+        "POST" if views::flow_mfa::is_submission(req.body) => {
+            Box::pin(views::flow_mfa::post(ctx, req, &query, throttle)).await
+        }
         "POST" if views::flow_password::is_submission(req.body) => {
             Box::pin(views::flow_password::post(ctx, req, &query, throttle)).await
         }

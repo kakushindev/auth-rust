@@ -282,6 +282,9 @@ async fn challenge(
     user_id: i32,
     writes: &mut Vec<crate::cache::Write>,
 ) -> Result<serde_json::Value, Decline> {
+    let mut challenge =
+        user_info_challenge(conn, ctx, avatars, brand, flow, request, user_id, writes).await?;
+    challenge["component"] = json!("ak-stage-password");
     let allow_show_password: bool = sqlx::query_scalar(
         "SELECT allow_show_password FROM authentik_stages_password_passwordstage \
          WHERE stage_ptr_id = $1",
@@ -303,6 +306,26 @@ async fn challenge(
             return Err(Decline("password recovery flow"));
         }
     }
+    challenge["allow_show_password"] = json!(allow_show_password);
+    Ok(challenge)
+}
+
+/// `WithUserInfoChallenge`'s fields for the pending user: `flow_info`,
+/// `pending_user` and `pending_user_avatar`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the stage view's request, flow and user"
+)]
+pub(super) async fn user_info_challenge(
+    conn: &mut PgConnection,
+    ctx: &Context<'_>,
+    avatars: &str,
+    brand: Option<Uuid>,
+    flow: &flow_executor::Flow,
+    request: &SessionRequest,
+    user_id: i32,
+    writes: &mut Vec<crate::cache::Write>,
+) -> Result<serde_json::Value, Decline> {
     let (username, name, email, attributes): (String, String, String, String) = sqlx::query_as(
         "SELECT username, name, email, attributes::text FROM authentik_core_user WHERE id = $1",
     )
@@ -328,10 +351,8 @@ async fn challenge(
     .await?;
     Ok(json!({
         "flow_info": info,
-        "component": "ak-stage-password",
         "pending_user": username,
         "pending_user_avatar": avatar,
-        "allow_show_password": allow_show_password,
     }))
 }
 

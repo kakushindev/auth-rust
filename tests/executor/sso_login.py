@@ -113,8 +113,8 @@ def inspect_session(stack, key, *, cold=False):
     return json.loads(lines[0].removeprefix("[sso-login] "))
 
 
-def send(port, jar, path, address, *, submission=None, django=False):
-    headers = {"Host": "authentik.test", "User-Agent": AGENT, "X-Forwarded-For": address,
+def send(port, jar, path, address, *, submission=None, django=False, agent=AGENT):
+    headers = {"Host": "authentik.test", "User-Agent": agent, "X-Forwarded-For": address,
                "Accept-Language": "en-GB" if django else "en"}
     if jar:
         headers["Cookie"] = "; ".join(f"{name}={value}" for name, value in jar.items())

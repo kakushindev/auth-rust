@@ -30,3 +30,23 @@ Earlier batches: `CHECKPOINT.md` Batches 58–60.
 - Result before the `Vary` fix (`~/.cache/ak-reports/ident`): every route
   as expected, references equal; the only candidate difference was `Vary`
   on a Rust login GET. Full gate on the fixed tree: see `CHECKPOINT.md`.
+
+## Batch 62: a TOTP device (2026-12-17)
+
+- `views/flow_mfa.rs`: the authenticator validation stage for a user whose
+  one device is a confirmed TOTP device, on a stage with the `totp` class
+  and no `last_auth_threshold`. The GET stores the device challenge (the
+  `ReturnDict` pickles as `dict(...)`; a later save pickles the plain dict,
+  which `flow_plan::same_values` takes as equal) and answers it. The POST of
+  a code verifies it as django-otp does (`ak_auth::otp`: HOTP-SHA1, `t0`,
+  `step`, `tolerance`, `drift`, `last_t + 1`), saves the device (`last_t`,
+  `drift`, throttle reset, `last_used`), writes `AuditMiddleware`'s
+  `model_updated` (anonymous request, pending user from the plan), records
+  the device in `auth_method_args["mfa_devices"]` and redirects. The login
+  GET then continues that plan and records the device in the login event.
+- Declined to Django: another device of any class, a throttled device, a
+  code that is not plain digits, every wrong code, an MFA threshold.
+- Harness: `tests/executor/mfa_login.py` (in `EXECUTOR_IDENTIFICATION=1`):
+  a user and a TOTP device with a fixed key on every stack, a login all
+  native and one with Django on odd steps; the code is sent mid-step so
+  every stack matches at drift 0.

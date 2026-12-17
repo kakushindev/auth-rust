@@ -17,6 +17,7 @@ pub mod client_ip;
 pub mod cookie;
 pub mod csrf;
 pub mod host;
+pub mod otp;
 pub mod python;
 pub mod session;
 pub mod tenant;
