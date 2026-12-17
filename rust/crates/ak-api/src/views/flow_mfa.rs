@@ -32,6 +32,7 @@ use super::{
     flow_pending_user::{self, utc_datetime},
     flow_plan,
     flow_session::Origin,
+    flow_webauthn,
 };
 use crate::{
     Answer, Decline, ExecutorAdmission,
@@ -127,25 +128,41 @@ const DEVICE_COLUMNS: &str = "id, created, last_updated, user_id, name, confirme
 const TOTP_COLUMNS: &str = "key, step, t0, digits, tolerance, drift, last_t";
 
 /// How many devices of every class `devices_for_user` could return.
-const DEVICE_COUNT: &str = "SELECT (SELECT count(*) FROM authentik_stages_authenticator_duo_duodevice WHERE user_id = $1) \
+pub(super) const DEVICE_COUNTS: &str = "SELECT (SELECT count(*) FROM authentik_stages_authenticator_duo_duodevice WHERE user_id = $1) \
      + (SELECT count(*) FROM authentik_stages_authenticator_email_emaildevice WHERE user_id = $1) \
      + (SELECT count(*) FROM authentik_stages_authenticator_endpoint_gdtc_endpointdevice WHERE user_id = $1) \
      + (SELECT count(*) FROM authentik_stages_authenticator_sms_smsdevice WHERE user_id = $1) \
      + (SELECT count(*) FROM authentik_stages_authenticator_static_staticdevice WHERE user_id = $1) \
      + (SELECT count(*) FROM authentik_stages_authenticator_totp_totpdevice WHERE user_id = $1) \
-     + (SELECT count(*) FROM authentik_stages_authenticator_webauthn_webauthndevice WHERE user_id = $1)";
+     , (SELECT count(*) FROM authentik_stages_authenticator_webauthn_webauthndevice WHERE user_id = $1)";
 
-/// The supported devices, in Django's app order.
+async fn device_counts(conn: &mut PgConnection, user_id: i32) -> Result<(i64, i64), Decline> {
+    sqlx::query_as(DEVICE_COUNTS)
+        .bind(user_id)
+        .fetch_one(conn)
+        .await
+        .map_err(flow_plan::db)
+}
+
 async fn devices(
     conn: &mut PgConnection,
     user_id: i32,
     lock: bool,
 ) -> Result<Vec<Device>, Decline> {
-    let count: i64 = sqlx::query_scalar(DEVICE_COUNT)
-        .bind(user_id)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(flow_plan::db)?;
+    let (count, webauthn) = device_counts(conn, user_id).await?;
+    if webauthn != 0 {
+        return Err(Decline("validation devices"));
+    }
+    code_devices(conn, user_id, count, lock).await
+}
+
+/// The supported code-based devices, in Django's app order.
+async fn code_devices(
+    conn: &mut PgConnection,
+    user_id: i32,
+    count: i64,
+    lock: bool,
+) -> Result<Vec<Device>, Decline> {
     if !(1..=2).contains(&count) {
         return Err(Decline("validation devices"));
     }
@@ -246,7 +263,7 @@ fn device_obj(device: &Device) -> Result<Obj, Decline> {
 }
 
 /// DRF's `DateTimeField.to_representation` in UTC.
-fn drf_datetime(value: DateTime<Utc>) -> String {
+pub(super) fn drf_datetime(value: DateTime<Utc>) -> String {
     if value.timestamp_subsec_micros() == 0 {
         value.format("%Y-%m-%dT%H:%M:%SZ").to_string()
     } else {
@@ -517,9 +534,22 @@ pub(super) async fn challenge_get<F: Future<Output = ExecutorAdmission>>(
     throttle: F,
 ) -> Result<Answer, Decline> {
     let entry = *plan.entries.get(2).ok_or(Decline("validation binding"))?;
-    let devices = devices(&mut tx, user_id, false).await?;
-    stage_allows(&mut tx, entry.stage, &devices).await?;
-    let challenges: Vec<_> = devices.iter().map(Challenged::of).collect();
+    let (count, webauthn) = device_counts(&mut tx, user_id).await?;
+    let (device_challenges, context) = if (count, webauthn) == (0, 1) {
+        let challenge = flow_webauthn::prepare(&mut tx, req.headers, user_id, entry.stage).await?;
+        (json!([challenge.json()]), challenge.into_context(&context))
+    } else {
+        if webauthn != 0 {
+            return Err(Decline("validation devices"));
+        }
+        let devices = code_devices(&mut tx, user_id, count, false).await?;
+        stage_allows(&mut tx, entry.stage, &devices).await?;
+        let challenges: Vec<_> = devices.iter().map(Challenged::of).collect();
+        (
+            json!(challenges.iter().map(challenge_json).collect::<Vec<_>>()),
+            with_challenge(&context, &challenges, true),
+        )
+    };
     let tenant = drf::tenant(ctx, req).await?;
     let brand = write::brand(ctx, req).await?.map(|brand| brand.uuid);
     let flow = flow_executor::flow(&mut tx).await?;
@@ -535,7 +565,7 @@ pub(super) async fn challenge_get<F: Future<Output = ExecutorAdmission>>(
         &mut writes,
     )
     .await?;
-    fill_challenge(&mut challenge, &challenges);
+    fill_challenge(&mut challenge, device_challenges);
 
     let mut tx = flow_executor::admit(tx, throttle).await?;
     let written = async {
@@ -552,11 +582,7 @@ pub(super) async fn challenge_get<F: Future<Output = ExecutorAdmission>>(
             return Err(Decline("validation binding removed"));
         }
         crate::cache::apply(&mut tx, &writes).await?;
-        let data = origin.session(
-            &request.wrapped,
-            history,
-            plan.pickle(2, with_challenge(&context, &challenges, true)),
-        );
+        let data = origin.session(&request.wrapped, history, plan.pickle(2, context));
         save_session(&mut tx, ctx, &request.key, data).await
     }
     .await;
@@ -568,9 +594,9 @@ pub(super) async fn challenge_get<F: Future<Output = ExecutorAdmission>>(
     flow_executor::commit(tx, answer).await
 }
 
-fn fill_challenge(challenge: &mut Value, devices: &[Challenged]) {
+fn fill_challenge(challenge: &mut Value, device_challenges: Value) {
     challenge["component"] = json!("ak-stage-authenticator-validate");
-    challenge["device_challenges"] = json!(devices.iter().map(challenge_json).collect::<Vec<_>>());
+    challenge["device_challenges"] = device_challenges;
     challenge["configuration_stages"] = json!([]);
 }
 
@@ -966,7 +992,10 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
                 &mut writes,
             )
             .await?;
-            fill_challenge(&mut challenge, &challenges);
+            fill_challenge(
+                &mut challenge,
+                json!(challenges.iter().map(challenge_json).collect::<Vec<_>>()),
+            );
             challenge["response_errors"] = json!({
                 "code": [{
                     "string": "Invalid Token. Please ensure the time on your device is accurate and try again.",

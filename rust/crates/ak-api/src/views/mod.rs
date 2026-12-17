@@ -32,6 +32,7 @@ mod flow_pending_user;
 mod flow_plan;
 mod flow_session;
 pub(super) mod flow_submit;
+mod flow_webauthn;
 pub mod flows_instances;
 mod oauth2_app_password;
 mod oauth2_assertion_signature;

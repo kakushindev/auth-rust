@@ -94,3 +94,21 @@ Earlier batches: `CHECKPOINT.md` Batches 58–60.
   invalidation, and authorization. Next in P3: the consent executor,
   WebAuthn, and non-expression policies. The first single-device WebAuthn
   challenge is in progress on `codex/p3-webauthn`.
+
+## Batch 66: a known user's WebAuthn challenge (2026-12-17)
+
+- The default authentication flow can serve the first WebAuthn validation
+  challenge for one confirmed device without a device type. The RP ID uses
+  the effective Host, and a database inventory check limits the native path
+  to one device. The session carries the same challenge bytes Django expects.
+  Django verifies the assertion and completes login through normal routing.
+- `recovery-webauthn-red-4e38c0e04e94` matched both reference stacks but
+  missed the required Rust challenge. The final snapshot
+  `8c0b5bce41d7`, job `recovery-webauthn-joint-8c0b5bce41d7`, passed build,
+  78 unit tests, strict Clippy, three schema guards and six MFA cases against
+  two Django stacks. This includes a signed ES256 assertion, counter
+  increment, device recording, a port-bearing forwarded Host, and
+  regressions for successful and incorrect static/TOTP codes. The standard
+  identification gate now includes WebAuthn.
+- Next: WebAuthn assertion validation, the remaining consent executor stages
+  and non-expression policies in P3.
