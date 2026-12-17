@@ -485,20 +485,16 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
     let origin = Origin::read(&data)?;
     let identified = origin.context(vec![(Obj::str("pending_user"), user)]);
     let context = origin.context(authenticated_context(authenticated, score));
-    // After the validation stage: skipped without devices, or a TOTP code.
-    let mfa_device = match super::flow_mfa::challenged_device(&data)? {
-        Some(challenged) => Some((
-            super::flow_mfa::stored_device(&mut tx, user_id, challenged.id).await?,
-            challenged,
-        )),
-        None => None,
-    };
-    let skipped = if let Some((device, challenged)) = &mfa_device {
-        super::flow_mfa::validated(&super::flow_mfa::challenged(&context, challenged), device)?
+    let challenges = super::flow_mfa::challenged_devices(&data)?;
+    let mfa_device = if challenges.is_empty() {
+        None
     } else {
-        let mut skipped = context.clone();
-        skipped.push((Obj::str(DEVICE_CHALLENGES), Obj::List(Vec::new())));
-        skipped
+        Some(super::flow_mfa::stored_device(&mut tx, user_id, &data, &challenges).await?)
+    };
+    let verification_context = super::flow_mfa::challenged(&context, &challenges);
+    let skipped = match &mfa_device {
+        Some(device) => super::flow_mfa::validated(&verification_context, device)?,
+        None => verification_context,
     };
     let mut history = vec![
         plan.pickle(0, identified.clone()),
@@ -558,7 +554,7 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
             }
         }
         let mut method_args = Map::new();
-        if let Some((device, _)) = &mfa_device {
+        if let Some(device) = &mfa_device {
             method_args.insert(
                 "mfa_devices".to_owned(),
                 json!([super::flow_mfa::device_dict(device)]),

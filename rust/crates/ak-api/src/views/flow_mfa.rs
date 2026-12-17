@@ -1,5 +1,5 @@
-//! The authenticator validation stage for a user whose one device is a
-//! confirmed TOTP device (P3 / M10).
+//! Authenticator validation for one confirmed static device, one confirmed
+//! TOTP device, or both (P3 / M10).
 //!
 //! `AuthenticatorValidateStageView.get` stores the device's challenge in
 //! the plan (`PLAN_CONTEXT_DEVICE_CHALLENGES`, a `ReturnDict` pickled as a
@@ -10,14 +10,12 @@
 //! `last_used`; without `last_auth_threshold` there is no MFA cookie and
 //! `stage_ok()` redirects to the executor.
 //!
-//! Declined to Django: another device of any class, a stage without the
-//! `totp` class or with a threshold, a throttled device, a code that is not
-//! plain digits, and every wrong code (the failure, its event and the
-//! throttle are Django's).
+//! Static devices are checked before TOTP. A recovery code is consumed
+//! once; when only TOTP matches, the static attempt still counts as a failure.
 
 use ak_events::event::{Action, HttpRequest, SessionUsers, UserRef};
 use ak_pickle::write::Obj;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use http::header;
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -43,9 +41,9 @@ use crate::{
 /// `PLAN_CONTEXT_METHOD_ARGS`.
 const METHOD_ARGS: &str = "auth_method_args";
 
-/// A `TOTPDevice` row, in its concrete field order.
+/// Concrete fields inherited by both device models.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
-pub(super) struct TotpDevice {
+pub(super) struct DeviceRow {
     id: i32,
     created: DateTime<Utc>,
     last_updated: DateTime<Utc>,
@@ -55,6 +53,12 @@ pub(super) struct TotpDevice {
     last_used: Option<DateTime<Utc>>,
     throttling_failure_timestamp: Option<DateTime<Utc>>,
     throttling_failure_count: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub(super) struct TotpDevice {
+    #[sqlx(flatten)]
+    row: DeviceRow,
     key: String,
     step: i16,
     t0: i64,
@@ -64,9 +68,61 @@ pub(super) struct TotpDevice {
     last_t: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Static,
+    Totp,
+}
+
+impl Kind {
+    fn class(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::Totp => "totp",
+        }
+    }
+
+    fn model(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Static => (
+                "authentik_stages_authenticator_static",
+                "StaticDevice",
+                "staticdevice",
+            ),
+            Self::Totp => (
+                "authentik_stages_authenticator_totp",
+                "TOTPDevice",
+                "totpdevice",
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Device {
+    Static(DeviceRow),
+    Totp(TotpDevice),
+}
+
+impl Device {
+    fn row(&self) -> &DeviceRow {
+        match self {
+            Self::Static(row) => row,
+            Self::Totp(device) => &device.row,
+        }
+    }
+
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Static(_) => Kind::Static,
+            Self::Totp(_) => Kind::Totp,
+        }
+    }
+}
+
 const DEVICE_COLUMNS: &str = "id, created, last_updated, user_id, name, confirmed, last_used, \
-     throttling_failure_timestamp, throttling_failure_count, key, step, t0, digits, tolerance, \
-     drift, last_t";
+     throttling_failure_timestamp, throttling_failure_count";
+const TOTP_COLUMNS: &str = "key, step, t0, digits, tolerance, drift, last_t";
 
 /// How many devices of every class `devices_for_user` could return.
 const DEVICE_COUNT: &str = "SELECT (SELECT count(*) FROM authentik_stages_authenticator_duo_duodevice WHERE user_id = $1) \
@@ -77,37 +133,73 @@ const DEVICE_COUNT: &str = "SELECT (SELECT count(*) FROM authentik_stages_authen
      + (SELECT count(*) FROM authentik_stages_authenticator_totp_totpdevice WHERE user_id = $1) \
      + (SELECT count(*) FROM authentik_stages_authenticator_webauthn_webauthndevice WHERE user_id = $1)";
 
-/// The user's only device, when it is a confirmed TOTP device.
-pub(super) async fn single_totp(
+/// The supported devices, in Django's app order.
+async fn devices(
     conn: &mut PgConnection,
     user_id: i32,
-) -> Result<TotpDevice, Decline> {
+    lock: bool,
+) -> Result<Vec<Device>, Decline> {
     let count: i64 = sqlx::query_scalar(DEVICE_COUNT)
         .bind(user_id)
         .fetch_one(&mut *conn)
         .await
         .map_err(flow_plan::db)?;
-    if count != 1 {
+    if !(1..=2).contains(&count) {
         return Err(Decline("validation devices"));
     }
-    totp_device(conn, user_id, None).await
+    let mut devices = Vec::new();
+    for kind in [Kind::Static, Kind::Totp] {
+        if let Some(device) = find_device(conn, user_id, kind, None, lock).await? {
+            devices.push(device);
+        }
+    }
+    if usize::try_from(count).ok() != Some(devices.len()) {
+        return Err(Decline("validation devices"));
+    }
+    Ok(devices)
 }
 
-async fn totp_device(
+async fn find_device(
     conn: &mut PgConnection,
     user_id: i32,
+    kind: Kind,
     id: Option<i32>,
-) -> Result<TotpDevice, Decline> {
-    sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT {DEVICE_COLUMNS} FROM authentik_stages_authenticator_totp_totpdevice \
-         WHERE user_id = $1 AND confirmed AND ($2::integer IS NULL OR id = $2)"
-    )))
-    .bind(user_id)
-    .bind(id)
-    .fetch_optional(conn)
-    .await
-    .map_err(flow_plan::db)?
-    .ok_or(Decline("validation device"))
+    lock: bool,
+) -> Result<Option<Device>, Decline> {
+    let (app, _, model) = kind.model();
+    let extra = match kind {
+        Kind::Static => String::new(),
+        Kind::Totp => format!(", {TOTP_COLUMNS}"),
+    };
+    let locking = if lock { " FOR UPDATE NOWAIT" } else { "" };
+    let sql = sqlx::AssertSqlSafe(format!(
+        "SELECT {DEVICE_COLUMNS}{extra} FROM {app}_{model} \
+         WHERE user_id = $1 AND confirmed AND ($2::integer IS NULL OR id = $2) ORDER BY id LIMIT 2{locking}"
+    ));
+    let mut found = match kind {
+        Kind::Static => sqlx::query_as(sql)
+            .bind(user_id)
+            .bind(id)
+            .fetch_all(conn)
+            .await
+            .map_err(flow_plan::db)?
+            .into_iter()
+            .map(Device::Static)
+            .collect::<Vec<_>>(),
+        Kind::Totp => sqlx::query_as(sql)
+            .bind(user_id)
+            .bind(id)
+            .fetch_all(conn)
+            .await
+            .map_err(flow_plan::db)?
+            .into_iter()
+            .map(Device::Totp)
+            .collect::<Vec<_>>(),
+    };
+    if found.len() > 1 {
+        return Err(Decline("multiple devices of the same class"));
+    }
+    Ok(found.pop())
 }
 
 fn optional_datetime(value: Option<DateTime<Utc>>) -> Result<Obj, Decline> {
@@ -115,26 +207,27 @@ fn optional_datetime(value: Option<DateTime<Utc>>) -> Result<Obj, Decline> {
 }
 
 /// The device as Django pickles the instance `match_token` verified.
-fn device_obj(device: &TotpDevice) -> Result<Obj, Decline> {
-    Ok(Obj::model(
-        "authentik_stages_authenticator_totp",
-        "TOTPDevice",
-        vec![
-            ("id", Obj::Int(i128::from(device.id))),
-            ("created", utc_datetime(device.created)?),
-            ("last_updated", utc_datetime(device.last_updated)?),
-            ("user_id", Obj::Int(i128::from(device.user_id))),
-            ("name", Obj::str(&device.name)),
-            ("confirmed", Obj::Bool(device.confirmed)),
-            ("last_used", optional_datetime(device.last_used)?),
-            (
-                "throttling_failure_timestamp",
-                optional_datetime(device.throttling_failure_timestamp)?,
-            ),
-            (
-                "throttling_failure_count",
-                Obj::Int(i128::from(device.throttling_failure_count)),
-            ),
+fn device_obj(device: &Device) -> Result<Obj, Decline> {
+    let row = device.row();
+    let mut fields = vec![
+        ("id", Obj::Int(i128::from(row.id))),
+        ("created", utc_datetime(row.created)?),
+        ("last_updated", utc_datetime(row.last_updated)?),
+        ("user_id", Obj::Int(i128::from(row.user_id))),
+        ("name", Obj::str(&row.name)),
+        ("confirmed", Obj::Bool(row.confirmed)),
+        ("last_used", optional_datetime(row.last_used)?),
+        (
+            "throttling_failure_timestamp",
+            optional_datetime(row.throttling_failure_timestamp)?,
+        ),
+        (
+            "throttling_failure_count",
+            Obj::Int(i128::from(row.throttling_failure_count)),
+        ),
+    ];
+    if let Device::Totp(device) = device {
+        fields.extend([
             ("key", Obj::str(&device.key)),
             ("step", Obj::Int(i128::from(device.step))),
             ("t0", Obj::Int(i128::from(device.t0))),
@@ -142,13 +235,12 @@ fn device_obj(device: &TotpDevice) -> Result<Obj, Decline> {
             ("tolerance", Obj::Int(i128::from(device.tolerance))),
             ("drift", Obj::Int(i128::from(device.drift))),
             ("last_t", Obj::Int(i128::from(device.last_t))),
-            // `verify_is_allowed` reads this `cached_property`, which then
-            // sits in the instance's `__dict__` (`OTP_TOTP_THROTTLE_FACTOR`
-            // is 1).
-            ("throttling_enabled", Obj::Bool(true)),
-        ],
-        ak_events::DJANGO_VERSION,
-    ))
+        ]);
+    }
+    // `verify_is_allowed` caches this property in the model's dictionary.
+    fields.push(("throttling_enabled", Obj::Bool(true)));
+    let (app, class, _) = device.kind().model();
+    Ok(Obj::model(app, class, fields, ak_events::DJANGO_VERSION))
 }
 
 /// DRF's `DateTimeField.to_representation` in UTC.
@@ -161,12 +253,12 @@ fn drf_datetime(value: DateTime<Utc>) -> String {
 }
 
 /// The `DeviceChallenge` data, as JSON.
-fn challenge_json(device: &TotpDevice) -> Value {
+fn challenge_json(device: &Challenged) -> Value {
     json!({
-        "device_class": "totp",
+        "device_class": device.kind.class(),
         "device_uid": device.id.to_string(),
         "challenge": {},
-        "last_used": device.last_used.map(drf_datetime),
+        "last_used": device.last_used,
     })
 }
 
@@ -174,15 +266,17 @@ fn challenge_json(device: &TotpDevice) -> Value {
 /// as the serializer wrote it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Challenged {
-    pub(super) id: i32,
+    kind: Kind,
+    id: i32,
     last_used: Option<String>,
 }
 
 impl Challenged {
-    fn of(device: &TotpDevice) -> Self {
+    fn of(device: &Device) -> Self {
         Self {
-            id: device.id,
-            last_used: device.last_used.map(drf_datetime),
+            kind: device.kind(),
+            id: device.row().id,
+            last_used: device.row().last_used.map(drf_datetime),
         }
     }
 }
@@ -193,7 +287,7 @@ impl Challenged {
 fn challenge_obj(device: &Challenged, fresh: bool) -> Obj {
     let last_used = device.last_used.clone().map_or(Obj::None, Obj::Str);
     let data = Obj::Dict(vec![
-        (Obj::str("device_class"), Obj::str("totp")),
+        (Obj::str("device_class"), Obj::str(device.kind.class())),
         (Obj::str("device_uid"), Obj::Str(device.id.to_string())),
         (Obj::str("challenge"), Obj::Dict(Vec::new())),
         (Obj::str("last_used"), last_used),
@@ -208,26 +302,35 @@ fn challenge_obj(device: &Challenged, fresh: bool) -> Obj {
     }
 }
 
-fn with_challenge(context: &[(Obj, Obj)], device: &Challenged, fresh: bool) -> Vec<(Obj, Obj)> {
+fn with_challenge(
+    context: &[(Obj, Obj)],
+    challenges: &[Challenged],
+    fresh: bool,
+) -> Vec<(Obj, Obj)> {
     let mut context = context.to_vec();
     context.push((
         Obj::str(DEVICE_CHALLENGES),
-        Obj::List(vec![challenge_obj(device, fresh)]),
+        Obj::List(
+            challenges
+                .iter()
+                .map(|device| challenge_obj(device, fresh))
+                .collect(),
+        ),
     ));
     context
 }
 
 /// The plan context with the challenge the GET stored, as a later request
 /// saves it.
-pub(super) fn challenged(context: &[(Obj, Obj)], device: &Challenged) -> Vec<(Obj, Obj)> {
-    with_challenge(context, device, false)
+pub(super) fn challenged(context: &[(Obj, Obj)], challenges: &[Challenged]) -> Vec<(Obj, Obj)> {
+    with_challenge(context, challenges, false)
 }
 
 /// The plan context after `validate()`: `challenged` holds the GET's
 /// challenge, and the saved device joins `auth_method_args["mfa_devices"]`.
 pub(super) fn validated(
     challenged: &[(Obj, Obj)],
-    device: &TotpDevice,
+    device: &Device,
 ) -> Result<Vec<(Obj, Obj)>, Decline> {
     let mut context = challenged.to_vec();
     let device = device_obj(device)?;
@@ -243,19 +346,16 @@ pub(super) fn validated(
 }
 
 /// `model_to_dict(device)`: the device's `name`.
-pub(super) fn device_dict(device: &TotpDevice) -> Value {
-    write::model_dict(
-        "authentik_stages_authenticator_totp",
-        "totpdevice",
-        &json!(device.id),
-        &device.name,
-    )
+pub(super) fn device_dict(device: &Device) -> Value {
+    let (app, _, model) = device.kind().model();
+    write::model_dict(app, model, &json!(device.row().id), &device.row().name)
 }
 
 /// The stage's options this port reproduces.
-pub(super) async fn stage_allows_totp(
+async fn stage_allows(
     conn: &mut PgConnection,
     stage: uuid::Uuid,
+    devices: &[Device],
 ) -> Result<(), Decline> {
     let row: Option<(Vec<String>, String)> = sqlx::query_as(
         "SELECT device_classes::text[], last_auth_threshold \
@@ -267,7 +367,9 @@ pub(super) async fn stage_allows_totp(
     .await
     .map_err(flow_plan::db)?;
     let (classes, threshold) = row.ok_or(Decline("validation stage"))?;
-    if !classes.iter().any(|class| class == "totp")
+    if !devices
+        .iter()
+        .all(|device| classes.iter().any(|class| class == device.kind().class()))
         || ak_auth::python::timedelta_seconds(&threshold) != Some(0.0_f64)
     {
         return Err(Decline("validation stage options"));
@@ -275,9 +377,7 @@ pub(super) async fn stage_allows_totp(
     Ok(())
 }
 
-/// The device the session's challenge names, when the validation GET stored
-/// one: `None` for the empty list of a user without devices.
-pub(super) fn challenged_device(data: &[u8]) -> Result<Option<Challenged>, Decline> {
+fn session_context(data: &[u8]) -> Result<ak_pickle::Value, Decline> {
     use ak_pickle::Value as P;
     let invalid = Decline("flow session device challenges");
     let session = ak_pickle::loads(data).map_err(|_| invalid)?;
@@ -290,16 +390,23 @@ pub(super) fn challenged_device(data: &[u8]) -> Result<Option<Challenged>, Decli
         .ok_or(invalid)?
         .try_into()
         .map_err(|_| invalid)?;
-    let Some(challenges) = slots
-        .get("context")
-        .and_then(|context| context.get(DEVICE_CHALLENGES))
-    else {
+    slots.get("context").ok_or(invalid)
+}
+
+/// The ordered challenges the validation GET stored.
+pub(super) fn challenged_devices(data: &[u8]) -> Result<Vec<Challenged>, Decline> {
+    use ak_pickle::Value as P;
+    let invalid = Decline("flow session device challenges");
+    let challenges = session_context(data)?
+        .get(DEVICE_CHALLENGES)
+        .and_then(|value| value.items())
+        .ok_or(invalid)?;
+    if challenges.len() > 2 {
         return Err(invalid);
-    };
-    let challenges = challenges.items().ok_or(invalid)?;
-    match challenges.as_slice() {
-        [] => Ok(None),
-        [challenge] => {
+    }
+    challenges
+        .iter()
+        .map(|challenge| {
             // `dict(...)` as the GET stored it, or the plain `dict` of a
             // later save.
             let fields = match challenge {
@@ -314,9 +421,11 @@ pub(super) fn challenged_device(data: &[u8]) -> Result<Option<Challenged>, Decli
                 _ => return Err(invalid),
             };
             let fields = &fields;
-            if fields.get("device_class").as_ref().and_then(P::as_str) != Some("totp") {
-                return Err(invalid);
-            }
+            let kind = match fields.get("device_class").as_ref().and_then(P::as_str) {
+                Some("static") => Kind::Static,
+                Some("totp") => Kind::Totp,
+                _ => return Err(invalid),
+            };
             let id = fields
                 .get("device_uid")
                 .as_ref()
@@ -328,19 +437,63 @@ pub(super) fn challenged_device(data: &[u8]) -> Result<Option<Challenged>, Decli
                 Some(P::Str(used)) => Some(used),
                 _ => return Err(invalid),
             };
-            Ok(Some(Challenged { id, last_used }))
-        }
-        _ => Err(invalid),
-    }
+            Ok(Challenged {
+                kind,
+                id,
+                last_used,
+            })
+        })
+        .collect()
 }
 
-/// The device a session's validation step stored, read again.
+/// Read back the one device recorded by `validate()`. Its model label is
+/// needed because different device tables can have the same primary key.
 pub(super) async fn stored_device(
     conn: &mut PgConnection,
     user_id: i32,
-    id: i32,
-) -> Result<TotpDevice, Decline> {
-    totp_device(conn, user_id, Some(id)).await
+    data: &[u8],
+    challenges: &[Challenged],
+) -> Result<Device, Decline> {
+    use ak_pickle::Value as P;
+    let invalid = Decline("flow session validated device");
+    let (kind, id) = {
+        let verified = session_context(data)?
+            .get(METHOD_ARGS)
+            .and_then(|args| args.get("mfa_devices"))
+            .and_then(|items| items.items())
+            .ok_or(invalid)?;
+        let [P::Object(device)] = verified.as_slice() else {
+            return Err(invalid);
+        };
+        let device = device.borrow();
+        let args = device.args.items().ok_or(invalid)?;
+        let [P::Tuple(model)] = args.as_slice() else {
+            return Err(invalid);
+        };
+        let [app, class] = model.as_slice() else {
+            return Err(invalid);
+        };
+        let kind = [Kind::Static, Kind::Totp]
+            .into_iter()
+            .find(|kind| {
+                let (expected_app, expected_class, _) = kind.model();
+                app.as_str() == Some(expected_app) && class.as_str() == Some(expected_class)
+            })
+            .ok_or(invalid)?;
+        let Some(P::Int(id)) = device.state.as_ref().and_then(|state| state.get("id")) else {
+            return Err(invalid);
+        };
+        (kind, i32::try_from(id).map_err(|_| invalid)?)
+    };
+    if !challenges
+        .iter()
+        .any(|device| device.kind == kind && device.id == id)
+    {
+        return Err(invalid);
+    }
+    find_device(conn, user_id, kind, Some(id), false)
+        .await?
+        .ok_or(invalid)
 }
 
 /// The GET: the challenge for the device.
@@ -362,8 +515,9 @@ pub(super) async fn challenge_get<F: Future<Output = ExecutorAdmission>>(
     throttle: F,
 ) -> Result<Answer, Decline> {
     let entry = *plan.entries.get(2).ok_or(Decline("validation binding"))?;
-    stage_allows_totp(&mut tx, entry.stage).await?;
-    let device = single_totp(&mut tx, user_id).await?;
+    let devices = devices(&mut tx, user_id, false).await?;
+    stage_allows(&mut tx, entry.stage, &devices).await?;
+    let challenges: Vec<_> = devices.iter().map(Challenged::of).collect();
     let tenant = drf::tenant(ctx, req).await?;
     let brand = write::brand(ctx, req).await?.map(|brand| brand.uuid);
     let flow = flow_executor::flow(&mut tx).await?;
@@ -380,7 +534,8 @@ pub(super) async fn challenge_get<F: Future<Output = ExecutorAdmission>>(
     )
     .await?;
     challenge["component"] = json!("ak-stage-authenticator-validate");
-    challenge["device_challenges"] = json!([challenge_json(&device)]);
+    challenge["device_challenges"] =
+        json!(challenges.iter().map(challenge_json).collect::<Vec<_>>());
     challenge["configuration_stages"] = json!([]);
 
     let mut tx = flow_executor::admit(tx, throttle).await?;
@@ -401,7 +556,7 @@ pub(super) async fn challenge_get<F: Future<Output = ExecutorAdmission>>(
         let data = origin.session(
             &request.wrapped,
             history,
-            plan.pickle(2, with_challenge(&context, &Challenged::of(&device), true)),
+            plan.pickle(2, with_challenge(&context, &challenges, true)),
         );
         save_session(&mut tx, ctx, &request.key, data).await
     }
@@ -431,6 +586,141 @@ struct CodeSubmission {
     code: String,
 }
 
+#[derive(PartialEq, Eq)]
+enum Match {
+    Static { device: i32, token: i32 },
+    Totp { device: i32, step: i64, drift: i16 },
+}
+
+fn throttle_elapsed(count: i32, failed_at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    let Some(failed_at) = failed_at.filter(|_| count > 0_i32) else {
+        return true;
+    };
+    // Both pinned device classes have a factor of one. Stay with Django
+    // when the delay cannot be represented.
+    let delay = u32::try_from(count - 1_i32)
+        .ok()
+        .and_then(|exponent| 2_i64.checked_pow(exponent))
+        .and_then(TimeDelta::try_seconds);
+    delay.is_some_and(|delay| now.signed_duration_since(failed_at) >= delay)
+}
+
+async fn match_code(
+    conn: &mut PgConnection,
+    devices: &[Device],
+    code: &str,
+    now: DateTime<Utc>,
+) -> Result<Match, Decline> {
+    for device in devices {
+        let row = device.row();
+        if !throttle_elapsed(
+            row.throttling_failure_count,
+            row.throttling_failure_timestamp,
+            now,
+        ) {
+            return Err(Decline("validation device throttled"));
+        }
+        match device {
+            Device::Static(_) => {
+                let token: Option<i32> = sqlx::query_scalar(
+                    "SELECT id FROM authentik_stages_authenticator_static_statictoken \
+                     WHERE device_id = $1 AND token = $2 ORDER BY id LIMIT 1",
+                )
+                .bind(row.id)
+                .bind(code)
+                .fetch_optional(&mut *conn)
+                .await
+                .map_err(flow_plan::db)?;
+                if let Some(token) = token {
+                    return Ok(Match::Static {
+                        device: row.id,
+                        token,
+                    });
+                }
+            }
+            Device::Totp(device) => {
+                // Django's broader integer syntax stays on its own path.
+                if code.len() > 10 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let code = code.parse().map_err(|_| Decline("validation code"))?;
+                let key = hex::decode(&device.key).map_err(|_| Decline("validation device key"))?;
+                let totp = ak_auth::otp::Totp {
+                    key: &key,
+                    step: i64::from(device.step),
+                    t0: device.t0,
+                    digits: u32::try_from(device.digits)
+                        .map_err(|_| Decline("validation digits"))?,
+                    drift: i64::from(device.drift),
+                };
+                if let Some((step, drift)) = totp.verify(
+                    code,
+                    now.timestamp(),
+                    i64::from(device.tolerance),
+                    device.last_t.saturating_add(1),
+                ) {
+                    let drift = i16::try_from(drift).map_err(|_| Decline("validation drift"))?;
+                    return Ok(Match::Totp {
+                        device: row.id,
+                        step,
+                        drift,
+                    });
+                }
+            }
+        }
+    }
+    Err(Decline("validation code refused"))
+}
+
+async fn save_static(
+    conn: &mut PgConnection,
+    id: i32,
+    now: DateTime<Utc>,
+    accepted: bool,
+) -> Result<Device, Decline> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "UPDATE authentik_stages_authenticator_static_staticdevice \
+         SET last_updated = $2, last_used = CASE WHEN $3 THEN $2 ELSE last_used END, \
+             throttling_failure_count = CASE WHEN $3 THEN 0 ELSE throttling_failure_count + 1 END, \
+             throttling_failure_timestamp = CASE WHEN $3 THEN NULL ELSE $2 END \
+         WHERE id = $1 RETURNING {DEVICE_COLUMNS}"
+    )))
+    .bind(id)
+    .bind(now)
+    .bind(accepted)
+    .fetch_one(conn)
+    .await
+    .map(Device::Static)
+    .map_err(flow_plan::db)
+}
+
+async fn audit_device(
+    conn: &mut PgConnection,
+    ctx: &Context<'_>,
+    tenant: uuid::Uuid,
+    http: &HttpRequest<'_>,
+    device: &Device,
+    now: DateTime<Utc>,
+) -> Result<(), Decline> {
+    let geoip = &ctx.sessions.ok_or(Decline("no GeoIP settings"))?.geoip;
+    let kwargs = serde_json::Map::from_iter([("model".to_owned(), device_dict(device))]);
+    ak_events::event::new_from_http(
+        conn,
+        tenant,
+        Action::Known("model_updated"),
+        "authentik.events.middleware",
+        kwargs,
+        None,
+        Some(http),
+        Some(&UserRef::Anonymous),
+        geoip,
+        now,
+    )
+    .await
+    .map(|_| ())
+    .map_err(|_| Decline("device audit event"))
+}
+
 /// The POST of a code.
 ///
 /// # Errors
@@ -457,15 +747,16 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
     }
     let input: CodeSubmission =
         serde_json::from_slice(req.body).map_err(|_| Decline("validation submission payload"))?;
-    // `int(token)` takes more than digits; those stay with Django.
     if input.component != "ak-stage-authenticator-validate"
         || input.code.is_empty()
-        || input.code.len() > 10
-        || !input.code.bytes().all(|b| b.is_ascii_digit())
+        || input.code.len() > 100
+        || !input
+            .code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
         return Err(Decline("validation submission fields"));
     }
-    let code: u64 = input.code.parse().map_err(|_| Decline("validation code"))?;
     let params = query.get("query").ok_or(Decline("validation query"))?;
     if req.query != format!("query={}", flow_executor::quote_plus(params)) {
         return Err(Decline("validation request query encoding"));
@@ -500,43 +791,22 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
     let context = origin.context(authenticated_context(authenticated, score));
     let history = vec![plan.pickle(0, identified), plan.pickle(1, context.clone())];
     let entry = *plan.entries.get(2).ok_or(Decline("validation binding"))?;
-    stage_allows_totp(&mut tx, entry.stage).await?;
-    let device = single_totp(&mut tx, user_id).await?;
+    let before = devices(&mut tx, user_id, false).await?;
+    stage_allows(&mut tx, entry.stage, &before).await?;
+    let challenges: Vec<_> = before.iter().map(Challenged::of).collect();
     if !origin.is_at(
         &data,
         history.clone(),
-        plan.pickle(2, challenged(&context, &Challenged::of(&device))),
+        plan.pickle(2, challenged(&context, &challenges)),
     ) {
         return Err(Decline("validation session state"));
     }
-    // `verify_is_allowed`: a throttled device is Django's.
-    if device.throttling_failure_count != 0_i32 {
-        return Err(Decline("validation device throttled"));
-    }
-    let key = hex::decode(&device.key).map_err(|_| Decline("validation device key"))?;
-    let totp = ak_auth::otp::Totp {
-        key: &key,
-        step: i64::from(device.step),
-        t0: device.t0,
-        digits: u32::try_from(device.digits).map_err(|_| Decline("validation digits"))?,
-        drift: i64::from(device.drift),
-    };
-    // `totp.time = time.time()`, truncated by `int`.
-    let (t, drift) = totp
-        .verify(
-            code,
-            ctx.now.timestamp(),
-            i64::from(device.tolerance),
-            device.last_t.saturating_add(1),
-        )
-        .ok_or(Decline("validation code refused"))?;
-    let drift = i16::try_from(drift).map_err(|_| Decline("validation drift"))?;
+    let accepted = match_code(&mut tx, &before, &input.code, ctx.now).await?;
     let session_users = SessionUsers::from_session(
         &*ak_pickle::loads(&data).map_err(|_| Decline("session pickle"))?,
     )
     .map_err(|_| Decline("validation session users"))?;
     let brand = write::brand(ctx, req).await?;
-    let geoip = &ctx.sessions.ok_or(Decline("no GeoIP settings"))?.geoip;
 
     let mut tx = flow_executor::admit(tx, throttle).await?;
     let written = async {
@@ -552,31 +822,10 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
         {
             return Err(Decline("validation binding removed"));
         }
-        // `select_for_update()`: the row as it was verified.
-        let locked: TotpDevice = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT {DEVICE_COLUMNS} FROM authentik_stages_authenticator_totp_totpdevice \
-             WHERE id = $1 FOR UPDATE NOWAIT"
-        )))
-        .bind(device.id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(flow_plan::db)?;
-        if locked != device {
+        let locked = devices(&mut tx, user_id, true).await?;
+        if locked != before || match_code(&mut tx, &locked, &input.code, ctx.now).await? != accepted {
             return Err(Decline("validation device changed"));
         }
-        // `verify_token`'s save, then `validate()`'s `last_used` save.
-        let saved: TotpDevice = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "UPDATE authentik_stages_authenticator_totp_totpdevice SET last_t = $2, drift = $3, \
-             throttling_failure_count = 0, throttling_failure_timestamp = NULL, \
-             last_used = $4, last_updated = $4 WHERE id = $1 RETURNING {DEVICE_COLUMNS}"
-        )))
-        .bind(device.id)
-        .bind(t)
-        .bind(drift)
-        .bind(ctx.now)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(flow_plan::db)?;
         // `AuditMiddleware`: the first save, by the anonymous request, in a
         // plan whose pending user `from_http` records.
         let http = HttpRequest {
@@ -590,22 +839,53 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
             session: Some(session_users),
             client_ip: &request.ip,
         };
-        let kwargs = serde_json::Map::from_iter([("model".to_owned(), device_dict(&saved))]);
-        ak_events::event::new_from_http(
-            &mut tx,
-            tenant.uuid,
-            Action::Known("model_updated"),
-            "authentik.events.middleware",
-            kwargs,
-            None,
-            Some(&http),
-            Some(&UserRef::Anonymous),
-            geoip,
-            ctx.now,
-        )
-        .await
-        .map_err(|_| Decline("device audit event"))?;
-        let context = validated(&challenged(&context, &Challenged::of(&device)), &saved)?;
+        let mut updated_at = ctx.now;
+        let saved = match accepted {
+            Match::Static { device, token } => {
+                // StaticToken is excluded from AuditMiddleware.
+                let deleted = sqlx::query(
+                    "DELETE FROM authentik_stages_authenticator_static_statictoken \
+                     WHERE id = $1 AND device_id = $2 AND token = $3",
+                )
+                .bind(token)
+                .bind(device)
+                .bind(&input.code)
+                .execute(&mut *tx)
+                .await
+                .map_err(flow_plan::db)?;
+                if deleted.rows_affected() != 1 {
+                    return Err(Decline("recovery token changed"));
+                }
+                save_static(&mut tx, device, ctx.now, true).await?
+            }
+            Match::Totp { device, step, drift } => {
+                if let Some(Device::Static(row)) = locked.first() {
+                    let missed = save_static(&mut tx, row.id, ctx.now, false).await?;
+                    audit_device(&mut tx, ctx, tenant.uuid, &http, &missed, updated_at).await?;
+                    // Store the verification order even at PostgreSQL's
+                    // microsecond precision.
+                    updated_at = updated_at
+                        .checked_add_signed(TimeDelta::microseconds(1))
+                        .ok_or(Decline("device audit timestamp"))?;
+                }
+                // `verify_token` saves first; `validate` saves last_used without audit.
+                sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "UPDATE authentik_stages_authenticator_totp_totpdevice SET last_t = $2, drift = $3, \
+                     throttling_failure_count = 0, throttling_failure_timestamp = NULL, \
+                     last_used = $4, last_updated = $4 WHERE id = $1 RETURNING {DEVICE_COLUMNS}, {TOTP_COLUMNS}"
+                )))
+                .bind(device)
+                .bind(step)
+                .bind(drift)
+                .bind(ctx.now)
+                .fetch_one(&mut *tx)
+                .await
+                .map(Device::Totp)
+                .map_err(flow_plan::db)?
+            }
+        };
+        audit_device(&mut tx, ctx, tenant.uuid, &http, &saved, updated_at).await?;
+        let context = validated(&challenged(&context, &challenges), &saved)?;
         let mut history = history;
         history.push(plan.pickle(2, context.clone()));
         let data = origin.session(&request.wrapped, history, plan.pickle(3, context));
@@ -620,4 +900,22 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
         return flow_executor::abandon(tx, Decline("validation session cookie")).await;
     };
     flow_executor::commit(tx, answer).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::throttle_elapsed;
+    use chrono::{DateTime, TimeDelta};
+
+    #[test]
+    fn throttle_uses_django_exponential_delay() {
+        let failed_at = DateTime::UNIX_EPOCH;
+        let later = |millis| failed_at + TimeDelta::milliseconds(millis);
+        assert!(!throttle_elapsed(1, Some(failed_at), later(999)));
+        assert!(throttle_elapsed(1, Some(failed_at), later(1000)));
+        assert!(!throttle_elapsed(2, Some(failed_at), later(1999)));
+        assert!(throttle_elapsed(2, Some(failed_at), later(2000)));
+        assert!(throttle_elapsed(2, None, failed_at));
+        assert!(!throttle_elapsed(64, Some(failed_at), later(2000)));
+    }
 }

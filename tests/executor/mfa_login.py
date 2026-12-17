@@ -1,10 +1,9 @@
-"""A login through a TOTP device (P3 / M10).
+"""Local sign-ins with TOTP and recovery codes (P3 / M10).
 
-Each stack gets the same user and confirmed TOTP device (fixed key, created
-in the same order, so the same primary keys), then signs in: identification,
-password, the validation challenge, the code, the login. The code is the
-current step's, sent only in the middle of a step, so every stack matches it
-at drift 0. Once all native, once with Django on odd steps.
+Each stack gets the same synthetic devices and signs in through the default
+authentication flow. TOTP-only sign-ins exercise native and mixed pods. With
+both devices configured, each sign-in uses one factor and checks both devices.
+TOTP codes are sent mid-step so every stack matches at drift 0.
 """
 
 import hmac
@@ -14,14 +13,22 @@ import os
 import struct
 import subprocess
 import time
+from base64 import b32encode
 from hashlib import sha1
 
 USER = "m8-mfa-totp"
 PASSWORD = "m8-mfa-password"
 KEY = "3132333435363738393031323334353637383930"
+RECOVERY_CODES = tuple(b32encode(seed).decode("ascii").rstrip("=").lower()
+                       for seed in (b"test-1!", b"test-2!"))
 STEPS = ("identification GET", "identification POST", "password GET", "password POST", "validation GET",
          "code POST", "login GET")
-SCENARIOS = (("a TOTP login", lambda i: False), ("a TOTP login, Django on odd steps", lambda i: i % 2 == 1))
+SCENARIOS = (
+    ("a TOTP login", lambda i: False, False, "totp"),
+    ("a TOTP login, Django on odd steps", lambda i: i % 2 == 1, False, "totp"),
+    ("a recovery code login with both devices", lambda i: False, True, "static"),
+    ("a TOTP login with both devices", lambda i: False, True, "totp"),
+)
 
 
 def django_prepare():
@@ -29,9 +36,10 @@ def django_prepare():
     import sys
 
     from authentik.core.models import User
+    from authentik.stages.authenticator_static.models import StaticDevice, StaticToken
     from authentik.stages.authenticator_totp.models import TOTPDevice
 
-    username, password, key = json.load(sys.stdin)
+    username, password, key, recovery_codes = json.load(sys.stdin)
     user, _ = User.objects.get_or_create(username=username, defaults={"name": username, "path": "users/m8"})
     user.set_password(password)
     user.save()
@@ -40,8 +48,14 @@ def django_prepare():
 
     get_avatar(user)
     TOTPDevice.objects.filter(user=user).delete()
-    device = TOTPDevice.objects.create(user=user, name="phone", key=key, confirmed=True)
-    print("[mfa-login] " + json.dumps({"user": user.pk, "device": device.pk}))
+    StaticDevice.objects.filter(user=user).delete()
+    totp = TOTPDevice.objects.create(user=user, name="phone", key=key, confirmed=True)
+    devices = {"totp": totp.pk}
+    if recovery_codes:
+        static = StaticDevice.objects.create(user=user, name="recovery", confirmed=True)
+        StaticToken.objects.bulk_create([StaticToken(device=static, token=code) for code in recovery_codes])
+        devices["static"] = static.pk
+    print("[mfa-login] " + json.dumps(devices))
 
 
 def django_state():
@@ -54,9 +68,10 @@ def django_state():
     from authentik.core.models import AuthenticatedSession, Session
     from authentik.core.sessions import SessionStore
     from authentik.events.models import Event
+    from authentik.stages.authenticator_static.models import StaticDevice
     from authentik.stages.authenticator_totp.models import TOTPDevice
 
-    key, username, agent = json.load(sys.stdin)
+    key, username, agent, recovery_codes = json.load(sys.stdin)
     device = TOTPDevice.objects.get(user__username=username)
 
     def plain(value):
@@ -75,6 +90,14 @@ def django_state():
         "drift": device.drift, "throttling": [device.throttling_failure_count, device.throttling_failure_timestamp],
         "last_used_recent": device.last_used is not None and now() - device.last_used < timedelta(minutes=5),
     }}
+    if recovery_codes:
+        static = StaticDevice.objects.get(user=device.user_id)
+        state["static_device"] = {
+            "token_count": static.token_set.count(),
+            "tokens_present": [static.token_set.filter(token=code).exists() for code in recovery_codes],
+            "throttling": [static.throttling_failure_count, static.throttling_failure_timestamp is not None],
+            "last_used_recent": static.last_used is not None and now() - static.last_used < timedelta(minutes=5),
+        }
     row = Session.objects.filter(session_key=key).first()
     if row:
         session = SessionStore().decode(row.session_data)
@@ -103,7 +126,10 @@ def shell(stack, function, payload):
          "-c", program], input=json.dumps(payload), capture_output=True, text=True, timeout=90, check=False)
     lines = [line for line in result.stdout.splitlines() if line.startswith("[mfa-login] ")]
     if result.returncode or len(lines) != 1:
-        raise RuntimeError(f"{stack} {function.__name__} failed: {result.stderr[-2000:]}")
+        error = result.stderr
+        for code in RECOVERY_CODES:
+            error = error.replace(code, "<recovery code>")
+        raise RuntimeError(f"{stack} {function.__name__} failed: {error[-2000:]}")
     return json.loads(lines[0].removeprefix("[mfa-login] "))
 
 
@@ -118,7 +144,7 @@ def code_now():
     return f"{value:06d}"
 
 
-def sign_in(stack, port, address, by_django, send, session_key):
+def sign_in(stack, port, address, by_django, send, session_key, recovery_codes, method):
     from urllib.parse import quote, urlencode
 
     agent = f"{AGENT_PREFIX}-{address}"
@@ -132,10 +158,15 @@ def sign_in(stack, port, address, by_django, send, session_key):
     for index, step in enumerate(STEPS):
         submission = submissions.get(step)
         if step == "code POST":
-            submission = {"component": "ak-stage-authenticator-validate", "code": code_now()}
+            code = recovery_codes[0] if method == "static" else code_now()
+            submission = {"component": "ak-stage-authenticator-validate", "code": code}
         answer, route = send(port, jar, path, address, submission=submission, django=by_django(index), agent=agent)
+        state = shell(stack, django_state, [session_key(jar["authentik_session"]), USER, agent, recovery_codes])
+        if recovery_codes:
+            snapshot = json.dumps([answer, state, route])
+            if any(code in snapshot for code in recovery_codes):
+                raise AssertionError(f"{stack} {step} exposed a recovery code")
         routes.append(route)
-        state = shell(stack, django_state, [session_key(jar["authentik_session"]), USER, agent])
         results.append({"step": step, "answer": answer, "state": state})
         expected = 302 if step in ("identification POST", "password POST", "code POST") else 200
         assert answer["status"] == expected, f"{stack} {step}: {answer}"
@@ -145,17 +176,68 @@ def sign_in(stack, port, address, by_django, send, session_key):
     return results, routes
 
 
+def check_recovery_login(stack, results, devices, method):
+    validation, verified, login = results[-3:]
+    challenges = validation["answer"]["body"]["device_challenges"]
+    assert sorted((c["device_class"], c["device_uid"]) for c in challenges) == sorted(
+        (kind, str(pk)) for kind, pk in devices.items()
+    ), f"{stack} validation did not challenge both devices"
+
+    before = validation["state"]
+    after = verified["state"]
+    assert before["static_device"] == {
+        "token_count": 2, "tokens_present": [True, True], "throttling": [0, False], "last_used_recent": False,
+    }, f"{stack} unexpected initial recovery state"
+    if method == "static":
+        assert after["static_device"] == {
+            "token_count": 1, "tokens_present": [False, True], "throttling": [0, False], "last_used_recent": True,
+        }, f"{stack} recovery verification did not consume exactly the submitted token"
+        assert after["device"] == before["device"], f"{stack} recovery verification changed the TOTP device"
+        updated_devices = ["static"]
+    else:
+        # Django checks the static device first, then accepts the TOTP code.
+        assert after["static_device"] == {
+            "token_count": 2, "tokens_present": [True, True], "throttling": [1, True], "last_used_recent": False,
+        }, f"{stack} TOTP verification did not preserve both tokens and record the static failure"
+        assert after["device"]["last_used_recent"], f"{stack} TOTP device was not used"
+        updated_devices = ["static", "totp"]
+
+    updates = [(context["model"]["app"], context["model"]["pk"])
+               for action, _, _, context in after["events"][len(before["events"]):] if action == "model_updated"]
+    assert updates == [(f"authentik_stages_authenticator_{kind}", devices[kind]) for kind in updated_devices], (
+        f"{stack} unexpected authenticator update events"
+    )
+    app = f"authentik_stages_authenticator_{method}"
+    model = {"static": "StaticDevice", "totp": "TOTPDevice"}[method]
+    method_args = after["session"]["plan"]["context"]["auth_method_args"]
+    assert method_args["mfa_devices"] == [[f"{app}.{model}", devices[method]]], f"{stack} wrong verified device"
+
+    final = login["state"]
+    assert final["session"]["authenticated"], f"{stack} login did not authenticate the session"
+    assert final["static_device"] == after["static_device"], f"{stack} login changed recovery state"
+    login_events = [context for action, _, _, context in final["events"][len(after["events"]):] if action == "login"]
+    assert len(login_events) == 1, f"{stack} expected a single login event"
+    logged_devices = [(device["app"], device["pk"])
+                      for device in login_events[0]["auth_method_args"]["mfa_devices"]]
+    assert logged_devices == [(app, devices[method])], f"{stack} login event did not record the verified device"
+
+
 AGENT_PREFIX = "authentik-mfa-fixture"
 
 
 def compare_mfa_login(report, stacks, send, session_key, *, require_rust):
     valid = True
-    for number, (name, by_django) in enumerate(SCENARIOS):
-        for stack in stacks:
-            shell(stack, django_prepare, [USER, PASSWORD, KEY])
+    for number, (name, by_django, with_recovery, method) in enumerate(SCENARIOS):
+        recovery_codes = RECOVERY_CODES if with_recovery else ()
+        devices = {stack: shell(stack, django_prepare, [USER, PASSWORD, KEY, recovery_codes]) for stack in stacks}
         address = f"8.8.4.{50 + number}"
-        runs = {stack: sign_in(stack, int(os.environ[port]), address, by_django, send, session_key)
-                for stack, port in stacks.items()}
+        runs = {}
+        for stack, port in stacks.items():
+            results, routes = sign_in(stack, int(os.environ[port]), address, by_django, send, session_key,
+                                      recovery_codes, method)
+            if with_recovery:
+                check_recovery_login(stack, results, devices[stack], method)
+            runs[stack] = results, routes
         ref, ref2, cand = (runs[stack][0] for stack in ("ref", "ref2", "cand"))
         different = {
             label: [f"{a['step']} / {part}" for a, b in zip(left, right, strict=True)

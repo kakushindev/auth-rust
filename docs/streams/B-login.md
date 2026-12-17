@@ -50,3 +50,19 @@ Earlier batches: `CHECKPOINT.md` Batches 58–60.
   a user and a TOTP device with a fixed key on every stack, a login all
   native and one with Django on odd steps; the code is sent mid-step so
   every stack matches at drift 0.
+
+## Batch 63: recovery codes with TOTP (2026-12-17)
+
+- The authenticator validation stage supports one confirmed static device,
+  one confirmed TOTP device, or both. It checks static tokens first,
+  consumes exactly the verified recovery code, and records the verified
+  device when login completes. A TOTP success still records an earlier
+  static failure. Active throttles and unsupported configurations use Django.
+- `tests/executor/mfa_login.py` checks mixed-device recovery and TOTP logins
+  against two Django references, along with the TOTP-only and alternating-pod
+  scenarios. Baseline `99c543fb1d9f` matched state but missed the required
+  Rust routes for mixed devices.
+- Snapshot `f16833b541c26a6ef81710ec2072e591db704cd8` from `4003f9c`,
+  job `recovery-mfa-f16833b541c2-083308`: build, 78 unit tests, strict Clippy,
+  all four MFA differential cases, and three schema checks passed.
+  Next in this stream: wrong code retry and interactive consent.
