@@ -641,8 +641,15 @@ pub(super) async fn login_get<F: Future<Output = ExecutorAdmission>>(
         "GET, POST, HEAD, OPTIONS",
     );
     for (name, value) in &mut answer.headers {
-        if *name == "x-frame-options" {
-            "SAMEORIGIN".clone_into(value);
+        match *name {
+            "x-frame-options" => "SAMEORIGIN".clone_into(value),
+            // `CsrfViewMiddleware` sets the rotated cookie with
+            // `patch_vary_headers(response, ("Cookie",))` before
+            // `LocaleMiddleware` adds its header.
+            "vary" if value == "Accept-Language, Cookie" => {
+                "Cookie, Accept-Language".clone_into(value);
+            }
+            _ => {}
         }
     }
     let cookies = (|| -> Result<Vec<String>, Decline> {

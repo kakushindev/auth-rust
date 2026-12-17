@@ -282,3 +282,19 @@ pub async fn root_config(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answ
     );
     Ok(drf::raw_json(200, render_jsonb(&text)?, ALLOW_CONFIG))
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Exact("/api/v3/core/brands/current/"),
+        &["GET"],
+        "core_brands_current",
+        crate::endpoint::serve!(|ctx, req, query, param| current_brand(ctx, req).await),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Exact("/api/v3/root/config/"),
+        &["GET"],
+        "root_config",
+        crate::endpoint::serve!(|ctx, req, query, param| root_config(ctx, req).await),
+    ),
+];

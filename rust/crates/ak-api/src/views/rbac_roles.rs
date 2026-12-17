@@ -437,6 +437,50 @@ pub async fn retrieve(
     }
 }
 
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/rbac/roles/"),
+        &["GET"],
+        "rbac_roles",
+        crate::endpoint::serve!(|ctx, req, query, param| list(ctx, req, query).await),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/rbac/roles/", &[]),
+        &["GET"],
+        "rbac_roles",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            retrieve(ctx, req, query, param).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/rbac/roles/"),
+        &["POST"],
+        "rbac_roles_create",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::create::<crate::views::rbac_roles_write::Roles>(ctx, req, query).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/rbac/roles/", &[]),
+        &["DELETE"],
+        "rbac_roles_destroy",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::destroy::<crate::views::rbac_roles_write::Roles>(ctx, req, query, param)
+                .await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/rbac/roles/", &[]),
+        &["PUT", "PATCH"],
+        "rbac_roles_update",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::update::<crate::views::rbac_roles_write::Roles>(ctx, req, query, param)
+                .await
+        }),
+    ),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

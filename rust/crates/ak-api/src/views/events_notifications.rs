@@ -302,3 +302,51 @@ pub async fn retrieve(
         Access::Deny => Ok(drf::permission_denied(&user, ALLOW_DETAIL)),
     }
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Exact("/api/v3/events/notifications/mark_all_seen/"),
+        &["POST"],
+        "events_notifications_mark_all_seen",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::views::events_notifications_write::mark_all_seen(ctx, req).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/events/notifications/"),
+        &["GET"],
+        "events_notifications",
+        crate::endpoint::serve!(|ctx, req, query, param| list(ctx, req, query).await),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/events/notifications/", &["mark_all_seen"]),
+        &["GET"],
+        "events_notifications",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            retrieve(ctx, req, query, param).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/events/notifications/", &["mark_all_seen"]),
+        &["DELETE"],
+        "events_notifications_destroy",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::destroy::<crate::views::events_notifications_write::Notifications>(
+                ctx, req, query, param,
+            )
+            .await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/events/notifications/", &["mark_all_seen"]),
+        &["PUT", "PATCH"],
+        "events_notifications_update",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::update::<crate::views::events_notifications_write::Notifications>(
+                ctx, req, query, param,
+            )
+            .await
+        }),
+    ),
+];

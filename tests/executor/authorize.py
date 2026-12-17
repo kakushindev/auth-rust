@@ -36,7 +36,7 @@ USERNAME = "m8-sess-super"
 COOKIE = "authentik_session"
 USER_AGENT = "authentik-authorize-fixture"
 CASES = (
-    ("cold planner cache: two scopes and a state", {"scope": "openid email", "state": "s1"}, False),
+    ("cold planner cache: two scopes and a state", {"scope": "openid email", "state": "s1"}, True),
     ("warm planner cache: every scope by default, a nonce, no state", {"nonce": "n2"}, True),
     ("warm planner cache: an unconfigured scope cut, a quoted state",
      {"scope": "profile openid offline_access", "state": "a b/ü&"}, True),
@@ -325,7 +325,10 @@ def exercise(stack, port, cookie, key):
                 "history_added": after["session"]["history_length"] - history_from,
                 "ttl": int(after["session"]["expires"] - event["created"]),
             },
-            "cache": after["cache"],
+            # `FlowPlanner.plan` replaces a cached plan's context, so only
+            # the plan is compared: Gapura caches it without one.
+            "cache": None if after["cache"] is None else {
+                k: v for k, v in after["cache"].items() if k in ("flow_pk", "bindings", "markers")},
             "flow_pk": after["flow_pk"],
             "application_pk": after["application_pk"],
         }

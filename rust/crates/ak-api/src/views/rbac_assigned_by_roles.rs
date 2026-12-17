@@ -244,3 +244,11 @@ pub async fn list(
     let results = serialize(ctx, &rows).await?;
     Ok(drf::json(200, &page.response(results), ALLOW_LIST))
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[crate::endpoint::Endpoint::new(
+    crate::endpoint::Path::List("/api/v3/rbac/permissions/assigned_by_roles/"),
+    &["GET"],
+    "rbac_permissions_assigned_by_roles",
+    crate::endpoint::serve!(|ctx, req, query, param| list(ctx, req, query).await),
+)];

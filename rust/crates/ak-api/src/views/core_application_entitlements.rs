@@ -244,3 +244,54 @@ pub async fn retrieve(
         Access::Deny => Ok(drf::permission_denied(&user, ALLOW_DETAIL)),
     }
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/core/application_entitlements/"),
+        &["GET"],
+        "core_application_entitlements",
+        crate::endpoint::serve!(|ctx, req, query, param| list(ctx, req, query).await),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/application_entitlements/", &[]),
+        &["GET"],
+        "core_application_entitlements",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            retrieve(ctx, req, query, param).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/core/application_entitlements/"),
+        &["POST"],
+        "core_application_entitlements_create",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::create::<crate::views::core_application_entitlements_write::Entitlements>(
+                ctx, req, query,
+            )
+            .await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/application_entitlements/", &[]),
+        &["DELETE"],
+        "core_application_entitlements_destroy",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::destroy::<crate::views::core_application_entitlements_write::Entitlements>(
+                ctx, req, query, param,
+            )
+            .await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/application_entitlements/", &[]),
+        &["PUT", "PATCH"],
+        "core_application_entitlements_update",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::update::<crate::views::core_application_entitlements_write::Entitlements>(
+                ctx, req, query, param,
+            )
+            .await
+        }),
+    ),
+];

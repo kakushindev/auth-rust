@@ -454,3 +454,24 @@ pub async fn retrieve(
         Access::Deny => Ok(drf::permission_denied(&user, ALLOW_DETAIL)),
     }
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/flows/instances/"),
+        &["GET"],
+        "flows_instances",
+        crate::endpoint::serve!(|ctx, req, query, param| list(ctx, req, query).await),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail(
+            "/api/v3/flows/instances/",
+            &["cache_info", "cache_clear", "import"],
+        ),
+        &["GET"],
+        "flows_instances",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            retrieve(ctx, req, query, param).await
+        }),
+    ),
+];

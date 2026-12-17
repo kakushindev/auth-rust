@@ -740,6 +740,47 @@ pub async fn retrieve(
     }
 }
 
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/core/users/"),
+        &["GET"],
+        "core_users",
+        crate::endpoint::serve!(|ctx, req, query, param| list(ctx, req, query).await),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/users/", ACTIONS),
+        &["GET"],
+        "core_users",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            retrieve(ctx, req, query, param).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/core/users/"),
+        &["POST"],
+        "core_users_create",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            if agent_auth(req) {
+                return Err(Decline("agent authentication"));
+            }
+            crate::crud::create::<crate::views::core_users_write::Users>(ctx, req, query).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/users/", ACTIONS),
+        &["PATCH"],
+        "core_users_update",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            if agent_auth(req) {
+                return Err(Decline("agent authentication"));
+            }
+            crate::crud::update::<crate::views::core_users_write::Users>(ctx, req, query, param)
+                .await
+        }),
+    ),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;

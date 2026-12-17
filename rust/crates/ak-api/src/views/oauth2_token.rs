@@ -257,6 +257,24 @@ pub(super) fn invalid_grant(req: &ApiRequest<'_>, redirect_uris: &str) -> Result
     error_response(req, redirect_uris, TokenError::InvalidGrant)
 }
 
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Exact("/application/o/token/"),
+        &["POST"],
+        "oauth2_token",
+        crate::endpoint::serve!(|ctx, req, query, param| token(ctx, req).await),
+    )
+    .tenant_first(),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Exact("/application/o/token/"),
+        &["OPTIONS"],
+        "oauth2_token",
+        crate::endpoint::serve!(|ctx, req, query, param| preflight(req)),
+    )
+    .tenant_first(),
+];
+
 #[cfg(test)]
 mod tests {
     use http::{HeaderMap, HeaderValue, header};

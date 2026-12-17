@@ -1,0 +1,32 @@
+# B. Login stages (P3, M9, M10, M11)
+
+Earlier batches: `CHECKPOINT.md` Batches 58–60.
+
+## Batch 61: an application's login, mixed pods, cold-cache authorize (2026-12-10 … 12-17)
+
+- `views/flow_session.rs` (`Origin`): every login step reads the session
+  whoever wrote it, Django or Gapura, and continues it when its plan and
+  history have today's values (`flow_plan::same_values`, `_state` and the
+  stored query ignored). The application `PolicyAccessView` put in the plan
+  context is carried (its cached relations dropped); such a session keeps
+  no history, and neither does its login session. The wrapped query may
+  hold any key but `flow_token`.
+- The identification GET of a session that already holds its plan
+  (`flow_executor::resumed_get`): an application's login, or a reload. It
+  adds `application_pre` and `application_pre_launch`
+  (`core_applications::launch_url`).
+- The password GET keeps an earlier GET's initial score (a reload).
+- `authorize`: a session without history; a cold planner cache when the
+  authorization flow has no bindings, with the plan published without its
+  context (`FlowPlanner.plan` replaces a cached plan's context; the harness
+  compares the cached plan only).
+- `Vary` after the login GET is `Cookie, Accept-Language`, as Django's CSRF
+  middleware writes it before `LocaleMiddleware`.
+- Harness: `tests/executor/sso_login.py` (in `EXECUTOR_IDENTIFICATION=1`):
+  an application's login from `authorize` to the code, on every step, with
+  Django on even or odd steps (`Accept-Language: en-GB`), and a direct login
+  with Django on even or odd steps. The authorize suite's cold case now
+  requires Rust.
+- Result before the `Vary` fix (`~/.cache/ak-reports/ident`): every route
+  as expected, references equal; the only candidate difference was `Vary`
+  on a Rust login GET. Full gate on the fixed tree: see `CHECKPOINT.md`.

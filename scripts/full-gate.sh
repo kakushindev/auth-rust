@@ -54,11 +54,16 @@ group() {
   fi
   cleanup
 }
-group api API_SUITES="reads writes"
-group flows API_SUITES="executor invalidation authorize" EXECUTOR_REQUIRE_RUST=1 \
-  INVALIDATION_REQUIRE_RUST=1 AUTHORIZE_REQUIRE_RUST=1
-group identification API_SUITES=executor EXECUTOR_IDENTIFICATION=1
-group worker API_SUITES=worker WORKER_REQUIRE_RUST=1
+# One group per tests/suites.d/NN-<name>.env, in name order.
+for file in tests/suites.d/*.env; do
+  name="$(basename "$file" .env)"
+  name="${name#*-}"
+  settings=()
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ -z "$line" || "$line" == \#* ]] || settings+=("$line")
+  done < "$file"
+  group "$name" "${settings[@]}"
+done
 if [[ $status == 0 && -n "$tree" ]]; then
   if [[ "$(scripts/gate-tree.sh)" != "$tree" ]]; then
     echo "[gate] PASS, but rust/ or candidate/ changed meanwhile: not recorded"

@@ -702,3 +702,45 @@ impl Resource for CertificateWrites {
         Ok(drf::json(status, &keypair(&saved)?, allow))
     }
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/crypto/certificatekeypairs/"),
+        &["GET"],
+        "crypto_certificatekeypairs",
+        crate::endpoint::serve!(|ctx, req, query, param| list(ctx, req, query).await),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/crypto/certificatekeypairs/", &["generate"]),
+        &["GET"],
+        "crypto_certificatekeypairs",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            retrieve(ctx, req, query, param).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/crypto/certificatekeypairs/"),
+        &["POST"],
+        "crypto_certificatekeypairs_create",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::create::<CertificateWrites>(ctx, req, query).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/crypto/certificatekeypairs/", &["generate"]),
+        &["DELETE"],
+        "crypto_certificatekeypairs_destroy",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::destroy::<CertificateWrites>(ctx, req, query, param).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/crypto/certificatekeypairs/", &["generate"]),
+        &["PATCH"],
+        "crypto_certificatekeypairs_update",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            partial_update(ctx, req, query, param).await
+        }),
+    ),
+];

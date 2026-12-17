@@ -20,9 +20,12 @@ bump may change behaviour that operators see; a patch never does.
    It then writes `gate/passed.json` with a hash of `rust/` and `candidate/`.
    Commit it: the `ci` workflow refuses a release tag whose code is not the
    code that passed.
+   Or rely on the `gate` workflow: a green run on the tagged commit is
+   enough for `ci`.
 2. For changes on a hot path, run `scripts/bench-hybrid.sh` and compare with
    the previous release.
-3. Move the `[Unreleased]` entries in `CHANGELOG.md` under a new
+3. Join the files in `changelog.d/` (one per branch) into `[Unreleased]`
+   and delete them. Move the `[Unreleased]` entries in `CHANGELOG.md` under a new
    `## [X.Y.Z] - YYYY-MM-DD` heading, update the links at the bottom, commit.
 4. Tag and push:
 

@@ -582,3 +582,56 @@ pub async fn retrieve(
         Access::Deny => Ok(drf::permission_denied(&user, ALLOW_DETAIL)),
     }
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/core/groups/"),
+        &["GET"],
+        "core_groups",
+        crate::endpoint::serve!(|ctx, req, query, param| list(ctx, req, query).await),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/groups/", &[]),
+        &["GET"],
+        "core_groups",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            retrieve(ctx, req, query, param).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/core/groups/"),
+        &["POST"],
+        "core_groups_create",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            if agent_auth(req) {
+                return Err(Decline("agent authentication"));
+            }
+            crate::crud::create::<crate::views::core_groups_write::Groups>(ctx, req, query).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/groups/", &[]),
+        &["DELETE"],
+        "core_groups_destroy",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            if agent_auth(req) {
+                return Err(Decline("agent authentication"));
+            }
+            crate::crud::destroy::<crate::views::core_groups_write::Groups>(ctx, req, query, param)
+                .await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/groups/", &[]),
+        &["PUT", "PATCH"],
+        "core_groups_update",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            if agent_auth(req) {
+                return Err(Decline("agent authentication"));
+            }
+            crate::crud::update::<crate::views::core_groups_write::Groups>(ctx, req, query, param)
+                .await
+        }),
+    ),
+];

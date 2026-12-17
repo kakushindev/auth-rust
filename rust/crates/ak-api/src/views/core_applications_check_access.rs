@@ -107,3 +107,13 @@ pub async fn check_access(
         ALLOW,
     ))
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[crate::endpoint::Endpoint::new(
+    crate::endpoint::Path::Param(slug_of),
+    &["GET"],
+    "core_applications_check_access",
+    crate::endpoint::serve!(|ctx, req, query, param| {
+        check_access(ctx, req, query, param).await
+    }),
+)];

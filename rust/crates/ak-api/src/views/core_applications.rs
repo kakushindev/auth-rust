@@ -675,3 +675,11 @@ pub async fn list(
     }
     Ok(drf::json(200, &page.response(results), ALLOW_LIST))
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[crate::endpoint::Endpoint::new(
+    crate::endpoint::Path::Exact("/api/v3/core/applications/"),
+    &["GET"],
+    "core_applications",
+    crate::endpoint::serve!(|ctx, req, query, param| list(ctx, req, query).await),
+)];

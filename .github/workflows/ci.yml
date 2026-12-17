@@ -10,10 +10,10 @@
 # - tag vX.Y.Z:   the same, then gapura:X.Y.Z, X.Y and latest, and a GitHub
 #                 Release with the CHANGELOG section. Production follows these.
 #
-# The three-stack differential gate (scripts/full-gate.sh) needs the
-# reference snapshot, so it runs outside CI. It records the tree it passed on
-# in gate/passed.json, and a release tag on any other code fails here:
-# production follows release tags automatically.
+# The three-stack differential gate runs in gate.yml (and locally with
+# scripts/full-gate.sh, which records its tree in gate/passed.json). A release
+# tag without a green gate on its commit or tree fails here: production
+# follows release tags automatically.
 name: ci
 
 on:
@@ -26,6 +26,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -44,11 +45,17 @@ jobs:
       - uses: actions/checkout@v4
       - name: The full gate passed on this code
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # The gate workflow green on this commit, or the local gate's
+          # record for this tree.
+          green="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/gate.yml/runs?head_sha=$GITHUB_SHA&status=success" \
+            --jq '.total_count' 2>/dev/null || echo 0)"
           passed="$(jq -r .tree gate/passed.json)"
           tagged="$(scripts/gate-tree.sh HEAD)"
-          if [[ "$passed" != "$tagged" ]]; then
-            echo "::error::gate/passed.json is for $passed, this tag has $tagged. Run scripts/full-gate.sh and commit gate/passed.json."
+          if [[ "$green" == 0 && "$passed" != "$tagged" ]]; then
+            echo "::error::no green gate run for $GITHUB_SHA, and gate/passed.json is for $passed, not $tagged."
             exit 1
           fi
       - uses: docker/setup-buildx-action@v3

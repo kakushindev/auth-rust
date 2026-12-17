@@ -309,3 +309,23 @@ pub async fn userinfo(
     }
     token_response(req, &redirect_uris, 200, claims)
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Exact("/application/o/userinfo/"),
+        &["GET", "POST"],
+        "oauth2_userinfo",
+        crate::endpoint::serve!(|ctx, req, query, param| userinfo(ctx, req, query).await),
+    )
+    .tenant_first(),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Exact("/application/o/userinfo/"),
+        &["OPTIONS"],
+        "oauth2_userinfo",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::views::oauth2_token::preflight(req)
+        }),
+    )
+    .tenant_first(),
+];

@@ -335,3 +335,47 @@ pub async fn retrieve(
         Access::Deny => Ok(drf::permission_denied(&user, ALLOW_DETAIL)),
     }
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/core/tokens/"),
+        &["GET"],
+        "core_tokens",
+        crate::endpoint::serve!(|ctx, req, query, param| list(ctx, req, query).await),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/tokens/", &[]),
+        &["GET"],
+        "core_tokens",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            retrieve(ctx, req, query, param).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/core/tokens/"),
+        &["POST"],
+        "core_tokens_create",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::create::<crate::views::core_tokens_write::Tokens>(ctx, req, query).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/tokens/", &[]),
+        &["DELETE"],
+        "core_tokens_destroy",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::destroy::<crate::views::core_tokens_write::Tokens>(ctx, req, query, param)
+                .await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/tokens/", &[]),
+        &["PATCH"],
+        "core_tokens_update",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::update::<crate::views::core_tokens_write::Tokens>(ctx, req, query, param)
+                .await
+        }),
+    ),
+];

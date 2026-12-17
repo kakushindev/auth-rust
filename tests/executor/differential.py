@@ -211,9 +211,13 @@ def main():
             compare_throttled_stacks(report)
         elif options.identification_submit or options.identification_require_rust:
             check = runpy.run_path(str(Path(__file__).with_name("identification_submit.py")))
-            if check["compare_identification_submit"](
+            sso = runpy.run_path(str(Path(__file__).with_name("sso_login.py")))
+            # Both run, so one report shows every difference.
+            logins = check["compare_identification_submit"](
                 report, probe, request_challenge, session_key, require_rust=options.identification_require_rust,
-            ):
+            )
+            started = sso["compare_sso_login"](report, STACKS, session_key, require_rust=options.identification_require_rust)
+            if logins and started:
                 report["outcome"] = "PASS"
         elif options.concurrent:
             if compare_concurrent(report, require_rust=True):

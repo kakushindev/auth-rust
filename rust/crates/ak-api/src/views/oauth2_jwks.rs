@@ -157,3 +157,12 @@ pub async fn jwks(ctx: &Context<'_>, _req: &ApiRequest<'_>, slug: &str) -> Resul
         body: data.dumps().into_bytes(),
     })
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[crate::endpoint::Endpoint::new(
+    crate::endpoint::Path::Param(slug_of),
+    &["GET"],
+    "oauth2_jwks",
+    crate::endpoint::serve!(|ctx, req, query, param| jwks(ctx, req, param).await),
+)
+.tenant_first()];

@@ -6,6 +6,10 @@ Durable resume point for the authentik → Rust rewrite.
 
 Resume on `main` after merging P3 Batch 58 (`claude/p3-oauth2-authorize-73bfa8`, native silent OAuth2 `authorize`) and P5 (`claude/p5-worker-actors-8ddc29`, `authentik native-worker`) onto the gated `022fb6c`. The combined gate result is recorded under "Merge gate" below. Only one three-stack differential or heavy toolchain build may run on the host at a time (7.7 GiB): take the atomic lock `mkdir ~/.cache/ak-docker-lock`, release it with `rm -rf`.
 
+### Streams (from 2026-12-17)
+
+Progress is now written per stream in `docs/streams/` ([MAP](docs/streams/MAP.md)); this file keeps an index. Latest: [PF foundation](docs/streams/PF-foundation.md) (distributed endpoints, `tests/suites.d`, the `gate` workflow), [B login](docs/streams/B-login.md) Batch 61 (an application's login, mixed pods, cold-cache authorize).
+
 ### Batch 60 — a wrong password, natively, 2026-12-10
 
 - `v0.1.1` is released: both CI runs green, GitHub Release published, apps.mysoc.id ready 200. The canary pod runs `gapura:0.1.1` (Flux, 15:41 UTC; checked from the cluster).

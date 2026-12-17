@@ -418,3 +418,47 @@ pub async fn retrieve(
         Access::Deny => Ok(drf::permission_denied(&user, ALLOW_DETAIL)),
     }
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/core/brands/"),
+        &["GET"],
+        "core_brands",
+        crate::endpoint::serve!(|ctx, req, query, param| list(ctx, req, query).await),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/brands/", &["current"]),
+        &["GET"],
+        "core_brands",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            retrieve(ctx, req, query, param).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/core/brands/"),
+        &["POST"],
+        "core_brands_create",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::create::<crate::views::core_brands_write::Brands>(ctx, req, query).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/brands/", &["current"]),
+        &["DELETE"],
+        "core_brands_destroy",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::destroy::<crate::views::core_brands_write::Brands>(ctx, req, query, param)
+                .await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/core/brands/", &["current"]),
+        &["PUT", "PATCH"],
+        "core_brands_update",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::update::<crate::views::core_brands_write::Brands>(ctx, req, query, param)
+                .await
+        }),
+    ),
+];

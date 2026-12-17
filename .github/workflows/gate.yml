@@ -1,0 +1,145 @@
+# The three-stack differential gate in CI (docs/PARALLEL_PLAN.md, step 0).
+#
+# Each group of tests/suites.d runs on its own runner: a fresh reference
+# stack from the pinned image, the fixture built from it exactly as
+# tests/api/run.sh builds it locally, then the group's suites against two
+# reference stacks and the candidate (the pinned image with this commit's
+# binary). Every pull request is gated on its own runners, so gates no
+# longer queue behind the Docker lock of one machine.
+#
+# A release tag needs this workflow green on the tagged commit, or the
+# local gate's gate/passed.json for its tree (ci.yml).
+name: gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REFERENCE_IMAGE: ghcr.io/goauthentik/server:2026.2.7
+  TOOLCHAIN_IMAGE: authentik-rs-toolchain:ci
+
+jobs:
+  build:
+    name: candidate binary
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the toolchain image
+        uses: docker/build-push-action@v6
+        with:
+          context: rust
+          file: candidate/Dockerfile
+          target: rust-toolchain
+          build-args: REFERENCE_IMAGE=${{ env.REFERENCE_IMAGE }}
+          tags: ${{ env.TOOLCHAIN_IMAGE }}
+          load: true
+          cache-from: type=gha,scope=toolchain
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/cargo-registry
+            ~/cargo-target
+          key: gate-cargo-${{ hashFiles('rust/Cargo.lock', 'rust/rust-toolchain.toml') }}
+          restore-keys: gate-cargo-
+      - name: Build the binary and the schema guard
+        run: |
+          mkdir -p ~/cargo-registry ~/cargo-target out
+          docker run --rm -v "$PWD/rust:/build" -v ~/cargo-registry:/root/.cargo/registry \
+            -v ~/cargo-target:/target -v "$PWD/out:/out" -e CARGO_TARGET_DIR=/target -w /build \
+            --entrypoint sh "$TOOLCHAIN_IMAGE" -c \
+            'cargo build --package authentik --no-default-features --features core --locked &&
+             cargo build --package ak-schema-guard --locked &&
+             cp /target/debug/authentik /target/debug/ak-schema-guard /out/'
+          sudo chown -R "$(id -u):$(id -g)" ~/cargo-registry ~/cargo-target out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: out/
+          retention-days: 3
+
+  groups:
+    name: list the groups
+    runs-on: ubuntu-24.04
+    outputs:
+      groups: ${{ steps.list.outputs.groups }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: |
+          echo "groups=$(ls tests/suites.d/*.env | xargs -n1 basename | sed 's/\.env$//' | jq -Rnc '[inputs]')" >> "$GITHUB_OUTPUT"
+
+  differential:
+    name: ${{ matrix.group }}
+    needs: [build, groups]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.groups.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@v4
+      # Three stacks, the toolchain-free candidate and the reference: the
+      # preinstalled SDKs are not needed.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+          path: out
+      - name: Start the reference stack
+        run: |
+          chmod +x out/authentik out/ak-schema-guard
+          docker pull -q "$REFERENCE_IMAGE"
+          {
+            echo "PG_PASS=$(openssl rand -hex 24)"
+            echo "AUTHENTIK_SECRET_KEY=$(openssl rand -hex 50)"
+          } > reference/.env
+          docker compose -f reference/compose.yml --env-file reference/.env up -d postgresql server worker
+          # Migrations, then the bundled blueprints (the default flows).
+          for _ in $(seq 1 180); do
+            if curl -fsS -o /dev/null http://127.0.0.1:19000/-/health/ready/ \
+               && curl -fsS -o /dev/null http://127.0.0.1:19000/if/flow/default-authentication-flow/ \
+               && curl -fsS -o /dev/null http://127.0.0.1:19000/if/flow/default-invalidation-flow/; then
+              break
+            fi
+            sleep 5
+          done
+          curl -fsS -o /dev/null http://127.0.0.1:19000/if/flow/default-authentication-flow/
+          # Let the worker finish the remaining blueprints before the snapshot.
+          sleep 60
+      - name: Run the group
+        run: |
+          file="tests/suites.d/${{ matrix.group }}.env"
+          settings=()
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            [[ -z "$line" || "$line" == \#* ]] || settings+=("$line")
+          done < "$file"
+          mkdir -p report
+          env API_REPORT_DIR="$PWD/report" CAND_BINARY="$PWD/out/authentik" \
+            API_SCHEMA_GUARD="$PWD/out/ak-schema-guard" CANDIDATE_IMAGE="$REFERENCE_IMAGE" \
+            TMPDIR="$RUNNER_TEMP" API_JOBS=4 "${settings[@]}" tests/api/run.sh 2>&1 | tee report/run.log
+          exit "${PIPESTATUS[0]}"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-${{ matrix.group }}
+          path: report/
+          retention-days: 14
+      - if: always()
+        run: df -h /

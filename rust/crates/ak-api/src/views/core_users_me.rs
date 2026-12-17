@@ -265,3 +265,12 @@ pub async fn me(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answer, Decli
     cache::apply(&mut conn, &writes).await?;
     Ok(drf::json(200, &data, ALLOW))
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[crate::endpoint::Endpoint::new(
+    crate::endpoint::Path::Exact("/api/v3/core/users/me/"),
+    &["GET"],
+    "core_users_me",
+    crate::endpoint::serve!(|ctx, req, query, param| me(ctx, req).await),
+)
+.modifies_session()];

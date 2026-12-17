@@ -212,3 +212,51 @@ pub async fn retrieve(
         Access::Deny => Ok(drf::permission_denied(&user, ALLOW_DETAIL)),
     }
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/rbac/initial_permissions/"),
+        &["GET"],
+        "rbac_initial_permissions",
+        crate::endpoint::serve!(|ctx, req, query, param| list(ctx, req, query).await),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/rbac/initial_permissions/", &[]),
+        &["GET"],
+        "rbac_initial_permissions",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            retrieve(ctx, req, query, param).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::List("/api/v3/rbac/initial_permissions/"),
+        &["POST"],
+        "rbac_initial_permissions_create",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::create::<crate::views::rbac_initial_permissions_write::InitialPermissions>(
+                ctx, req, query,
+            )
+            .await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/rbac/initial_permissions/", &[]),
+        &["DELETE"],
+        "rbac_initial_permissions_destroy",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::destroy::<crate::views::rbac_initial_permissions_write::InitialPermissions>(ctx, req, query, param).await
+        }),
+    ),
+    crate::endpoint::Endpoint::new(
+        crate::endpoint::Path::Detail("/api/v3/rbac/initial_permissions/", &[]),
+        &["PUT", "PATCH"],
+        "rbac_initial_permissions_update",
+        crate::endpoint::serve!(|ctx, req, query, param| {
+            crate::crud::update::<crate::views::rbac_initial_permissions_write::InitialPermissions>(
+                ctx, req, query, param,
+            )
+            .await
+        }),
+    ),
+];

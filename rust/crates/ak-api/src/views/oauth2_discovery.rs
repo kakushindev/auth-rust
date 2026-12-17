@@ -366,3 +366,12 @@ pub async fn provider_info(
     cors_headers(req, &redirect_uris, &mut answer.headers)?;
     Ok(answer)
 }
+
+/// The routes this module answers (`crate::endpoint`).
+pub(crate) const ENDPOINTS: &[crate::endpoint::Endpoint] = &[crate::endpoint::Endpoint::new(
+    crate::endpoint::Path::Param(slug_of),
+    &["GET"],
+    "oauth2_provider_info",
+    crate::endpoint::serve!(|ctx, req, query, param| provider_info(ctx, req, param).await),
+)
+.tenant_first()];
