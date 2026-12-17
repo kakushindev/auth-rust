@@ -273,7 +273,10 @@ def compare_stacks(report, require_rust):
         results.append(result)
     valid = all(row["references_equal"] and row["candidate_equal"] for row in results)
     if require_rust:
-        valid &= [row["candidate_rust_route"] for row in results] == ["flow_executor", None, None, "flow_executor"]
+        # A reload of an untouched session is native (`resumed_get`); one the
+        # fixture seeded with a session-only key is Django's.
+        valid &= [row["candidate_rust_route"] for row in results] == [
+            "flow_executor", "flow_executor", None, "flow_executor"]
         valid &= survives_stalled_backend(report)
     concurrent_valid = compare_concurrent(report, require_rust)
     report["outcome"] = "PASS" if valid and concurrent_valid else "FAILED"
