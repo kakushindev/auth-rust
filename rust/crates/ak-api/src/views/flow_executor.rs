@@ -407,7 +407,7 @@ pub(super) async fn admit(
     let reason = match throttle.await {
         ExecutorAdmission::Allowed => return Ok(tx),
         ExecutorAdmission::Throttled => Decline("executor throttle admission"),
-        ExecutorAdmission::Unavailable => Decline("executor throttle unavailable"),
+        ExecutorAdmission::Unavailable(reason) => Decline(reason),
     };
     abandon(tx, reason).await
 }

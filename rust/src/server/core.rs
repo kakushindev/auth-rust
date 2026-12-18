@@ -361,6 +361,8 @@ async fn admit_executor_throttle(
     backend: &Client<UnixSocketConnector<PathBuf>, Body>,
     original: &HeaderMap,
 ) -> ak_api::ExecutorAdmission {
+    use ak_api::ExecutorAdmission;
+
     let mut probe = Request::new(Body::empty());
     *probe.method_mut() = Method::OPTIONS;
     *probe.uri_mut() = Uri::from_static("http://localhost:8000/api/v3/root/config/");
@@ -376,19 +378,22 @@ async fn admit_executor_throttle(
             probe.headers_mut().append(name, value.clone());
         }
     }
-    // When a worker's reply is lost, retrying could debit its bucket twice.
-    let Ok(Ok(reply)) = tokio::time::timeout(
-        std::time::Duration::from_millis(250),
+    // Allow time for Django's middleware under load. When a worker's reply
+    // is lost, retrying could debit its bucket twice.
+    let reply = match tokio::time::timeout(
+        std::time::Duration::from_secs(1),
         backend.request(probe),
     )
     .await
-    else {
-        return ak_api::ExecutorAdmission::Unavailable;
+    {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(_)) => return ExecutorAdmission::Unavailable("executor throttle transport"),
+        Err(_) => return ExecutorAdmission::Unavailable("executor throttle deadline"),
     };
     match reply.status() {
-        StatusCode::TOO_MANY_REQUESTS => ak_api::ExecutorAdmission::Throttled,
-        status if status.is_success() => ak_api::ExecutorAdmission::Allowed,
-        _ => ak_api::ExecutorAdmission::Unavailable,
+        StatusCode::TOO_MANY_REQUESTS => ExecutorAdmission::Throttled,
+        status if status.is_success() => ExecutorAdmission::Allowed,
+        _ => ExecutorAdmission::Unavailable("executor throttle backend status"),
     }
 }
 
@@ -871,7 +876,9 @@ mod tests {
         time::timeout,
     };
 
-    use super::{buffered_body, is_django_http_method, is_replayable, proxy_request};
+    use super::{
+        admit_executor_throttle, buffered_body, is_django_http_method, is_replayable, proxy_request,
+    };
 
     #[test]
     fn django_http_methods_are_allowed() {
@@ -925,6 +932,36 @@ mod tests {
             line.clear();
         }
         request
+    }
+
+    #[tokio::test]
+    async fn executor_waits_for_djangos_throttle_decision() {
+        use ak_api::ExecutorAdmission;
+        use axum::http::{HeaderMap, header::HOST};
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("backend.sock");
+        let listener = UnixListener::bind(&path).expect("test backend");
+        let client = Client::builder(TokioExecutor::new()).build(UnixSocketConnector::new(path));
+        let backend = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("connection");
+            let mut socket = BufStream::new(socket);
+            assert_eq!(
+                request_line(&mut socket).await,
+                "OPTIONS /api/v3/root/config/ HTTP/1.1\r\n"
+            );
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            socket
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .expect("throttle response");
+            socket.flush().await.expect("response flush");
+        });
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, "authentik.test".parse().expect("host"));
+        let decision = admit_executor_throttle(&client, &headers).await;
+        assert!(matches!(decision, ExecutorAdmission::Throttled));
+        backend.await.expect("backend task");
     }
 
     #[tokio::test]

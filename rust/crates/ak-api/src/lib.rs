@@ -166,7 +166,7 @@ pub fn is_initial_flow_executor_path(path: &str) -> bool {
 pub enum ExecutorAdmission {
     Allowed,
     Throttled,
-    Unavailable,
+    Unavailable(&'static str),
 }
 
 /// Serve supported default-flow identification requests after Django checks the throttle.
