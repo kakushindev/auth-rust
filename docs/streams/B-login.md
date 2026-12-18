@@ -161,3 +161,36 @@ Earlier batches: `CHECKPOINT.md` Batches 58–60.
   `recovery-consent-approval-1a8a857b453a`, with build, unit tests, strict
   Clippy, seven authorize cases and three schema guards. The standard flows
   gate now requires native approval for this fixture.
+
+## Batch 70 — Verify a known user's WebAuthn assertion (2026-12-18)
+
+- The default authentication flow verifies a signed ES256 assertion from
+  the user's single supported security key. It checks the active challenge,
+  origin, RP ID, signature and counter, then writes the device and advances
+  the verified plan in the same transaction. Django completes login.
+- The isolated baseline `recovery-webauthn-assertion-red-73379cd0cfa7`
+  matched both references and missed native assertion routing. Snapshot
+  `78485276eac3` passed after using PostgreSQL's stored microsecond timestamp
+  in the Django model pickle. The identification gate requires the native
+  assertion and checks the counter, session and login event.
+- Mixed-device recovery in `recovery-p3-integration-92e9cbd2ac60` exposed
+  two throttle fallbacks. A 350 ms Django throttle reply reproduced the
+  fallback with the old 250 ms deadline. The one-second deadline preserves
+  Django's 429 decision, with distinct labels for timeout, transport and
+  unexpected backend status. The delayed-429 test passed on `ed2b140c6732`.
+
+## Batch 71 — Issue the OAuth code after consent (2026-12-18)
+
+- With a supported one-time consent plan and an authenticated session, Rust
+  checks the approval history and original authorization parameters. It
+  issues the authorization code, writes the authorization event, updates
+  history and clears the completed plan in one transaction. Prior pickled
+  session values are retained through their memo references.
+- `recovery-consent-fulfillment-red-b11d620a9f72` matched both Django
+  stacks and missed native code issuance. The combined snapshot
+  `ed2b140c67321ecb7c85a74eca3bead734e9db55`, job
+  `recovery-consent-fulfillment-ed2b140c6732`, passed build, unit tests,
+  strict Clippy, the delayed-429 test, six MFA cases, logout, seven authorize
+  cases and three schema guards. The required routes for consent display,
+  approval and issuance all ran natively. Other consent plans and
+  WebAuthn login completion remain open in P3.
