@@ -620,7 +620,7 @@ def exercise_explicit_consent(stack, port, cookie, key):
                  "ttl": round(code_ttl)},
         "event": {k: v for k, v in event.items() if k not in ("request_id", "created")},
     }
-    return comparable, init["rust"], shown["rust"], accepted["rust"]
+    return comparable, init["rust"], shown["rust"], accepted["rust"], complete["rust"]
 
 
 def seeded_requests(reference):
@@ -695,6 +695,8 @@ def compare_authorize(report, stacks, session_key, *, require_rust):
         require_challenge = os.environ.get("AUTHORIZE_REQUIRE_CONSENT_CHALLENGE_RUST") == "1"
         approval_route = results["cand"][3]
         require_approval = os.environ.get("AUTHORIZE_REQUIRE_CONSENT_APPROVAL_RUST") == "1"
+        fulfillment_route = results["cand"][4]
+        require_fulfillment = os.environ.get("AUTHORIZE_REQUIRE_CONSENT_FULFILLMENT_RUST") == "1"
         report["cases"].append({
             "case": "explicit consent on the warm implicit-consent flow",
             "references_equal": ref == ref2,
@@ -705,6 +707,8 @@ def compare_authorize(report, stacks, session_key, *, require_rust):
             "native_challenge_required": require_challenge,
             "candidate_approval_rust_route": approval_route,
             "native_approval_required": require_approval,
+            "candidate_fulfillment_rust_route": fulfillment_route,
+            "native_fulfillment_required": require_fulfillment,
             "reference_challenge_headers": ref["challenge"]["response"]["headers"],
             "candidate_challenge_headers": cand["challenge"]["response"]["headers"],
             "differences": changed_paths(ref, cand),
@@ -714,6 +718,7 @@ def compare_authorize(report, stacks, session_key, *, require_rust):
         valid &= ref == ref2 == cand and (not require_rust or route == "oauth2_authorize")
         valid &= not require_challenge or challenge_route == "flow_consent"
         valid &= not require_approval or approval_route == "flow_consent"
+        valid &= not require_fulfillment or fulfillment_route == "flow_consent"
     if os.environ.get("AUTHORIZE_REPUTATION_FIXTURE") == "1":
         reputation = runpy.run_path(str(Path(__file__).with_name("authorize_reputation.py")))
         valid &= reputation["compare_reputation"](

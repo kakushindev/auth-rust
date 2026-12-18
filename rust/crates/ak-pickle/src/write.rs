@@ -471,6 +471,16 @@ pub enum EditError {
 ///
 /// [`EditError`] for an unreadable pickle or an edit it cannot express.
 pub fn edit(data: &[u8], edits: &[Edit]) -> Result<Vec<u8>, EditError> {
+    edit_omitting(data, edits, &[])
+}
+
+/// Omit keys from the top-level dict, then apply `edits`. Retained memoized
+/// objects are reused without re-encoding their contents.
+///
+/// # Errors
+///
+/// [`EditError`] for unreadable input or an unsupported root dict shape.
+pub fn edit_omitting(data: &[u8], edits: &[Edit], omit: &[&str]) -> Result<Vec<u8>, EditError> {
     let loaded = crate::load(data).map_err(EditError::Read)?;
     if !matches!(loaded.value, crate::Value::Dict(_)) || loaded.depth != 0 {
         return Err(EditError::Shape("not a dict pickle"));
@@ -491,6 +501,9 @@ pub fn edit(data: &[u8], edits: &[Edit]) -> Result<Vec<u8>, EditError> {
         interned: HashMap::new(),
         framed: false,
     };
+    if !omit.is_empty() {
+        project_dict(&mut p, &loaded, omit)?;
+    }
     for change in edits {
         match change {
             Edit::Append { key, items } => {
@@ -524,8 +537,101 @@ pub fn edit(data: &[u8], edits: &[Edit]) -> Result<Vec<u8>, EditError> {
     Ok(p.out)
 }
 
+fn project_dict(p: &mut Pickler, loaded: &crate::Loaded, omit: &[&str]) -> Result<(), EditError> {
+    use crate::Value as P;
+
+    let P::Dict(root) = &loaded.value else {
+        return Err(EditError::Shape("not a dict pickle"));
+    };
+    let root_aliases = loaded
+        .memo
+        .values()
+        .filter(|value| matches!(value, P::Dict(dict) if std::rc::Rc::ptr_eq(dict, root)))
+        .count();
+    if std::rc::Rc::strong_count(root) != root_aliases + 1 {
+        return Err(EditError::Shape("dict is referenced by another value"));
+    }
+    let mut memo_nodes = HashMap::<usize, u64>::new();
+    for (&index, value) in &loaded.memo {
+        if let Some(id) = crate::node_id(value) {
+            memo_nodes
+                .entry(id)
+                .and_modify(|previous| *previous = (*previous).min(index))
+                .or_insert(index);
+        }
+    }
+    p.out.extend_from_slice(b"0}");
+    for (key, value) in root.borrow().iter() {
+        let key = key
+            .as_str()
+            .ok_or(EditError::Shape("non-string dict key"))?;
+        if omit.contains(&key) {
+            continue;
+        }
+        p.save_str(key);
+        if let Some(index) = crate::node_id(value).and_then(|id| memo_nodes.get(&id)) {
+            p.get(u32::try_from(*index).map_err(|_| EditError::Shape("memo index"))?);
+        } else {
+            let scalar = match value {
+                P::None => Obj::None,
+                P::Bool(value) => Obj::Bool(*value),
+                P::Int(value) => Obj::Int(*value),
+                P::BigInt(value) => Obj::Long(value.clone()),
+                P::Float(value) => Obj::Float(*value),
+                P::Str(value) => Obj::str(value),
+                P::Bytes(value) => Obj::Bytes(value.clone()),
+                _ => return Err(EditError::Shape("unmemoized dict value")),
+            };
+            p.save(&scalar);
+        }
+        p.out.push(b's');
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn edit_omitting_keeps_dict_subclasses_inside_history() {
+        use super::{Edit, Obj, dumps, edit_omitting};
+        use crate::Value as P;
+
+        let query = Obj::newobj_with_dict_items(
+            Obj::global("django.http.request", "QueryDict"),
+            Vec::new(),
+            vec![(Obj::str("scope"), Obj::List(vec![Obj::str("openid")]))],
+            None,
+        );
+        let input = dumps(&Obj::Dict(vec![
+            (Obj::str("plan"), Obj::Int(1)),
+            (Obj::str("get"), Obj::str("old query")),
+            (Obj::str("history"), Obj::List(vec![query])),
+            (Obj::str("expiry"), Obj::Int(60)),
+        ]));
+        let edited = edit_omitting(
+            &input,
+            &[Edit::Append {
+                key: "history".to_owned(),
+                items: vec![Obj::str("completed")],
+            }],
+            &["plan", "get"],
+        )
+        .expect("edit session");
+        let dict = crate::loads(&edited).expect("read session");
+        assert!(dict.get("plan").is_none());
+        assert!(dict.get("get").is_none());
+        assert!(matches!(dict.get("expiry"), Some(P::Int(60))));
+        let history = dict
+            .get("history")
+            .and_then(|list| list.items())
+            .expect("history list");
+        let [P::Object(query), P::Str(completed)] = history.as_slice() else {
+            panic!("history contains the original query and the appended stage");
+        };
+        assert_eq!(completed, "completed");
+        assert_eq!(query.borrow().dict_items[0].0.as_str(), Some("scope"));
+    }
+
     #[test]
     fn edit_appends_and_sets_on_the_original_objects() {
         use super::{Edit, Obj, dumps, edit};

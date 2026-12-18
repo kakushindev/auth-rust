@@ -32,12 +32,18 @@ use serde_json::{Map, json};
 use sqlx::Row as _;
 use uuid::Uuid;
 
-use super::{flow_executor, flow_plan, flows_instances, oauth2_consent_models};
+use super::{
+    flow_consent::{ApprovedConsent, TOKEN as CONSENT_TOKEN},
+    flow_executor,
+    flow_password::SessionRequest,
+    flow_plan, flows_instances, oauth2_consent_models,
+};
 use crate::{
     Answer, Decline, cache,
     drf::{self, ApiRequest, Context},
     policy::{self, Mode},
     py::QueryDict,
+    pyjson::PyJson,
     session, write,
 };
 
@@ -548,8 +554,6 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
     let tenant = drf::tenant(ctx, req).await?;
     let brand = write::brand(ctx, req).await?;
     let (ip, agent) = write::client(req)?;
-    let settings = ctx.sessions.ok_or(Decline("authorize session settings"))?;
-
     let mut tx = ctx.pool.begin().await.map_err(flow_plan::db)?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
         .execute(&mut *tx)
@@ -655,29 +659,6 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
         .and_then(|timeout| ctx.now.checked_add_signed(timeout))
         .ok_or(Decline("authorize cache expiry"))?
         .trunc_subsecs(0);
-    let validity = ak_auth::python::timedelta_seconds(&provider.access_code_validity)
-        .filter(|s| s.is_finite() && *s >= 0.0_f64 && s.fract() == 0.0_f64)
-        .ok_or(Decline("authorize access code validity"))?;
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::as_conversions,
-        reason = "a whole, checked number of seconds"
-    )]
-    let expires = ctx
-        .now
-        .checked_add_signed(TimeDelta::try_seconds(validity as i64).ok_or(Decline("validity"))?)
-        .ok_or(Decline("authorize code expiry"))?;
-    // `InitialPermissionsMiddleware` on the code, the event and its task.
-    let subject = ak_rbac::Subject::load(ctx.pool, live.user_id, None)
-        .await
-        .map_err(|_| Decline("authorize user"))?;
-    let mut created_models = vec![("authentik_providers_oauth2", "authorizationcode")];
-    created_models.extend_from_slice(write::SIDE_EFFECT_MODELS);
-    if write::initial_permissions_apply(ctx, &drf::User::Authenticated(subject), &created_models)
-        .await?
-    {
-        return Err(Decline("authorize initial permissions"));
-    }
     let code = Uuid::new_v4().simple().to_string();
     let location = response_uri(
         &params.redirect_uri,
@@ -713,58 +694,16 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
         session: Some(session_users),
         client_ip: &ip,
     };
-    let kwargs = Map::from_iter([
-        (
-            "authorized_application".to_owned(),
-            write::model_dict(
-                "authentik_core",
-                "application",
-                &json!(provider.application.simple().to_string()),
-                &provider.application_name,
-            ),
-        ),
-        (
-            "flow".to_owned(),
-            json!(provider.authorization_flow.simple().to_string()),
-        ),
-        ("scopes".to_owned(), json!(scopes.join(" "))),
-    ]);
-    if ak_events::event::new_from_http(
-        &mut tx,
-        tenant.uuid,
-        Action::Known("authorize_application"),
-        EVENT_APP,
-        kwargs,
-        None,
-        Some(&http),
-        Some(&UserRef::Id(live.user_id)),
-        &settings.geoip,
-        ctx.now,
-    )
-    .await
-    .is_err()
-    {
-        let _ = tx.rollback().await;
-        return Err(Decline("authorize event not reproduced"));
+    let grant = CodeGrant {
+        params: &params,
+        provider: &provider,
+        live: &live,
+        auth_time,
+        scopes: &scopes,
+    };
+    if let Err(reason) = write_code(&mut tx, ctx, tenant.uuid, &http, &code, grant).await {
+        return flow_executor::abandon(tx, reason).await;
     }
-    sqlx::query(
-        "INSERT INTO authentik_providers_oauth2_authorizationcode (expires, expiring, _scope, \
-         code, nonce, code_challenge, code_challenge_method, provider_id, user_id, revoked, \
-         auth_time, session_id) VALUES ($1, true, $2, $3, $4, $9, $10, $5, $6, false, $7, $8)",
-    )
-    .bind(expires)
-    .bind(scopes.join(" "))
-    .bind(&code)
-    .bind(params.nonce.as_deref())
-    .bind(provider.id)
-    .bind(live.user_id)
-    .bind(auth_time)
-    .bind(&live.key)
-    .bind(params.challenge.as_ref().map(|(challenge, _)| challenge))
-    .bind(params.challenge.as_ref().map(|(_, method)| method))
-    .execute(&mut *tx)
-    .await
-    .map_err(flow_plan::db)?;
     save_authorize_session(&mut tx, ctx, &live, data).await?;
     // Django's entry also holds this request's context, which every later
     // `FlowPlanner.plan` replaces; it is not stored here.
@@ -784,6 +723,104 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
         }
     }
     flow_executor::commit(tx, answer).await
+}
+
+struct CodeGrant<'a> {
+    params: &'a Params,
+    provider: &'a Provider,
+    live: &'a LiveSession,
+    auth_time: DateTime<Utc>,
+    scopes: &'a [String],
+}
+
+async fn write_code(
+    conn: &mut sqlx::PgConnection,
+    ctx: &Context<'_>,
+    tenant: Uuid,
+    http: &HttpRequest<'_>,
+    code: &str,
+    grant: CodeGrant<'_>,
+) -> Result<(), Decline> {
+    let CodeGrant {
+        params,
+        provider,
+        live,
+        auth_time,
+        scopes,
+    } = grant;
+    let settings = ctx.sessions.ok_or(Decline("authorize session settings"))?;
+    let validity = ak_auth::python::timedelta_seconds(&provider.access_code_validity)
+        .filter(|s| s.is_finite() && *s >= 0.0_f64 && s.fract() == 0.0_f64)
+        .ok_or(Decline("authorize access code validity"))?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::as_conversions,
+        reason = "a whole, checked number of seconds"
+    )]
+    let expires = ctx
+        .now
+        .checked_add_signed(TimeDelta::try_seconds(validity as i64).ok_or(Decline("validity"))?)
+        .ok_or(Decline("authorize code expiry"))?;
+    // `InitialPermissionsMiddleware` on the code, the event and its task.
+    let subject = ak_rbac::Subject::load(ctx.pool, live.user_id, None)
+        .await
+        .map_err(|_| Decline("authorize user"))?;
+    let mut created_models = vec![("authentik_providers_oauth2", "authorizationcode")];
+    created_models.extend_from_slice(write::SIDE_EFFECT_MODELS);
+    if write::initial_permissions_apply(ctx, &drf::User::Authenticated(subject), &created_models)
+        .await?
+    {
+        return Err(Decline("authorize initial permissions"));
+    }
+    let kwargs = Map::from_iter([
+        (
+            "authorized_application".to_owned(),
+            write::model_dict(
+                "authentik_core",
+                "application",
+                &json!(provider.application.simple().to_string()),
+                &provider.application_name,
+            ),
+        ),
+        (
+            "flow".to_owned(),
+            json!(provider.authorization_flow.simple().to_string()),
+        ),
+        ("scopes".to_owned(), json!(scopes.join(" "))),
+    ]);
+    ak_events::event::new_from_http(
+        conn,
+        tenant,
+        Action::Known("authorize_application"),
+        EVENT_APP,
+        kwargs,
+        None,
+        Some(http),
+        Some(&UserRef::Id(live.user_id)),
+        &settings.geoip,
+        ctx.now,
+    )
+    .await
+    .map_err(|_| Decline("authorize event not reproduced"))?;
+    sqlx::query(
+        "INSERT INTO authentik_providers_oauth2_authorizationcode (expires, expiring, _scope, \
+         code, nonce, code_challenge, code_challenge_method, provider_id, user_id, revoked, \
+         auth_time, session_id) VALUES ($1, true, $2, $3, $4, $9, $10, $5, $6, false, $7, $8)",
+    )
+    .bind(expires)
+    .bind(scopes.join(" "))
+    .bind(code)
+    .bind(params.nonce.as_deref())
+    .bind(provider.id)
+    .bind(live.user_id)
+    .bind(auth_time)
+    .bind(&live.key)
+    .bind(params.challenge.as_ref().map(|(challenge, _)| challenge))
+    .bind(params.challenge.as_ref().map(|(_, method)| method))
+    .execute(conn)
+    .await
+    .map_err(flow_plan::db)?;
+    Ok(())
 }
 
 pub(super) async fn save_authorize_session(
@@ -898,21 +935,7 @@ async fn consent_plan(
     {
         return Err(Decline("authorize consent flow slug"));
     }
-    let (app, oauth_provider) =
-        oauth2_consent_models::load(conn, provider.application, provider.id).await?;
-    let mut context = fulfilled_context(&provider.application_name, permissions);
-    context.insert(1, (Obj::str("application"), app));
-    let scope = permissions
-        .iter()
-        .map(|(id, _)| Obj::str(id))
-        .collect::<Vec<_>>();
-    context.insert(
-        2,
-        (
-            Obj::str("goauthentik.io/providers/oauth2/params"),
-            consent_params(params, scope, oauth_provider),
-        ),
-    );
+    let context = consent_context(conn, provider, params, permissions).await?;
     let version = ak_events::DJANGO_VERSION;
     let stage = Uuid::new_v4();
     let consent_stage = unsaved_model(
@@ -992,6 +1015,151 @@ async fn consent_plan(
         fields.push("inspector=available".to_owned());
     }
     Ok((data, format!("/if/flow/{slug}/?{}", fields.join("&"))))
+}
+
+async fn consent_context(
+    conn: &mut sqlx::PgConnection,
+    provider: &Provider,
+    params: &Params,
+    permissions: &[(String, String)],
+) -> Result<Vec<(Obj, Obj)>, Decline> {
+    let (app, oauth_provider) =
+        oauth2_consent_models::load(conn, provider.application, provider.id).await?;
+    let mut context = fulfilled_context(&provider.application_name, permissions);
+    context.insert(1, (Obj::str("application"), app));
+    let scope = permissions
+        .iter()
+        .map(|(id, _)| Obj::str(id))
+        .collect::<Vec<_>>();
+    context.insert(
+        2,
+        (
+            Obj::str("goauthentik.io/providers/oauth2/params"),
+            consent_params(params, scope, oauth_provider),
+        ),
+    );
+    Ok(context)
+}
+
+fn fulfillment_params(query: &QueryDict) -> Result<Params, Decline> {
+    let mut fields = Vec::new();
+    for key in query.keys() {
+        if key == "inspector" {
+            if query.getlist(key).as_slice() != ["available"] {
+                return Err(Decline("consent fulfillment inspector"));
+            }
+        } else {
+            for value in query.getlist(key) {
+                fields.push(format!(
+                    "{}={}",
+                    flow_executor::quote_plus(key),
+                    flow_executor::quote_plus(value),
+                ));
+            }
+        }
+    }
+    let query =
+        QueryDict::parse(&fields.join("&")).map_err(|_| Decline("consent fulfillment query"))?;
+    let params = params(&query)?;
+    if !params.consent {
+        return Err(Decline("consent fulfillment prompt"));
+    }
+    Ok(params)
+}
+
+pub(super) async fn fulfill_consent(
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    live: &LiveSession,
+    request: &SessionRequest,
+    approved: ApprovedConsent,
+) -> Result<Answer, Decline> {
+    let params = fulfillment_params(&request.wrapped)?;
+    let provider = provider(&mut tx, &params.client_id).await?;
+    if provider.authorization_flow != approved.flow {
+        return Err(Decline("consent authorization provider flow"));
+    }
+    authorization_flow(&mut tx, approved.flow).await?;
+    redirect_allowed(&provider.redirect_uris, &params.redirect_uri)?;
+    let mappings = scope_mappings(&mut tx, provider.id).await?;
+    let configured: Vec<String> = mappings.iter().map(|(name, _)| name.clone()).collect();
+    let scopes = granted_scopes(requested_scopes(&params.scope)?, &configured);
+    if scopes.iter().any(|s| GITHUB_SCOPES.contains(&s.as_str())) {
+        return Err(Decline("consent fulfillment scopes"));
+    }
+    let permissions: Vec<_> = mappings
+        .into_iter()
+        .filter(|(name, _)| scopes.contains(name))
+        .collect();
+    let expected = consent_context(&mut tx, &provider, &params, &permissions).await?;
+    let actual = approved
+        .context
+        .into_iter()
+        .filter(|(key, _)| !matches!(key, Obj::Str(name) if name == CONSENT_TOKEN))
+        .collect();
+    if !flow_plan::same_values(
+        &ak_pickle::write::dumps(&Obj::Dict(expected)),
+        &ak_pickle::write::dumps(&Obj::Dict(actual)),
+        &["_state"],
+    ) {
+        return Err(Decline("consent fulfillment parameters changed"));
+    }
+    let (auth_time, session_users) = {
+        let session =
+            ak_pickle::loads(&live.data).map_err(|_| Decline("consent session pickle"))?;
+        (
+            login_event_created(&session)?,
+            SessionUsers::from_session(&session).map_err(|_| Decline("consent session users"))?,
+        )
+    };
+    let tenant = drf::tenant(ctx, req).await?;
+    let brand = write::brand(ctx, req).await?;
+    let code = Uuid::new_v4().simple().to_string();
+    let location = response_uri(
+        &params.redirect_uri,
+        &code,
+        params.state.as_deref().unwrap_or_default(),
+    )?;
+    let body = PyJson::Object(vec![
+        ("to".to_owned(), PyJson::Str(location)),
+        ("final_redirect".to_owned(), PyJson::Bool(false)),
+        ("component".to_owned(), PyJson::str("xak-flow-redirect")),
+    ])
+    .dumps();
+    let mut answer = drf::raw_json(200, body, "GET, POST, HEAD, OPTIONS");
+    for (name, value) in &mut answer.headers {
+        if *name == "x-frame-options" {
+            "SAMEORIGIN".clone_into(value);
+        }
+    }
+    let cookies = session_cookies(ctx, req, live, &request.agent, 200).await?;
+    answer
+        .headers
+        .extend(cookies.into_iter().map(|cookie| ("set-cookie", cookie)));
+    let http = HttpRequest {
+        path: req.path,
+        method: req.method,
+        query_string: req.query,
+        user_agent: &request.agent,
+        request_id: Some(&req.request_id),
+        brand,
+        user: Some(UserRef::Id(live.user_id)),
+        session: Some(session_users),
+        client_ip: &request.ip,
+    };
+    let grant = CodeGrant {
+        params: &params,
+        live,
+        provider: &provider,
+        auth_time,
+        scopes: &scopes,
+    };
+    if let Err(reason) = write_code(&mut tx, ctx, tenant.uuid, &http, &code, grant).await {
+        return flow_executor::abandon(tx, reason).await;
+    }
+    save_authorize_session(&mut tx, ctx, live, approved.session).await?;
+    flow_executor::commit(tx, answer).await
 }
 
 fn consent_params(params: &Params, scope: Vec<Obj>, provider: Obj) -> Obj {

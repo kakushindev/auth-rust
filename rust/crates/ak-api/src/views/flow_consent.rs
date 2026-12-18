@@ -17,7 +17,7 @@ use super::{
     flow_session::{carry_consent, query_pickle},
     oauth2_authorize::{
         SESSION_KEY_GET, SESSION_KEY_HISTORY, SESSION_KEY_PLAN, flow_plan as plan_obj,
-        live_session, save_authorize_session, session_cookies, stage_marker,
+        fulfill_consent, live_session, save_authorize_session, session_cookies, stage_marker,
     },
 };
 use crate::{
@@ -29,7 +29,7 @@ use crate::{
     session, write,
 };
 
-const TOKEN: &str = "goauthentik.io/stages/consent/token";
+pub(super) const TOKEN: &str = "goauthentik.io/stages/consent/token";
 
 pub(crate) fn slug(path: &str) -> Option<&str> {
     let slug = path
@@ -102,6 +102,33 @@ fn one_time_consent(binding: &Pickle) -> Option<()> {
         .then_some(())
 }
 
+fn plain_markers(slots: &Pickle, count: usize) -> Option<()> {
+    let markers = slots.get("markers")?.items()?;
+    if markers.len() != count
+        || !markers.iter().all(|value| {
+            let Pickle::Object(marker) = value else {
+                return false;
+            };
+            let marker = marker.borrow();
+            marker.state.is_none()
+                && global(&marker.callable, "authentik.flows.markers", "StageMarker")
+        })
+    {
+        return None;
+    }
+    Some(())
+}
+
+fn fulfillment_stage(binding: &Pickle) -> Option<()> {
+    let fields = object_state(&stage(binding)?, "django.db.models.base", "model_unpickle")?;
+    global(
+        &fields.get("__in_memory_type")?,
+        "authentik.providers.oauth2.views.authorize",
+        "OAuthFulfillmentStage",
+    )
+    .then_some(())
+}
+
 struct ActiveConsent {
     flow: Uuid,
     bindings: Vec<Obj>,
@@ -132,31 +159,8 @@ fn read_plan(data: &[u8]) -> Option<ActiveConsent> {
         return None;
     };
     one_time_consent(consent)?;
-    let fulfillment = object_state(
-        &stage(fulfillment)?,
-        "django.db.models.base",
-        "model_unpickle",
-    )?;
-    if !global(
-        &fulfillment.get("__in_memory_type")?,
-        "authentik.providers.oauth2.views.authorize",
-        "OAuthFulfillmentStage",
-    ) {
-        return None;
-    }
-    let markers = slots.get("markers")?.items()?;
-    if markers.len() != 2
-        || !markers.iter().all(|value| {
-            let Pickle::Object(marker) = value else {
-                return false;
-            };
-            let marker = marker.borrow();
-            marker.state.is_none()
-                && global(&marker.callable, "authentik.flows.markers", "StageMarker")
-        })
-    {
-        return None;
-    }
+    fulfillment_stage(fulfillment)?;
+    plain_markers(slots, 2)?;
     let context = slots.get("context")?;
     let token = match context.get(TOKEN) {
         None => None,
@@ -211,6 +215,108 @@ fn read_plan(data: &[u8]) -> Option<ActiveConsent> {
     })
 }
 
+/// An active fulfillment stage and the preceding approved consent in history.
+pub(super) struct ApprovedConsent {
+    pub(super) flow: Uuid,
+    pub(super) context: Vec<(Obj, Obj)>,
+    pub(super) session: Vec<u8>,
+}
+
+fn plan_slots(plan: &Pickle) -> Option<Pickle> {
+    let items = object_state(plan, "authentik.flows.planner", "FlowPlan")?.items()?;
+    let [Pickle::None, slots] = items.as_slice() else {
+        return None;
+    };
+    Some(slots.clone())
+}
+
+struct ApprovedPlan {
+    flow: Uuid,
+    fulfillment: Obj,
+    context: Vec<(Obj, Obj)>,
+}
+
+fn approved_plan(data: &[u8]) -> Option<ApprovedPlan> {
+    let session = ak_pickle::loads(data).ok()?;
+    session.get(SESSION_KEY_GET)?;
+    let active = plan_slots(&session.get(SESSION_KEY_PLAN)?)?;
+    let flow = Uuid::parse_str(active.get("flow_pk")?.as_str()?).ok()?;
+    plain_markers(&active, 1)?;
+    let bindings = active.get("bindings")?.items()?;
+    let [fulfillment] = bindings.as_slice() else {
+        return None;
+    };
+    fulfillment_stage(fulfillment)?;
+    let fulfillment = carry_consent(fulfillment)?;
+
+    let history = session.get(SESSION_KEY_HISTORY)?;
+    let Pickle::List(items) = &history else {
+        return None;
+    };
+    let history_items = items.borrow();
+    let previous = plan_slots(history_items.last()?)?;
+    plain_markers(&previous, 2)?;
+    if previous.get("flow_pk")?.as_str()? != flow.simple().to_string() {
+        return None;
+    }
+    let bindings = previous.get("bindings")?.items()?;
+    let [consent, previous_fulfillment] = bindings.as_slice() else {
+        return None;
+    };
+    one_time_consent(consent)?;
+    if carry_consent(previous_fulfillment)? != fulfillment {
+        return None;
+    }
+
+    let context = carry_consent(&active.get("context")?)?;
+    if carry_consent(&previous.get("context")?)? != context {
+        return None;
+    }
+    let Obj::Dict(context) = context else {
+        return None;
+    };
+    let token = context.iter().find_map(|(key, value)| match (key, value) {
+        (Obj::Str(name), Obj::Str(value)) if name == TOKEN => Some(value),
+        _ => None,
+    })?;
+    Uuid::parse_str(token).ok()?;
+    Some(ApprovedPlan {
+        flow,
+        fulfillment,
+        context,
+    })
+}
+
+fn read_approved(data: &[u8]) -> Result<ApprovedConsent, Decline> {
+    let ApprovedPlan {
+        flow,
+        fulfillment,
+        context,
+    } = approved_plan(data).ok_or(Decline("consent authorization plan"))?;
+    let fulfilled = context
+        .iter()
+        .filter(|(key, _)| {
+            !matches!(key, Obj::Str(name) if matches!(name.as_str(), "application" | "goauthentik.io/providers/oauth2/params"))
+        })
+        .cloned()
+        .collect();
+    let completed = plan_obj(flow, vec![fulfillment], fulfilled, vec![stage_marker()]);
+    let session = ak_pickle::write::edit_omitting(
+        data,
+        &[Edit::Append {
+            key: SESSION_KEY_HISTORY.to_owned(),
+            items: vec![completed],
+        }],
+        &[SESSION_KEY_PLAN, SESSION_KEY_GET],
+    )
+    .map_err(|_| Decline("consent fulfillment session edit"))?;
+    Ok(ApprovedConsent {
+        flow,
+        context,
+        session,
+    })
+}
+
 async fn load_flow(conn: &mut PgConnection, slug: &str, flow: Uuid) -> Result<Flow, Decline> {
     sqlx::query_as(
         "SELECT flow_uuid, title, background, layout FROM authentik_flows_flow \
@@ -237,8 +343,16 @@ pub(crate) async fn get(
     drf::admit(req, &query)?;
     let request = session_request(ctx, req, &query)?;
     let mut tx = ctx.pool.begin().await.map_err(flow_plan::db)?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .execute(&mut *tx)
+        .await
+        .map_err(flow_plan::db)?;
     let live = live_session(ctx, req, &mut tx, &request.ip).await?;
-    let mut consent = read_plan(&live.data).ok_or(Decline("consent challenge plan"))?;
+    let Some(mut consent) = read_plan(&live.data) else {
+        let approved = read_approved(&live.data)?;
+        load_flow(&mut tx, slug, approved.flow).await?;
+        return fulfill_consent(ctx, req, tx, &live, &request, approved).await;
+    };
     if consent.token.is_some() {
         return Err(Decline("consent challenge already displayed"));
     }
