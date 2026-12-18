@@ -380,16 +380,13 @@ async fn admit_executor_throttle(
     }
     // Allow time for Django's middleware under load. When a worker's reply
     // is lost, retrying could debit its bucket twice.
-    let reply = match tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        backend.request(probe),
-    )
-    .await
-    {
-        Ok(Ok(reply)) => reply,
-        Ok(Err(_)) => return ExecutorAdmission::Unavailable("executor throttle transport"),
-        Err(_) => return ExecutorAdmission::Unavailable("executor throttle deadline"),
-    };
+    let reply =
+        match tokio::time::timeout(std::time::Duration::from_secs(1), backend.request(probe)).await
+        {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => return ExecutorAdmission::Unavailable("executor throttle transport"),
+            Err(_) => return ExecutorAdmission::Unavailable("executor throttle deadline"),
+        };
     match reply.status() {
         StatusCode::TOO_MANY_REQUESTS => ExecutorAdmission::Throttled,
         status if status.is_success() => ExecutorAdmission::Allowed,
