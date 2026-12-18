@@ -129,3 +129,20 @@ Earlier batches: `CHECKPOINT.md` Batches 58–60.
   `recovery-consent-integration-5b18264a8473`. Next open work in this
   stream includes consent approval, WebAuthn assertion validation, and
   application reputation policy evaluation.
+
+## Batch 68: application reputation checks during authorization (2026-12-18)
+
+- For an authenticated OAuth authorization request, Rust evaluates supported
+  application reputation bindings against the current score and writes the
+  result using the authenticated session's policy cache key. Django still
+  renders denials and evaluates other dynamic bindings or policies with
+  execution logging.
+- `recovery-authorize-policy-red-79f0a5f6eedd` matched the two reference
+  stacks and missed native routing when the policy granted authorization.
+  `recovery-authorize-policy-5b8f43bbcbe0` passed build, unit tests, strict
+  Clippy, six authorization cases, and the schema guards. The new case also
+  verifies that changing the score replaces the cached grant with a denial
+  and produces no additional code or authorization event.
+- The standard flows gate includes the reputation and one-time consent
+  cases. Joint validation is tracked by
+  `recovery-authorize-policy-integration-f889c516778a`.

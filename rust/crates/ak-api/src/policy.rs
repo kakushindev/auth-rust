@@ -141,6 +141,47 @@ async fn reputation_bindings(
         .collect()
 }
 
+/// Authorization's uncached evaluation still publishes the result under
+/// the authenticated session's policy cache key, as Django does.
+pub(crate) async fn authorize_passing(
+    conn: &mut PgConnection,
+    ctx: &Context<'_>,
+    pbm: Uuid,
+    mode: Mode,
+    user_id: i32,
+    session_key: &str,
+    ip: Option<&str>,
+) -> Result<bool, Decline> {
+    let (dynamic, total, matched) = binding_counts(conn, pbm, user_id).await?;
+    let static_result = static_result(mode, total, matched);
+    if !dynamic {
+        return Ok(combine(mode, static_result, &[]));
+    }
+    let ip = ip
+        .filter(|ip| !ip.contains('%'))
+        .ok_or(Decline("authorize policy client IP"))?;
+    let policies = reputation_bindings(conn, pbm).await?;
+    let mut results = Vec::with_capacity(policies.len());
+    for policy in policies {
+        if policy.execution_logging {
+            return Err(Decline("authorize policy execution logging"));
+        }
+        let passing = reputation(
+            conn,
+            user_id,
+            policy.check_ip.then_some(ip),
+            policy.check_username,
+            policy.threshold,
+        )
+        .await?
+            ^ policy.binding.negate;
+        let key = result_cache_key(policy.binding.id, session_key, user_id);
+        store_result(conn, ctx, &key, &policy.binding, passing).await?;
+        results.push(passing);
+    }
+    Ok(combine(mode, static_result, &results))
+}
+
 /// Result of the policy engine for an authenticated user.
 pub(crate) async fn passing(
     conn: &mut PgConnection,
@@ -173,7 +214,7 @@ pub(crate) async fn passing(
     let mut results = Vec::with_capacity(policies.len());
     for policy in policies {
         let id = policy.binding.id;
-        let key = result_cache_key(id, user_id);
+        let key = result_cache_key(id, "None", user_id);
         let passing = match cache_use {
             CacheUse::Existing => {
                 let value = cache::get_live_encoded(&mut tx, Utc::now(), &key)
@@ -189,7 +230,7 @@ pub(crate) async fn passing(
                 let passing = reputation(
                     &mut tx,
                     user_id,
-                    ip,
+                    ip.as_deref(),
                     policy.check_username,
                     policy.threshold,
                 )
@@ -205,9 +246,9 @@ pub(crate) async fn passing(
     Ok(combine(mode, static_result(mode, total, matched), &results))
 }
 
-fn result_cache_key(binding_id: Uuid, user_id: i32) -> String {
+fn result_cache_key(binding_id: Uuid, session_key: &str, user_id: i32) -> String {
     format!(
-        "goauthentik.io/policies/{}__None#{user_id}",
+        "goauthentik.io/policies/{}__{session_key}#{user_id}",
         binding_id.simple()
     )
 }
@@ -227,7 +268,7 @@ fn reputation_ip(req: &ApiRequest<'_>) -> Result<String, Decline> {
 async fn reputation(
     conn: &mut PgConnection,
     user_id: i32,
-    ip: Option<String>,
+    ip: Option<&str>,
     check_username: bool,
     threshold: i32,
 ) -> Result<bool, Decline> {

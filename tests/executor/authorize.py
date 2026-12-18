@@ -25,6 +25,7 @@ import http.client
 import inspect
 import json
 import os
+import runpy
 import subprocess
 from copy import deepcopy
 from http.cookies import SimpleCookie
@@ -692,4 +693,9 @@ def compare_authorize(report, stacks, session_key, *, require_rust):
         report["explicit_consent_sample"] = ref
         valid &= ref == ref2 == cand and (not require_rust or route == "oauth2_authorize")
         valid &= not require_challenge or challenge_route == "flow_consent"
+    if os.environ.get("AUTHORIZE_REPUTATION_FIXTURE") == "1":
+        reputation = runpy.run_path(str(Path(__file__).with_name("authorize_reputation.py")))
+        valid &= reputation["compare_reputation"](
+            report, stacks, cookie, key, globals(), require_rust=require_rust,
+        )
     return valid and seeded_ok

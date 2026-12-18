@@ -600,7 +600,18 @@ pub(crate) async fn get(ctx: &Context<'_>, req: &ApiRequest<'_>) -> Result<Answe
         .filter(|(name, _)| scopes.contains(name))
         .collect();
     let mode = Mode::parse(&provider.policy_engine_mode)?;
-    if !policy::static_passing(&mut tx, provider.application, mode, live.user_id).await? {
+    let policy_ip = (!req.headers.contains_key("x-authentik-outpost-token")).then_some(ip.as_str());
+    if !policy::authorize_passing(
+        &mut tx,
+        ctx,
+        provider.application,
+        mode,
+        live.user_id,
+        &live.key,
+        policy_ip,
+    )
+    .await?
+    {
         return Err(Decline("authorize access denied"));
     }
     authorization_flow(&mut tx, provider.authorization_flow).await?;
