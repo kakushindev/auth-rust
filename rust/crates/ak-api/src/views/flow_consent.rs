@@ -1,10 +1,13 @@
-//! Display the one-time OAuth consent stage of an active authorization plan.
+//! The one-time OAuth consent stage of an active authorization plan.
 
+use ak_auth::{csrf, token::compare_digest};
 use ak_pickle::{
     Value as Pickle,
     write::{Edit, Obj},
 };
+use http::header;
 use serde_json::{Value, json};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{
@@ -13,8 +16,8 @@ use super::{
     flow_plan,
     flow_session::{carry_consent, query_pickle},
     oauth2_authorize::{
-        SESSION_KEY_GET, SESSION_KEY_PLAN, flow_plan as plan_obj, live_session,
-        save_authorize_session, session_cookies, stage_marker,
+        SESSION_KEY_GET, SESSION_KEY_HISTORY, SESSION_KEY_PLAN, flow_plan as plan_obj,
+        live_session, save_authorize_session, session_cookies, stage_marker,
     },
 };
 use crate::{
@@ -23,7 +26,7 @@ use crate::{
     ojson::OJson,
     py::QueryDict,
     pyjson::PyJson,
-    write,
+    session, write,
 };
 
 const TOKEN: &str = "goauthentik.io/stages/consent/token";
@@ -106,13 +109,17 @@ struct ActiveConsent {
     header: String,
     application_name: String,
     permissions: Vec<Value>,
+    token: Option<String>,
+    keeps_history: bool,
 }
 
 fn read_plan(data: &[u8]) -> Option<ActiveConsent> {
     let session = ak_pickle::loads(data).ok()?;
-    if session.get(SESSION_KEY_GET).is_some() {
-        return None;
-    }
+    let keeps_history = match session.get(SESSION_KEY_HISTORY) {
+        None => false,
+        Some(Pickle::List(_)) => true,
+        Some(_) => return None,
+    };
     let plan = session.get(SESSION_KEY_PLAN)?;
     let state = object_state(&plan, "authentik.flows.planner", "FlowPlan")?;
     let slots = state.items()?;
@@ -151,7 +158,13 @@ fn read_plan(data: &[u8]) -> Option<ActiveConsent> {
         return None;
     }
     let context = slots.get("context")?;
-    if !matches!(&context, Pickle::Dict(items) if items.borrow().len() == 5)
+    let token = match context.get(TOKEN) {
+        None => None,
+        Some(Pickle::Str(value)) if Uuid::parse_str(&value).is_ok() => Some(value),
+        Some(_) => return None,
+    };
+    if session.get(SESSION_KEY_GET).is_some() != token.is_some()
+        || !matches!(&context, Pickle::Dict(items) if items.borrow().len() == 5 + usize::from(token.is_some()))
         || !matches!(context.get("is_sso"), Some(Pickle::Bool(true)))
         || context
             .get("goauthentik.io/providers/oauth2/params")
@@ -193,7 +206,23 @@ fn read_plan(data: &[u8]) -> Option<ActiveConsent> {
         header,
         application_name,
         permissions,
+        token,
+        keeps_history,
     })
+}
+
+async fn load_flow(conn: &mut PgConnection, slug: &str, flow: Uuid) -> Result<Flow, Decline> {
+    sqlx::query_as(
+        "SELECT flow_uuid, title, background, layout FROM authentik_flows_flow \
+         WHERE slug = $1 AND flow_uuid = $2 AND designation = 'authorization' \
+         AND authentication IN ('none', 'require_authenticated')",
+    )
+    .bind(slug)
+    .bind(flow)
+    .fetch_optional(conn)
+    .await
+    .map_err(flow_plan::db)?
+    .ok_or(Decline("consent challenge flow"))
 }
 
 pub(crate) async fn get(
@@ -210,17 +239,10 @@ pub(crate) async fn get(
     let mut tx = ctx.pool.begin().await.map_err(flow_plan::db)?;
     let live = live_session(ctx, req, &mut tx, &request.ip).await?;
     let mut consent = read_plan(&live.data).ok_or(Decline("consent challenge plan"))?;
-    let mut flow: Flow = sqlx::query_as(
-        "SELECT flow_uuid, title, background, layout FROM authentik_flows_flow \
-         WHERE slug = $1 AND flow_uuid = $2 AND designation = 'authorization' \
-         AND authentication IN ('none', 'require_authenticated')",
-    )
-    .bind(slug)
-    .bind(consent.flow)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(flow_plan::db)?
-    .ok_or(Decline("consent challenge flow"))?;
+    if consent.token.is_some() {
+        return Err(Decline("consent challenge already displayed"));
+    }
+    let mut flow = load_flow(&mut tx, slug, consent.flow).await?;
     flow.title = flow.title.replace("%(app)s", &consent.application_name);
     let tenant = drf::tenant(ctx, req).await?;
     let brand = write::brand(ctx, req).await?.map(|brand| brand.uuid);
@@ -275,6 +297,127 @@ pub(crate) async fn get(
         .headers
         .extend(cookies.into_iter().map(|cookie| ("set-cookie", cookie)));
     crate::cache::apply(&mut tx, &writes).await?;
+    save_authorize_session(&mut tx, ctx, &live, data).await?;
+    flow_executor::commit(tx, answer).await
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval<'a> {
+    component: &'a str,
+    token: &'a str,
+}
+
+fn admit_approval<'a>(req: &ApiRequest<'a>) -> Result<Approval<'a>, Decline> {
+    let request_header = |name| {
+        drf::single_header(req.headers, name)?
+            .map(|value| {
+                value
+                    .to_str()
+                    .map_err(|_| Decline("consent approval header"))
+            })
+            .transpose()
+    };
+    if request_header(header::CONTENT_TYPE)? != Some("application/json") {
+        return Err(Decline("consent approval content type"));
+    }
+    let approval: Approval<'_> =
+        serde_json::from_slice(req.body).map_err(|_| Decline("consent approval payload"))?;
+    if approval.component != "ak-stage-consent" || approval.token.len() != 36 {
+        return Err(Decline("consent approval format"));
+    }
+    let cookie = drf::cookie_value(req.headers, csrf::CSRF_COOKIE_NAME)?;
+    let csrf_request = csrf::Request {
+        method: req.method,
+        host: request_header(header::HOST)?.ok_or(Decline("consent approval host"))?,
+        secure: session::request_is_secure(req),
+        origin: request_header(header::ORIGIN)?,
+        referer: request_header(header::REFERER)?,
+        header_token: request_header(header::HeaderName::from_static("x-authentik-csrf"))?,
+        post_token: csrf::PostToken::Absent,
+    };
+    if csrf::process_view(&csrf_request, cookie.as_deref()) != csrf::Outcome::Accept {
+        return Err(Decline("consent approval CSRF"));
+    }
+    Ok(approval)
+}
+
+pub(crate) async fn post(
+    ctx: &Context<'_>,
+    req: &ApiRequest<'_>,
+    slug: &str,
+) -> Result<Answer, Decline> {
+    if drf::language(req.headers) != Some(drf::Language::English) {
+        return Err(Decline("consent approval language"));
+    }
+    let query = QueryDict::parse(req.query).map_err(|_| Decline("consent query"))?;
+    drf::admit(req, &query)?;
+    let wrapped = query
+        .get("query")
+        .ok_or(Decline("consent approval query"))?;
+    if req.query != format!("query={}", flow_executor::quote_plus(wrapped)) {
+        return Err(Decline("consent approval query encoding"));
+    }
+    let request = session_request(ctx, req, &query)?;
+    let approval = admit_approval(req)?;
+    let mut tx = ctx.pool.begin().await.map_err(flow_plan::db)?;
+    let live = live_session(ctx, req, &mut tx, &request.ip).await?;
+    let mut consent = read_plan(&live.data).ok_or(Decline("consent approval plan"))?;
+    let expected = consent
+        .token
+        .as_deref()
+        .ok_or(Decline("consent approval challenge"))?;
+    if !compare_digest(expected, approval.token).map_err(|_| Decline("consent approval token"))? {
+        return Err(Decline("consent approval token"));
+    }
+    load_flow(&mut tx, slug, consent.flow).await?;
+    let mut edits = Vec::new();
+    if consent.keeps_history {
+        let history = plan_obj(
+            consent.flow,
+            consent.bindings.clone(),
+            consent.context.clone(),
+            vec![stage_marker(), stage_marker()],
+        );
+        edits.push(Edit::Append {
+            key: SESSION_KEY_HISTORY.to_owned(),
+            items: vec![history],
+        });
+    }
+    consent.bindings.remove(0);
+    let plan = plan_obj(
+        consent.flow,
+        consent.bindings,
+        consent.context,
+        vec![stage_marker()],
+    );
+    edits.extend([
+        Edit::Set {
+            key: SESSION_KEY_PLAN.to_owned(),
+            value: plan,
+        },
+        Edit::Set {
+            key: SESSION_KEY_GET.to_owned(),
+            value: query_pickle(&request.wrapped),
+        },
+    ]);
+    let data = ak_pickle::write::edit(&live.data, &edits)
+        .map_err(|_| Decline("consent approval session edit"))?;
+    let cookies = session_cookies(ctx, req, &live, &request.agent, 302).await?;
+    let mut answer = drf::raw_json(302, String::new(), "GET, POST, HEAD, OPTIONS");
+    for (name, value) in &mut answer.headers {
+        match *name {
+            "content-type" => "text/html; charset=utf-8".clone_into(value),
+            "x-frame-options" => "SAMEORIGIN".clone_into(value),
+            _ => {}
+        }
+    }
+    answer
+        .headers
+        .push(("location", format!("{}?{}", req.path, req.query)));
+    answer
+        .headers
+        .extend(cookies.into_iter().map(|cookie| ("set-cookie", cookie)));
     save_authorize_session(&mut tx, ctx, &live, data).await?;
     flow_executor::commit(tx, answer).await
 }

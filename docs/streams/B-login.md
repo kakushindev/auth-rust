@@ -146,3 +146,18 @@ Earlier batches: `CHECKPOINT.md` Batches 58–60.
 - The standard flows gate includes the reputation and one-time consent
   cases. Joint validation is tracked by
   `recovery-authorize-policy-integration-f889c516778a`.
+
+## Batch 69: approve the one-time OAuth consent challenge (2026-12-18)
+
+- An authenticated request with valid CSRF and the token from the displayed
+  challenge can approve the two-stage plan in Rust. The executor preserves
+  the session, stores the previous plan in history when enabled, and advances
+  to the existing Django OAuth fulfillment stage. Django handles other
+  submissions and errors.
+- The baseline `recovery-consent-approval-red-e42467aad27b` matched both
+  Django references and missed native approval. It confirmed that omitting
+  CSRF returns the executor's error challenge with the current consent
+  stage intact. The same check and native approval passed on
+  `recovery-consent-approval-1a8a857b453a`, with build, unit tests, strict
+  Clippy, seven authorize cases and three schema guards. The standard flows
+  gate now requires native approval for this fixture.

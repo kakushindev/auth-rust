@@ -65,7 +65,7 @@ const EVENT_APP: &str = "authentik.providers.oauth2.views.authorize";
 
 pub(super) const SESSION_KEY_PLAN: &str = "authentik/flows/plan";
 pub(super) const SESSION_KEY_GET: &str = "authentik/flows/get";
-const SESSION_KEY_HISTORY: &str = "authentik/flows/history";
+pub(super) const SESSION_KEY_HISTORY: &str = "authentik/flows/history";
 const SESSION_LOGIN_EVENT: &str = "login_event";
 
 /// The request's `OAuthAuthorizationParams`, as far as reproduced.

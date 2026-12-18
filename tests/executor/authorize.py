@@ -318,7 +318,7 @@ def authorize(port, cookie, client_ip, params):
     return response, jar[COOKIE]
 
 
-def request(port, path, jar, client_ip, *, language=None, agent=USER_AGENT, submission=None):
+def request(port, path, jar, client_ip, *, language=None, agent=USER_AGENT, submission=None, include_csrf=True):
     headers = {"Host": "authentik.test", "User-Agent": agent, "X-Forwarded-For": client_ip,
                "Cookie": "; ".join(f"{name}={value}" for name, value in jar.items())}
     if language:
@@ -326,7 +326,8 @@ def request(port, path, jar, client_ip, *, language=None, agent=USER_AGENT, subm
     body = None
     if submission is not None:
         headers["Content-Type"] = "application/json"
-        headers["X-authentik-CSRF"] = jar[CSRF_COOKIE]
+        if include_csrf:
+            headers["X-authentik-CSRF"] = jar[CSRF_COOKIE]
         body = json.dumps(submission)
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     try:
@@ -459,8 +460,10 @@ def exercise_explicit_consent(stack, port, cookie, key):
     # Keep the jar across the shell and all callbacks, as the web client does.
     jar = {COOKIE: cookie, CSRF_COOKIE: uuid4().hex}
 
-    def send(path, *, submission=None):
-        answer = request(port, path, jar, session["last_ip"], agent=CONSENT_AGENT, submission=submission)
+    def send(path, *, submission=None, include_csrf=True):
+        answer = request(
+            port, path, jar, session["last_ip"], agent=CONSENT_AGENT, submission=submission, include_csrf=include_csrf,
+        )
         assert jwt_payload(jar[COOKIE])["sid"] == jwt_payload(cookie)["sid"], f"{stack} session rotated"
         return answer
 
@@ -546,7 +549,20 @@ def exercise_explicit_consent(stack, port, cookie, key):
     assert challenged["keys"] == sorted(started["keys"] + [FLOW_GET])
     assert challenged["query"] == {"class": "QueryDict", "lists": [[k, [v]] for k, v in shell_fields]}
 
-    accepted = send(executor, submission={"component": form["component"], "token": token})
+    approval = {"component": form["component"], "token": token}
+    if os.environ.get("AUTHORIZE_REQUIRE_CONSENT_APPROVAL_RUST") == "1":
+        rejected = send(executor, submission=approval, include_csrf=False)
+        # The pinned executor converts DRF's CSRF exception to a flow challenge.
+        failure = json.loads(base64.b64decode(rejected["body"]))
+        assert rejected["status"] == 200 and rejected["rust"] is None and failure["component"] == "ak-stage-flow-error", (
+            f"{stack} did not return the executor's CSRF error challenge"
+        )
+        assert "error" not in failure or "CSRF" in failure["error"]
+        untouched, _ = read_state()
+        assert untouched["plan"] == challenged["plan"] and untouched["new_history"] == [], (
+            f"{stack} advanced consent after a CSRF rejection"
+        )
+    accepted = send(executor, submission=approval)
     assert accepted["status"] == 302 and accepted["location"] == executor and not accepted["body"]
     advanced, _ = read_state()
     remaining = {**expected, "bindings": [fulfillment], "markers": ["StageMarker"]}
@@ -604,7 +620,7 @@ def exercise_explicit_consent(stack, port, cookie, key):
                  "ttl": round(code_ttl)},
         "event": {k: v for k, v in event.items() if k not in ("request_id", "created")},
     }
-    return comparable, init["rust"], shown["rust"]
+    return comparable, init["rust"], shown["rust"], accepted["rust"]
 
 
 def seeded_requests(reference):
@@ -677,6 +693,8 @@ def compare_authorize(report, stacks, session_key, *, require_rust):
         route = results["cand"][1]
         challenge_route = results["cand"][2]
         require_challenge = os.environ.get("AUTHORIZE_REQUIRE_CONSENT_CHALLENGE_RUST") == "1"
+        approval_route = results["cand"][3]
+        require_approval = os.environ.get("AUTHORIZE_REQUIRE_CONSENT_APPROVAL_RUST") == "1"
         report["cases"].append({
             "case": "explicit consent on the warm implicit-consent flow",
             "references_equal": ref == ref2,
@@ -685,6 +703,8 @@ def compare_authorize(report, stacks, session_key, *, require_rust):
             "native_authorize_required": require_rust,
             "candidate_challenge_rust_route": challenge_route,
             "native_challenge_required": require_challenge,
+            "candidate_approval_rust_route": approval_route,
+            "native_approval_required": require_approval,
             "reference_challenge_headers": ref["challenge"]["response"]["headers"],
             "candidate_challenge_headers": cand["challenge"]["response"]["headers"],
             "differences": changed_paths(ref, cand),
@@ -693,6 +713,7 @@ def compare_authorize(report, stacks, session_key, *, require_rust):
         report["explicit_consent_sample"] = ref
         valid &= ref == ref2 == cand and (not require_rust or route == "oauth2_authorize")
         valid &= not require_challenge or challenge_route == "flow_consent"
+        valid &= not require_approval or approval_route == "flow_consent"
     if os.environ.get("AUTHORIZE_REPUTATION_FIXTURE") == "1":
         reputation = runpy.run_path(str(Path(__file__).with_name("authorize_reputation.py")))
         valid &= reputation["compare_reputation"](
