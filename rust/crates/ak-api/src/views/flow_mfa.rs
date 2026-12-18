@@ -351,8 +351,14 @@ pub(super) fn validated(
     challenged: &[(Obj, Obj)],
     device: &Device,
 ) -> Result<Vec<(Obj, Obj)>, Decline> {
+    with_verified_device(challenged, &device_obj(device)?)
+}
+
+pub(super) fn with_verified_device(
+    challenged: &[(Obj, Obj)],
+    device: &Obj,
+) -> Result<Vec<(Obj, Obj)>, Decline> {
     let mut context = challenged.to_vec();
-    let device = device_obj(device)?;
     for (key, value) in &mut context {
         if matches!(key, Obj::Str(k) if k == METHOD_ARGS) {
             let Obj::Dict(items) = value else {
@@ -870,6 +876,9 @@ pub(crate) async fn post<F: Future<Output = ExecutorAdmission>>(
         || req.body.iter().find(|byte| !byte.is_ascii_whitespace()) != Some(&b'{')
     {
         return Err(Decline("validation submission request"));
+    }
+    if let Ok(assertion) = serde_json::from_slice::<flow_webauthn::Submission<'_>>(req.body) {
+        return Box::pin(flow_webauthn::post(ctx, req, query, assertion, throttle)).await;
     }
     let input: CodeSubmission =
         serde_json::from_slice(req.body).map_err(|_| Decline("validation submission payload"))?;

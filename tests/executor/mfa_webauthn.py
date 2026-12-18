@@ -197,13 +197,16 @@ def compare_webauthn(report, stacks, send, session_key, *, require_rust):
     }
     routes = {stack: dict(zip((step for step, _, _ in STEPS), run[1], strict=True)) for stack, run in runs.items()}
     candidate_routes = routes["cand"]
-    fallback = candidate_routes["assertion POST"] is None and candidate_routes["login GET"] is None
+    require_assertion = require_rust and os.environ.get("EXECUTOR_REQUIRE_WEBAUTHN_ASSERTION") == "1"
+    assertion_route = "flow_executor" if require_assertion else None
     native_challenge = candidate_routes["validation GET"] == "flow_executor"
-    routes_as_expected = native_challenge and fallback
+    completion_routes_match = candidate_routes["assertion POST"] == assertion_route and candidate_routes["login GET"] is None
+    routes_as_expected = native_challenge and completion_routes_match
     report["cases"].append({
         "case": "a signed WebAuthn login", "references_equal": not differences["references"],
         "candidate_equal": not differences["candidate"], "differences": differences,
         "routes": routes, "candidate_rust_routes": runs["cand"][1], "routes_as_expected": routes_as_expected,
+        "native_assertion_required": require_assertion,
         "first_difference": next(([a, b] for a, b in zip(ref, cand, strict=True) if a != b), None),
     })
-    return not any(differences.values()) and fallback and (native_challenge or not require_rust)
+    return not any(differences.values()) and completion_routes_match and (native_challenge or not require_rust)

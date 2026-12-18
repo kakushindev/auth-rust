@@ -1,4 +1,8 @@
-//! A known user's single-device `WebAuthn` challenge (P3 / M10).
+//! A known user's single-device `WebAuthn` challenge and assertion (P3 / M10).
+
+mod assertion;
+
+pub(super) use assertion::{Submission, post};
 
 use ak_pickle::write::Obj;
 use aws_lc_rs::rand::{SecureRandom as _, SystemRandom};
